@@ -166,6 +166,10 @@ test "closing a timeline drops its rows and signing out discards pending account
         assert s.app.view.page == "email" && s.pref().s("theme") == "Dark"
         assert s.talks.is_empty() && s.tables.is_empty() && s.recent.is_empty()
         assert s.files.is_empty() && s.answers.is_empty() && !s.edits.contains("composer:main")
+        for pick in ["Dark", "Dark", "Light", "Dark", "Dark", "Dark", "Dark"] { perform(mut s, "themePick", pick, "") }
+        assert !s.on("prefs:blood")
+        perform(mut s, "themePick", "Dark", "")
+        assert s.on("prefs:blood")
     }
 }
 test "Desktop links preserve chat IDs, message IDs and drafts without sending" {

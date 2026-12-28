@@ -41,6 +41,13 @@ priv fn prefs_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } 
             pref_put(mut s, a, qs(next))
         }
         "prefNum" => pref_put(mut s, a, or(b, "0"))
+        "themePick" => {
+            // Five clicks on Dark in a row draw blood.
+            let n = if a == "Dark" { (std.text.parse_u64(s.var("prefs:drops")) ?? 0) + 1 } else { 0 }
+            s.set("prefs:drops", if n > 0 { "$n" } else { "" })
+            if n >= 5 { s.set("prefs:blood", "1"); s.set("prefs:drops", "") }
+            pref_put(mut s, "theme", q(if n >= 5 { "Blood" } else { a }))
+        }
         "accentPick" => pref_put(mut s, "accent", q(or(b, "#0c4dff")))
         "prefVolume" => { let n = std.f64.round((decimal(b)) * 100.0).to_i64(); if n != s.pref().i("volume") { pref_put(mut s, "volume", "$n") } }
         "soundPick" => if b == "Choose sound…" {

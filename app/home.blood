@@ -156,7 +156,7 @@ priv fn toasts(s: State, mut v: ui.View<Msg>, mut p: Pen) {
     if s.toast.is_empty() || s.toast_win != p.win { return }
     let dark = p.look.dark
     let wrap = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, enter_dy: 12.0, transition: .Curve(M_POP) })
-    let box = v.style(ui.Style { bg: .Some(if dark { hex(0xeeeeef) } else { hex(0x29292d) }), radius: 18.0, overlay: true, blocks_input: false,
+    let box = v.style(ui.Style { bg: .Some(if dark { bled(p.look, hex(0xeeeeef)) } else { hex(0x29292d) }), radius: 18.0, overlay: true, blocks_input: false,
         shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if dark { 0.35 } else { 0.22 }, pad: ui.Insets.xy(17.0, 10.0) })
     v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 64.0 }, style: wrap }) { mut v =>
         v.col("t", ui.Box { w: .Hug, style: box }) { mut v =>
@@ -199,7 +199,7 @@ priv fn space_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, e: Space, here: st
     let st = v.style(icon_style(p, IconLook { round: 13.0, on }))
     v.stack_ix(i, fixed(57.0, 44.0)) { mut v =>
         if on {
-            let pill_color = if !e.color.is_empty() { parse_color(e.color, l.blue) } else { l.blue }
+            let pill_color = if !e.color.is_empty() { bled(l, parse_color(e.color, l.blue)) } else { l.blue }
             let pill = v.style(ui.Style { radius: 1.5, bg: .Some(pill_color), transition: .Curve(M_PILL) })
             place(mut v, "pill", 2.0, 12.0, 3.0, 20.0) { mut v => v.rect("r", ui.Box { style: pill, ..fixed(3.0, 20.0) }); v.shared("rail-pill") }
         }
@@ -212,7 +212,7 @@ priv fn space_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, e: Space, here: st
                     else if !e.emoji.is_empty() { say(s, mut v, mut p, "e", e.emoji, 19.0, REGULAR, l.ink) }
                     else { glyph(mut v, "g", e.icon, 21.0, l.ink) }
                 }
-                if !e.color.is_empty() { fill(mut v, "bar", 11.0, 33.0, 14.0, 3.0, ui.Style { bg: .Some(parse_color(e.color, CLEAR)), radius: 2.0 }) }
+                if !e.color.is_empty() { fill(mut v, "bar", 11.0, 33.0, 14.0, 3.0, ui.Style { bg: .Some(bled(l, parse_color(e.color, CLEAR))), radius: 2.0 }) }
                 if e.away || e.muted {
                     place(mut v, "s", 28.0, 24.0, 12.0, 12.0) { mut v => glyph(mut v, "g", if e.away { "clock" } else { "bell-off" }, 12.0, l.hint) }
                 }

@@ -63,6 +63,7 @@ priv const WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
 @derive(Copy)
 pub struct Look {
     dark: bool
+    blood: bool = false
     ink: ui.Color
     sub: ui.Color
     hint: ui.Color
@@ -92,6 +93,15 @@ priv fn themed(base: ui.Color, theme: str) -> ui.Color {
     if theme.is_empty() { base } else { ui.Color.over_srgb(base, parse_color(theme, base), 0.1) }
 }
 priv fn look(dark: bool, accent: str, theme: str) -> Look {
+    if theme == "Blood" {
+        return Look {
+            dark: true, blood: true, ink: hex(0xffe6e4), sub: hex(0xf5b3ae), hint: hex(0xe39590), dim: hex(0xc87570), paper: hex(0x4d0404)
+            panel: hex(0x5a0606), card: hex(0x690808), soft: hex(0x7c0c0c), canvas: hex(0x3f0202), bubble: hex(0x6e0909)
+            floating: hex(0x5e0606), slot: hex(0x690808), input: hex(0x690808), outline: hex(0xff5c5c, 0.32), rule: hex(0xff5c5c, 0.2)
+            hover: hex(0xff5c5c, 0.12), selected: hex(0xff5c5c, 0.22), sidebar: hex(0x560505), divider: hex(0x7c1010)
+            blue: hex(0xff5c5c), accent: hex(0xc40d0d), danger: hex(0xff9d8f), green: hex(0xff8a7a)
+        }
+    }
     let own = !accent.is_empty() && accent != "#0c4dff"
     if dark {
         Look {
@@ -112,6 +122,12 @@ priv fn look(dark: bool, accent: str, theme: str) -> Look {
             danger: hex(0xe8323c), green: hex(0x08b464)
         }
     }
+}
+/// Any other colour, as a red of the same brightness, in the Blood theme.
+priv fn bled(l: Look, c: ui.Color) -> ui.Color {
+    if !l.blood { return c }
+    let bright = std.f32.pow(clamp(c.r * 0.3 + c.g * 0.59 + c.b * 0.11, 0.0, 1.0), 0.45)
+    ui.Color.over_srgb(hex(0x780000), hex(0xff7a7a), bright).with_alpha(c.a)
 }
 priv fn network_color(id: str) -> ui.Color {
     hex(match id {

@@ -45,7 +45,7 @@ pub fn Eng.desk_open(mut e: Eng) needs { All } {
     e.read_scheme()
 }
 pub fn Eng.read_scheme(mut e: Eng) needs { All } {
-    if std.os.target() is .Windows || !e.bus.live() || among(["Dark", "Light"], e.prefs.s("theme")) { return }
+    if std.os.target() is .Windows || !e.bus.live() || among(["Dark", "Light", "Blood"], e.prefs.s("theme")) { return }
     e.bus_call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.Settings", "Read", "ss", [txt("org.freedesktop.appearance"), txt("color-scheme")],
         job("desk.scheme"))
 }

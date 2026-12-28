@@ -383,7 +383,7 @@ pub fn Eng.bridge_action(mut e: Eng, op: str, args: V) needs { All } {
         e.login_busy()
         let mode = e.prefs.s("theme")
         let request = obj().ks("service", network_name(network_id(bridge))).kv("schema", schema.clone()).ks("domain", provider_domain(bridge, schema.s("url")))
-            .kb("local", bridge.starts_with("local-")).kb("dark", mode == "Dark" || mode == "System" && e.desk.dark)
+            .kb("local", bridge.starts_with("local-")).kb("dark", mode == "Dark" || mode == "Blood" || mode == "System" && e.desk.dark)
         let helper = sign_in_program()
         let j = job("accounts.web").ki("turn", e.generation).ks("step", step).ks("process", process)
         if helper.is_empty() { e.resume(j, obj().ks("out", "{\"unsupported\":true}"), ""); return }

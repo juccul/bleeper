@@ -240,7 +240,7 @@ priv fn prefs_rail(s: State, mut v: ui.View<Msg>, mut p: Pen, rail: f32) {
                 }
                 else {
                     place(mut v, "g", 12.0, 12.0, 20.0, 20.0) { mut v =>
-                        v.row("g", ui.Box { style: v.style(ui.Style { radius: 6.0, bg: .Some(hex(e.color)) }), ..centred(20.0, 20.0) }) { mut v =>
+                        v.row("g", ui.Box { style: v.style(ui.Style { radius: 6.0, bg: .Some(bled(l, hex(e.color))) }), ..centred(20.0, 20.0) }) { mut v =>
                             glyph(mut v, "g", e.glyph, 13.0, WHITE)
                         }
                     }
@@ -471,22 +471,23 @@ priv fn theme_card(s: State, mut v: ui.View<Msg>, mut p: Pen, name: str, w: f32)
     let l = p.look
     let on = pref_text(s, "theme") == name
     let dark = name == "Dark"
-    let back = v.style(ui.Style { radius: 10.0, gradient: .Some(ui.Gradient { from: hex(0x0eb9eb), to: hex(0x883bd6) }), border_w: if on { 3.0 } else { 0.0 },
+    let red = Look { blood: name == "Blood" || l.blood, ..l }
+    let back = v.style(ui.Style { radius: 10.0, gradient: .Some(ui.Gradient { from: bled(red, hex(0x0eb9eb)), to: bled(red, hex(0x883bd6)) }), border_w: if on { 3.0 } else { 0.0 },
         border: .Some(l.blue) })
-    let screen = v.style(ui.Style { radius: 6.0, clip_children: true, bg: .Some(if dark { hex(0x25232d) } else { hex(0xfefefe) }) })
+    let screen = v.style(ui.Style { radius: 6.0, clip_children: true, bg: .Some(if name == "Blood" { hex(0x4d0404) } else if dark { hex(0x25232d) } else { hex(0xfefefe) }) })
     let iw = w - 14.0
     v.col(name, ui.Box { w: .Fixed(w), h: .Hug, gap: 7.0, align: .Center }) { mut v =>
         v.stack("p", ui.Box { style: back, ..fixed(w, 70.0) }) { mut v =>
-            v.on_click(pref("theme", q(name)))
+            v.on_click(act("themePick", name))
             place(mut v, "s", 7.0, 7.0, iw, 56.0) { mut v => v.stack("s", ui.Box { style: screen, ..fixed(iw, 56.0) }) { mut v =>
-                fill(mut v, "a", 0.0, 0.0, iw * 0.33, 56.0, ui.Style { bg: .Some(if dark { hex(0x484455) } else { hex(0xdedfe6) }) })
-                fill(mut v, "b", iw * 0.42, 10.0, iw * 0.39, 11.0, ui.Style { radius: 6.0, bg: .Some(if dark { hex(0x544d5e) } else { hex(0xe7e7ec) }) })
+                fill(mut v, "a", 0.0, 0.0, iw * 0.33, 56.0, ui.Style { bg: .Some(if name == "Blood" { hex(0x7c0c0c) } else if dark { hex(0x484455) } else { hex(0xdedfe6) }) })
+                fill(mut v, "b", iw * 0.42, 10.0, iw * 0.39, 11.0, ui.Style { radius: 6.0, bg: .Some(if name == "Blood" { hex(0x8f1414) } else if dark { hex(0x544d5e) } else { hex(0xe7e7ec) }) })
                 fill(mut v, "c", iw * 0.59, 30.0, iw * 0.36, 11.0, ui.Style { radius: 6.0, bg: .Some(l.accent) })
                 if name == "System" { fill(mut v, "d", iw * 0.51, -18.0, iw, 100.0, ui.Style { rotation: 24.0, bg: .Some(hex(0x171b2b, 0.655)) }) }
             } }
         }
         button(s, mut v, mut p, "b", name, ButtonLook { h: 24.0, kind: if on { .Primary } else { .Subtle }, ink: if on { WHITE } else { l.ink } },
-            pref("theme", q(name)))
+            act("themePick", name))
     }
 }
 priv fn looks_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
@@ -559,9 +560,11 @@ priv fn looks_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
         menu_line(s, mut v, mut p, w, "Zoom", "zoom", [("${n * 10}", "${n * 10}%") for n in 8..17i64], "", true)
     })
     sheet(s, mut v, mut p, "theme", w, "Theme", { mut v, mut p, w =>
-        let side = min(118.0, w / 3.0 - 12.0)
+        let names = opts("Light|Dark|System")
+        if s.on("prefs:blood") || pr.s("theme") == "Blood" { names.push(("Blood", "Blood")) }
+        let side = min(118.0, w / names.len().to_f32() - 12.0)
         v.row("cards", ui.Box { h: .Hug, gap: 10.0, justify: .Center }) { mut v =>
-            for name in ["Light", "Dark", "System"] { theme_card(s, mut v, mut p, name, side) }
+            for e in names { theme_card(s, mut v, mut p, e.0, side) }
         }
         say(s, mut v, mut p, "t", "Theme color", 13.0, REGULAR, l.ink)
         swatches(s, mut v, mut p, "tint", w, pr.s("themeColor"), "prefText", "themeColor")
@@ -839,7 +842,7 @@ priv fn plus_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
     let l = p.look
     let plan = plan_of(s)
     v.row("head", ui.Box { h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { top: 9.0, left: 4.0 } }) { mut v =>
-        v.row("g", ui.Box { style: v.style(ui.Style { radius: 12.0, bg: .Some(hex(0x154cff)) }), ..centred(42.0, 42.0) }) { mut v =>
+        v.row("g", ui.Box { style: v.style(ui.Style { radius: 12.0, bg: .Some(bled(l, hex(0x154cff))) }), ..centred(42.0, 42.0) }) { mut v =>
             glyph(mut v, "g", "plus", 28.0, WHITE)
         }
         v.col("t", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>

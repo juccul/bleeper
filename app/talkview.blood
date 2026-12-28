@@ -26,7 +26,7 @@ priv fn conversation(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk) {
         std.f32.sin(left * 38.0) * decay * 8.0
     } else { 0.0 }
     v.stack("talk", ui.Box { pad: ui.Insets { left: max(0.0, swing), right: max(0.0, 0.0 - swing) }, ..fixed(t.w, t.h) }) { mut v =>
-        if wall.starts_with("#") { fill(mut v, "wall", 0.0, 0.0, t.w, t.h, ui.Style { bg: .Some(parse_color(wall, l.canvas)), radius: 10.0 }) }
+        if wall.starts_with("#") { fill(mut v, "wall", 0.0, 0.0, t.w, t.h, ui.Style { bg: .Some(if l.blood { l.canvas } else { parse_color(wall, l.canvas) }), radius: 10.0 }) }
         else if rooted(wall) {
             let w = px(s, t.w - 4.0)
             let h = px(s, t.h - 4.0)
@@ -443,7 +443,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r
     let l = p.look
     let k = t.key
     let pr = s.pref()
-    let accent = parse_color(r.s("accent"), l.accent)
+    let accent = if l.blood { l.accent } else { parse_color(r.s("accent"), l.accent) }
     let route = route_of(s, k)
     let editing = in_edit(c)
     queue_strip(s, mut v, mut p, k, c, w, accent)
@@ -555,7 +555,7 @@ priv fn composer(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r
         let busy = false
         for f in c.files { if f.b("uploading") { busy = true } }
         icon_button(s, mut v, mut p, "send", if editing { "check" } else { "arrow-up" },
-            IconLook { size: 36.0, round: 18.0, icon: 20.0, ink: WHITE, fill: if ready { accent } else if l.dark { hex(0x41444c) } else { hex(0xb5bac4) },
+            IconLook { size: 36.0, round: 18.0, icon: 20.0, ink: WHITE, fill: if ready { accent } else if l.blood { l.divider } else if l.dark { hex(0x41444c) } else { hex(0xb5bac4) },
                 off: busy, hint: if editing { "Save Edit" } else { "Send" } }, act("talkIn", "$k send"))
         context(mut v, p.roll, "sendMenu", k)
     }

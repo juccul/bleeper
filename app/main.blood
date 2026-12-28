@@ -453,7 +453,7 @@ priv fn run() -> u8 needs { Wire, lean.Mem, std.sys.Host, ui.WindowHost } {
         p.hands = s.pref().b("handCursor")
         let pr = s.pref()
         let theme = pr.s("theme")
-        p.look = look(theme == "Dark" || theme != "Light" && s.system_dark, pr.s("accent"), pr.s("themeColor"))
+        p.look = look(theme == "Dark" || theme != "Light" && s.system_dark, pr.s("accent"), if theme == "Blood" { theme.clone() } else { pr.s("themeColor") })
         live = r.next(mut s,
             { s, mut sh => shell(s, mut sh) },
             { id, s, mut v => draw(id, s, mut v, mut p) },
@@ -479,7 +479,7 @@ priv fn swap_front(mut s: State, mut p: Pen) {
 priv fn resting(s: State) -> bool { s.now - s.active > 10000 }
 /// Windows, timers and the engine's socket.
 priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
-    let theme: ui.tokens.Theme = if s.pref().s("theme") == "Dark" { .Dark } else { .Light }
+    let theme: ui.tokens.Theme = if among(s.pref().s("theme"), "Dark Blood") { .Dark } else { .Light }
     let kept = s.pref().get("windowSize").items()
     let size = if !s.big {
         ui.app.Size.new(330.0, 620.0)

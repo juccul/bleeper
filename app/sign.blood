@@ -35,7 +35,7 @@ priv fn sign_in(s: State, mut v: ui.View<Msg>, mut p: Pen) {
                 let tight = 1.1 * (title.len().to_f32() - 1.0)
                 while size > 23.0 && span_of(mut v, p, title, size, SEMIBOLD) - tight > w - 20.0 { size -= 1.0 }
                 // Set tighter than the font spaces it, letter by letter.
-                let purple = if l.dark { hex(0xae96ff) } else { hex(0x805bfa) }
+                let purple = if l.dark { bled(l, hex(0xae96ff)) } else { hex(0x805bfa) }
                 let left = std.f32.round((w - span_of(mut v, p, title, size, SEMIBOLD) + tight) / 2.0)
                 let big = v.style(ink(size, SEMIBOLD, purple))
                 if !s.tongue.name.is_empty() {

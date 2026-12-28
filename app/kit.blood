@@ -451,7 +451,7 @@ priv fn hint(s: State, mut v: ui.View<Msg>, mut p: Pen, text: str, id: ui.Id, h:
     let dark = p.look.dark
     let wrap = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, enter_dy: 4.0, transition: .Curve(M_QUICK) })
     let box = v.style(ui.Style {
-        bg: .Some(if dark { hex(0xeeeeef) } else { hex(0x29292d) }), radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), overlay: true, blocks_input: false
+        bg: .Some(if dark { bled(p.look, hex(0xeeeeef)) } else { hex(0x29292d) }), radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), overlay: true, blocks_input: false
         shadow_blur: 10.0, shadow_alpha: 0.2, shadow_dy: 2.0
     })
     v.col("hint", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), pad: ui.Insets { top: h + 5.0 }, style: wrap }) { mut v =>
@@ -530,7 +530,7 @@ priv fn button(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, o
     let st = v.style(ui.Style {
         radius: if o.round >= 0.0 { o.round } else { o.h / 2.0 }, bg: .Some(back), hover_bg: if o.off { .None } else { .Some(tint(back, l.hover)) }
         opacity: faint(p.look, o.off, 0.4), pressed_opacity: if o.off { .None } else { .Some(0.75) }
-        gradient: if o.kind == .Gradient { .Some(ui.Gradient { from: hex(0x234dff), to: hex(0x534dff) }) } else { .None }
+        gradient: if o.kind == .Gradient { .Some(ui.Gradient { from: bled(l, hex(0x234dff)), to: bled(l, hex(0x534dff)) }) } else { .None }
         transition: .Curve(M_QUICK)
     })
     if !o.off { hand(mut v, mut p, key) }
@@ -548,7 +548,7 @@ priv fn button(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, o
 priv fn toggle(mut v: ui.View<Msg>, p: Pen, key: str, on: bool, move msg: Msg) {
     let l = p.look
     let offset = v.spring("switch:$key", if on { 14.0 } else { 0.0 }, ui.motion.Token { enter: M_QUICK, exit: M_QUICK })
-    let track = v.style(ui.Style { radius: 9.0, bg: .Some(if on { l.accent } else if l.dark { hex(0x545861) } else { hex(0xb9bec8) }),
+    let track = v.style(ui.Style { radius: 9.0, bg: .Some(if on { l.accent } else if l.blood { l.divider } else if l.dark { hex(0x545861) } else { hex(0xb9bec8) }),
         transition: .Curve(M_QUICK) })
     let knob = v.style(ui.Style { radius: 6.5, bg: .Some(WHITE), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.18 })
     v.row(key, ui.Box { style: track, align: .Center, pad: ui.Insets { left: 2.5 + offset }, ..fixed(32.0, 18.0) }) { mut v =>
@@ -592,13 +592,13 @@ priv fn portrait(s: State, mut p: Pen, url: str, side: f32) -> Option<ui.ImageId
         .None
     }
 }
-priv fn shade(name: str) -> ui.Gradient {
-    let c = avatar_color(name)
+priv fn shade(l: Look, name: str) -> ui.Gradient {
+    let c = bled(l, avatar_color(name))
     ui.Gradient { from: ui.Color.over_srgb(c, WHITE, 0.337), to: ui.Color.over_srgb(c, hex(0), 0.107), vertical: true }
 }
 priv fn initial(s: State, mut v: ui.View<Msg>, mut p: Pen, name: str, side: f32, group: bool = false) {
-    let st = v.style(ui.Style { radius: if group { std.f32.round(side * 0.34) } else { side / 2.0 }, bg: .Some(avatar_color(name)),
-        gradient: .Some(shade(name)) })
+    let st = v.style(ui.Style { radius: if group { std.f32.round(side * 0.34) } else { side / 2.0 }, bg: .Some(bled(p.look, avatar_color(name))),
+        gradient: .Some(shade(p.look, name)) })
     let text = initials(name)
     let n = std.text.char_count(text)
     v.row("i", ui.Box { style: st, ..centred(side, side) }) { mut v =>
@@ -648,7 +648,7 @@ priv fn avatar(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, f: Face) {
                 let h = std.f32.round(size * 0.414)
                 let gap = max(1.0, size * 0.046)
                 let eye = v.style(ui.Style { radius: w * 0.44, bg: .Some(WHITE) })
-                let pupil = v.style(ui.Style { radius: w * 0.2, bg: .Some(hex(0xadadb2)) })
+                let pupil = v.style(ui.Style { radius: w * 0.2, bg: .Some(bled(p.look, hex(0xadadb2))) })
                 v.row("e", ui.Box { h: .Fill, align: .Center, justify: .Center, gap }) { mut v =>
                     for i in 0..2u64 {
                         v.col_ix(i, ui.Box { style: eye, align: .End, justify: .End, pad: ui.Insets.all(1.0), ..fixed(w, h) }) { mut v =>
@@ -670,7 +670,7 @@ priv fn avatar(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, f: Face) {
 priv fn network(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, id: str, size: f32) {
     let mono = !s.pref().b("colorNetworks")
     let st = v.style(ui.Style {
-        radius: std.f32.round(size * 0.32), bg: .Some(if mono { hex(0x71717b) } else { network_color(id) })
+        radius: std.f32.round(size * 0.32), bg: .Some(bled(p.look, if mono { hex(0x71717b) } else { network_color(id) }))
     })
     v.row(key, ui.Box { style: st, ..centred(size, size) }) { mut v =>
         glyph(mut v, "g", if id == "googlevoice" { "phone" } else if id != "beeper" && known_network(id) { "net-$id" } else { "message-circle" },

@@ -611,7 +611,7 @@ priv fn message(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, ro
     let most = max(100.0, min(586.0, min(width * 0.72, width - left - 58.0)))
     let pad: f32 = if minimal { 0.0 } else { 11.0 }
     let rise: f32 = if minimal { 0.0 } else { 8.0 }
-    let accent = parse_color(room.s("accent"), l.accent)
+    let accent = if l.blood { l.accent } else { parse_color(room.s("accent"), l.accent) }
     let ink = if mine && !minimal { WHITE } else { l.ink }
     let soft = if mine && !minimal { hex(0xffffff, 0.82) } else { l.hint }
     let size: f32 = if room.i("fontSize") > 0 { room.i("fontSize").to_f32() } else if pr.i("textSize") > 0 { pr.i("textSize").to_f32() } else { 13.0 }
@@ -643,7 +643,7 @@ priv fn message(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, ro
     }
     let slant = deleted || locked || kind == "emote"
     let text_size = if emoji { 37.0 } else { size }
-    let link_ink = if mine { WHITE } else if l.dark { hex(0x81aeff) } else { hex(0x0046d1) }
+    let link_ink = if mine { WHITE } else if l.dark { bled(l, hex(0x81aeff)) } else { hex(0x0046d1) }
     let bkey = if want_carets { "msgc:$k:$id" } else { "msg:$k:$id" }
     let body = if has_body {
         body_of(s, mut v, mut p, bkey, id, plain, rich_tag, text_size, room_w, if deleted || locked { soft } else { ink }, link_ink,
