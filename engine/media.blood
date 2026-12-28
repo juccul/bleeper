@@ -1,0 +1,725 @@
+namespace engine
+
+// Attachments: fetching and keeping them, sending them, and what the disk holds.
+
+pub fn Eng.media_folder(e: Eng) -> str { if e.h.folder.is_empty() { "" } else { "${e.h.folder}/media" } }
+pub fn key_for(src: str) -> str { hex_of(std.crypto.sha256(std.bytes.of_str(src).view_of())) }
+/// Whether a file really lies in a folder, links resolved.
+pub fn inside(root: str, file: str) -> bool needs { All } {
+    if root.is_empty() || file.is_empty() { return false }
+    let base = real_path(root)
+    let path = real_path(file)
+    !base.is_empty() && path.starts_with("$base/") && file_info(path).regular
+}
+/// A file's address the way the interface and other programs write it.
+pub fn file_url(path: str) -> str {
+    if path.is_empty() { return "" }
+    "file://${if std.os.target() is .Windows && !path.starts_with("/") { "/" } else { "" }}${percent(path, "-._~!$&'()*+,;=:@/")}"
+}
+pub fn percent(s: str, keep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if alnum(c) { out.push_byte(c); continue }
+        let plain = false
+        for k in 0..keep.len() { if keep.byte(k) == c { plain = true } }
+        if plain { out.push_byte(c) } else { out.push_str("%${std.text.upper(hex_of([c]))}") }
+    }
+    out.to_str() ?? ""
+}
+pub fn unpercent(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let a = nibble(s.byte(i + 1))
+            let b = nibble(s.byte(i + 2))
+            if a < 16 && b < 16 { out.push_byte(a * 16 + b); i += 3; continue }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+pub fn nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 99 }
+}
+/// The path of a file address, or of a plain path.
+pub fn local_file(s: str) -> str {
+    if std.os.target() is .Windows {
+        let at = (if s.starts_with("file:///") { unpercent(skip_start(s, 8)) } else if s.starts_with("file://") { "//${unpercent(skip_start(s, 7))}" } else { s.clone() }).replace("\\", "/")
+        return if rooted(at) { at } else { "" }
+    }
+    if s.starts_with("file://") { let rest = skip_start(s, 7); return if rest.starts_with("/") { unpercent(rest) } else { "" } }
+    if s.starts_with("/") { s.clone() } else { "" }
+}
+
+pub fn Eng.discard_media(mut e: Eng, content: V) needs { All } {
+    let root = e.media_folder()
+    if root.is_empty() { return }
+    let info = content.get("info")
+    for url in [media_url(content), or(info.s2("thumbnail_file", "url"), info.s("thumbnail_url"))] {
+        if !url.starts_with("mxc://") && !url.starts_with("localmxc://") { continue }
+        let key = key_for(url)
+        let path = "$root/${left(key, 2)}/$key"
+        if inside(root, path) { let _ = delete_file(path) }
+        if e.s.transfers.contains(url) { e.s.discard.insert(url.clone(), true) }
+        e.s.files.remove(url)
+        let _ = e.s.attempted.remove(url)
+    }
+}
+pub fn Eng.recording_path(e: Eng) -> str needs { All } {
+    let root = e.media_folder()
+    if root.is_empty() || !private_folder("$root/outgoing") { return "" }
+    "$root/outgoing/${uuid()}.m4a"
+}
+pub fn Eng.discard_recording(e: Eng, path: str) needs { All } {
+    let root = e.media_folder()
+    if !root.is_empty() && inside("$root/outgoing", path) { let _ = delete_file(path) }
+}
+
+priv fn Eng.transfers_changed(mut e: Eng) needs { All } { e.chat("transferChanged") }
+priv fn Eng.fetched(mut e: Eng, key: str, path: str, why: str) needs { All } {
+    let waiting = e.s.downloads.remove(key) ?? []
+    e.s.transfers.remove(key)
+    let ok = !path.is_empty() && inside(e.media_folder(), path)
+    if ok {
+        e.s.files.insert(key.clone(), path.clone())
+        e.s.attempted.remove(key)
+        e.chat("mediaReady", [txt(key), txt(file_url(path))])
+    } else {
+        e.s.attempted.insert(key.clone(), now())
+        e.chat("mediaError", [txt(key), txt(why)])
+    }
+    for w in waiting { e.answer(w, txt(if ok { path } else { "" }), "") }
+    e.transfers_changed()
+}
+/// Whether an address names a file on a server, with nothing odd in it.
+priv fn media_address(src: str) -> bool {
+    let rest = if src.starts_with("mxc://") { skip_start(src, 6) } else if src.starts_with("localmxc://") { skip_start(src, 11) } else { return false }
+    let host = before(rest, "/")
+    rest.contains("/") && !host.is_empty() && !host.contains("@") && !after(rest, "/").is_empty() && !rest.contains("..")
+}
+/// Whether the details that open an encrypted file are there. Newer files
+/// carry a FLOE key and header in place of Matrix's key and hashes.
+pub fn sealed(file: V, src: str) -> bool {
+    file.s("url") == src && (file.has("key") && file.has("hashes") || file.has("floe_key") && file.has("floe_header"))
+}
+/// The address of a file that is here, or nothing. It never fetches.
+pub fn Eng.at_hand(mut e: Eng, src: str) -> str needs { All } {
+    if src.is_empty() || !media_address(src) { return "" }
+    let hash = key_for(src)
+    let path = e.s.files.get_cloned(src) ?? "${e.media_folder()}/${left(hash, 2)}/$hash"
+    if inside(e.media_folder(), path) { file_url(path) } else { "" }
+}
+/// Use an existing thumbnail even when automatic downloads are turned off.
+pub fn Eng.local_preview(mut e: Eng, mut row: V) needs { All } {
+    let kind = row.s("kind")
+    if !among(["image", "sticker", "video"], kind) || row.b("redacted") { return }
+    let file = e.at_hand(row.s("thumbnail"))
+    if file.is_empty() && kind != "video" { file = e.at_hand(row.s("src")) }
+    if !file.is_empty() { row.sets("localFile", file) }
+}
+/// The address of a file on this computer, or nothing while it is fetched.
+/// `then` gets the path, empty when it could not be fetched.
+pub fn Eng.fetch(mut e: Eng, src: str, file: V, asked: bool, move then: V = V {}, lane: str = "view", move other: V = V {}) -> str needs { All } {
+    if !e.h.is_open() || src.is_empty() || src.len() > 4096 { return "" }
+    let root = e.media_folder()
+    if src.starts_with("file:") {
+        let path = local_file(src)
+        if !inside(root, path) { return "" }
+        if then.kind == 'o' { e.answer(then, txt(path), "") }
+        return file_url(path)
+    }
+    if !media_address(src) { return "" }
+    if !file.is_empty() && !sealed(file, src) {
+        if then.kind == 'o' { e.answer(then, txt(""), "") }
+        e.chat("mediaError", [txt(src), txt("This attachment is missing its key.")])
+        return ""
+    }
+    let hash = key_for(src)
+    let dir = "$root/${left(hash, 2)}"
+    let path = "$dir/$hash"
+    let known = e.s.files.get_cloned(src) ?? path.clone()
+    if inside(root, known) {
+        e.s.files.insert(src.clone(), known.clone())
+        let url = file_url(known)
+        if then.kind == 'o' { e.answer(then, txt(known), "") }
+        return url
+    }
+    if !e.s.connected && asked {
+        e.chat("mediaError", [txt(src), txt("Reconnect to download the attachment.")])
+        return ""
+    }
+    if !asked { if e.s.attempted.get_cloned(src) is .Some(at) { if now() - at < 60000 {
+        // It failed a moment ago, maybe before its chat was open to hear it.
+        if lane == "view" { e.chat("mediaError", [txt(src), txt("The download didn’t finish.")]) }
+        return ""
+    } } }
+    if then.kind == 'o' { let list = e.s.downloads.remove(src) ?? []; list.push(move then); e.s.downloads.insert(src.clone(), move list) }
+    if e.s.active.contains(src) { return "" }
+    let task = obj().ks("src", src).ks("path", path).kv("file", file.clone()).ks("lane", if asked { "asked" } else { lane }).kv("other", move other)
+    if !queue_media(mut e.s.pending, move task) { return "" }
+    if e.s.connected && !e.s.transfers.contains(src) { e.s.transfers.insert(src.clone(), true); e.transfers_changed() }
+    e.pump()
+    ""
+}
+/// A speculative request must never demote a file the user is opening, or
+/// turn a phone retry into an ordinary background download.
+priv fn media_priority(lane: str) -> i64 {
+    match lane { "asked" => 5, "again" => 4, "view" => 3, "face" => 2, "ahead" => 1, _ => 0 }
+}
+priv fn queue_media(mut queue: Vec<V>, move task: V) -> bool {
+    let src = task.s("src")
+    if queue.find_index({ x => x.s("src") == src }) is .Some(i) {
+        if media_priority(queue[i].s("lane")) > media_priority(task.s("lane")) { return false }
+        let prior = queue.remove(i) ?? nil()
+        if task.get("file").is_empty() && !prior.get("file").is_empty() { task.set("file", prior.get("file")) }
+        if task.get("other").is_empty() && !prior.get("other").is_empty() { task.set("other", prior.get("other")) }
+    }
+    queue.push(move task)
+    true
+}
+/// How many files of a kind are fetched at once. Expired ones have to be sent
+/// again by the phone, so those go slowly.
+priv fn width_of(lane: str) -> i64 { match lane { "asked" => 16, "face" => 4, "again" => 2, "ahead" => 4, "idle" => 3, _ => 6 } }
+/// Starts waiting downloads, the latest request first: that is what is on screen.
+pub fn Eng.pump(mut e: Eng) needs { All } {
+    if !e.s.connected || !e.node.live() || !e.h.is_open() || e.s.pending.is_empty() { return }
+    let active: Map<str, i64> = Map.new()
+    let wanted = false
+    for k in e.s.active.keys_view() {
+        let lane = e.s.active.lookup(k) ?? ""
+        if lane != "idle" && lane != "face" { wanted = true }
+        let busy = active.lookup(lane) ?? 0
+        active.insert(lane.clone(), busy + 1)
+    }
+    if !wanted { for x in e.s.pending { let lane = x.s("lane"); if lane != "idle" && lane != "face" { wanted = true; break } } }
+    let i = e.s.pending.len()
+    while i > 0 {
+        i -= 1
+        let lane = e.s.pending[i].s("lane")
+        if lane == "idle" && wanted { continue }
+        let busy = active.lookup(lane) ?? 0
+        if busy >= width_of(lane) { continue }
+        let x = e.s.pending.remove(i) ?? obj()
+        let src = x.s("src")
+        let path = x.s("path")
+        let known = e.s.transfers.contains(src)
+        e.s.transfers.insert(src.clone(), true)
+        if !known { e.transfers_changed() }
+        if !private_folder(std.path.parent(path) catch { NotFound { .. } => "" }) { e.fetched(src, "", "The media folder is unavailable."); continue }
+        e.s.active.insert(src.clone(), lane.clone())
+        active.insert(lane.clone(), busy + 1)
+        let options = obj().ks("com.beeper.interactive_download_request", if lane == "asked" || lane == "again" { "true" } else { "false" })
+        let file = x.get("file")
+        e.call("downloadFileWithParams", [txt(src), txt(if file.is_empty() { "" } else { file.raw() }), txt("$path.part"), txt(options.raw())],
+            x.ks("do", "media.fetched"))
+    }
+}
+priv fn Eng.fetch_done(mut e: Eng, j: V, why: str) needs { All } {
+    let src = j.s("src")
+    let path = j.s("path")
+    let part = "$path.part"
+    e.s.active.remove(src)
+    if e.s.discard.contains(src) {
+        e.s.discard.remove(src)
+        delete_file(part)
+        e.fetched(src, "", "The message has disappeared.")
+        e.pump()
+        return
+    }
+    let moved = false
+    if why.is_empty() && file_info(part).size > 0 { moved = move_file(part, path) }
+    if moved { e.fetched(src, path, ""); e.pump(); return }
+    delete_file(part)
+    let lane = j.s("lane")
+    let other = j.get("other")
+    if !e.s.connected && lane != "asked" {
+        // The connection went away; it is fetched when it is back.
+        e.s.transfers.remove(src)
+        e.s.pending.push(j.clone())
+        return
+    }
+    if why == EXPIRED && lane != "asked" && lane != "again" { e.s.pending.push(j.clone().ks("lane", "again")) }
+    else {
+        e.fetched(src, "", if why == EXPIRED { "This file has expired. Try again while your phone is online." } else { or(why, "The download didn’t finish.") })
+        // Without its small version, the picture itself will do.
+        if !other.s("src").is_empty() { let _ = e.fetch(other.s("src"), other.get("file"), false) }
+    }
+    e.pump()
+}
+/// What the library process answers for a file the network no longer keeps.
+priv const EXPIRED: str = "expired"
+pub fn Eng.avatar(mut e: Eng, src: str) -> str needs { All } { let file = e.s.avatar_files.get_cloned(src) ?? obj(); e.fetch(src, file, false, V {}, "face") }
+
+/// Whether a link leads to a public website, so that asking about it cannot
+/// reach a private network.
+priv fn public_link(raw: str) -> bool {
+    if raw.len() > 2048 || !raw.starts_with("https://") && !raw.starts_with("http://") { return false }
+    for i in 0..raw.len() { let c = raw.byte(i); if c <= 32 || c == '"' || c == '<' || c == '>' || c == '\\' { return false } }
+    let place = before(before(before(after(raw, "://"), "/"), "?"), "#")
+    if place.contains("@") || place.contains("[") { return false }
+    let host = low(before(place, ":"))
+    if place.contains(":") { let port = after(place, ":"); if port != "80" && port != "443" { return false } }
+    if !host.contains(".") { return false }
+    for end in [".local", ".localhost", ".internal", ".lan", ".home.arpa"] { if host.ends_with(end) { return false } }
+    let last = after_last(chop_dot(host), ".")
+    !is_int(last) && !last.starts_with("0x")
+}
+priv fn chop_dot(s: str) -> str { if s.ends_with(".") { chop(s, 1) } else { s.clone() } }
+pub fn Eng.preview(mut e: Eng, raw: str) needs { All } {
+    if !e.s.connected || !e.h.is_open() || e.on("disableLinkPreview") || !public_link(raw) { return }
+    if e.s.cards.get_cloned(raw) is .Some(card) { e.chat("linkReady", [txt(raw), card]); return }
+    e.call("getLinkPreview", [txt(raw), txt("")], job("media.card").ks("link", raw))
+}
+priv fn Eng.card(mut e: Eng, raw: str, card: V, why: str) needs { All } {
+    if !why.is_empty() || e.on("disableLinkPreview") || card.s("og:title").is_empty() { return }
+    let result = obj().ks("link", raw).ks("title", left(simplified(card.s("og:title")), 300)).ks("description", left(simplified(card.s("og:description")), 650))
+        .ks("linkType", left(or(card.s("og:type"), "website"), 64))
+    if e.s.cards.len() >= 128 { e.s.cards.clear() }
+    e.s.cards.insert(raw.clone(), result.clone())
+    e.chat("linkReady", [txt(raw), move result])
+}
+pub fn Eng.preview_image(mut e: Eng, id: str, event: str) -> str needs { All } {
+    if !e.h.is_open() || !e.on("embeds") || !e.on("autoMedia") { return "" }
+    let m = e.h.find(id, event)
+    if m.redacted { return "" }
+    let cards = m.content.list("com.beeper.linkpreviews")
+    if cards.is_empty() { return "" }
+    let card = cards[0].clone()
+    let og = card.get("og")
+    for k in og.keys { card.set(k, og.get(k)) }
+    let file = card.get("beeper:image:encryption")
+    let src = or(file.s("url"), card.s("og:image"))
+    if !src.starts_with("mxc://") || card.i("matrix:image:size") > e.prefs.i("autoDownloadMB") * 1048576 { return "" }
+    e.fetch(src, file.object(), false)
+}
+priv fn Eng.neighbour(mut e: Eng, room: str, at: V, row: V, thread: str, next: bool) -> str needs { All } {
+    let way = if next { "ASC" } else { "DESC" }
+    let sql = "SELECT id FROM events INDEXED BY attachments WHERE room=? AND hidden=0 AND redacted=0 AND (stamp${if next { ">" } else { "<" }}? OR stamp=? AND rowid${if next { ">" } else { "<" }}?) AND kind IN ('image','sticker','video','file') AND id NOT GLOB '~*' AND (kind<>'file' OR lower(json_extract(content,'$.info.mimetype')) LIKE 'application/pdf%' OR lower(coalesce(json_extract(content,'$.filename'),body)) LIKE '%.pdf')${if thread.is_empty() { "" } else { " AND (id=? OR thread=?)" }} ORDER BY stamp $way,rowid $way LIMIT 1"
+    let args: Vec<V> = [txt(room), at.clone(), at.clone(), row.clone()]
+    if !thread.is_empty() { args.push(txt(thread)); args.push(txt(thread)) }
+    match e.h.db.row(sql, args) { .Some(r) => r[0].str(), .None => "" }
+}
+/// The media before and after one in a chat.
+pub fn Eng.adjacent_media(mut e: Eng, room: str, event: str, thread: str) -> V needs { All } {
+    if !e.h.is_open() || !e.known(room) { return obj() }
+    let at = match e.h.db.row("SELECT stamp,rowid FROM events WHERE room=? AND id=?", [txt(room), txt(event)]) { .Some(r) => r.clone(), .None => return obj() }
+    let previous = e.neighbour(room, at[0], at[1], thread, false)
+    let next = e.neighbour(room, at[0], at[1], thread, true)
+    let out = obj().ks("previous", previous).ks("next", next)
+    // The next step shows one of these, so both are fetched now.
+    let rows: Vec<V> = []
+    if e.on("autoMedia") {
+        for id in [previous, next] {
+            if id.is_empty() { continue }
+            let m = e.h.current(room, id)
+            e.ready_media(room, m)
+            rows.push(e.h.display(m, false))
+        }
+    }
+    out.kv("rows", list_of(move rows))
+}
+pub fn Eng.download(mut e: Eng, room: str, id: str, thumb: bool = false, lane: str = "view") -> str needs { All } {
+    if !e.h.is_open() { return "" }
+    let m = e.h.current(room, id)
+    let kind = m.kind()
+    if m.redacted || m.id.is_empty() || kind == "limited" { return "" }
+    // What comes on screen should play at once.
+    if thumb && lane == "view" && e.on("autoMedia") { e.ready_media(room, m) }
+    let info = m.content.get("info")
+    let src = media_url(m.content)
+    let file = m.content.get("file")
+    let other = obj()
+    let heavy = info.i("size") > e.prefs.ior("autoDownloadMB", 15) * 1048576
+    if thumb && (info.has("thumbnail_file") || info.has("thumbnail_url")) {
+        if !heavy && among(["image", "sticker"], kind) { other = obj().ks("src", src).kv("file", file.object()) }
+        file = info.get("thumbnail_file")
+        src = or(file.s("url"), info.s("thumbnail_url"))
+    } else if lane == "idle" && info.i("size") > 5 * 1048576 { return "" }
+    else if thumb && (kind != "sticker" && kind != "image" || heavy) { return "" }
+    e.fetch(src, file.object(), !thumb, V {}, lane, move other)
+}
+/// Has the network's app send the real photo or video of a shared post or
+/// story, which arrives as an edit of the message.
+pub fn Eng.resolve_media(mut e: Eng, room: str, id: str) needs { All } {
+    if !e.h.is_open() || e.s.resolving.contains(id) { return }
+    e.s.reels.retain(|x| x.s("id") != id)
+    let what = e.h.current(room, id).content.get("com.beeper.unresolved_media")
+    let b = e.mv(room, "bridge")
+    let bridge = bridge_name(b)
+    let person = b.s2("channel", "fi.mau.receiver")
+    if !e.s.connected || what.is_empty() || bridge.is_empty() || person.is_empty() { e.chat("mediaResolve", [txt(id), txt("failed")]); return }
+    e.s.resolving.insert(id.clone(), true)
+    e.chat("mediaResolve", [txt(id), txt("loading")])
+    e.after(30000, job("media.resolving").ks("room", room).ks("id", id), "resolve:$id")
+    e.call("resolveMedia", [txt(bridge), txt(person), txt(id), txt(what.raw())], job("media.resolved").ks("room", room).ks("id", id))
+}
+priv fn Eng.unresolved(mut e: Eng, room: str, id: str) needs { All } {
+    if e.s.resolving.remove(id) is .None { return }
+    e.cancel("resolve:$id")
+    let m = e.h.current(room, id)
+    let done = !m.content.has("com.beeper.unresolved_media")
+    e.chat("mediaResolve", [txt(id), txt(if done { "" } else { "failed" })])
+    if done { e.ready_media(room, m) }
+    e.next_reel()
+}
+/// An edit replaced a shared post by its video.
+pub fn Eng.resolved(mut e: Eng, room: str, id: str) needs { All } { if e.s.resolving.contains(id) { e.unresolved(room, id) } }
+/// Gets an attachment ready before it is opened: shared posts are resolved,
+/// and files of a reasonable size are fetched whole.
+pub fn Eng.ready_media(mut e: Eng, room: str, m: Msg) needs { All } {
+    if m.redacted { return }
+    let id = m.id.clone()
+    if m.content.has("com.beeper.unresolved_media") {
+        if e.s.resolving.contains(id) || e.s.tried.contains(id) { return }
+        e.s.reels.retain(|x| x.s("id") != id)
+        e.s.reels.push(obj().ks("room", room).ks("id", id))
+        if e.s.reels.len() > 24 { let _ = e.s.reels.remove(0) ?? nil() }
+        e.next_reel()
+        return
+    }
+    let kind = m.kind()
+    if !among(["image", "video", "voice", "audio", "file"], kind)
+            || m.content.get("info").i("size") > (if kind == "file" { min(e.prefs.ior("autoDownloadMB", 15), 5) } else { e.prefs.ior("autoDownloadMB",
+                    15) }) * 1048576 {
+        return
+    }
+    let file = m.content.get("file")
+    let _ = e.fetch(media_url(m.content), file.object(), false, V {}, "ahead")
+}
+/// Two at a time, so that the network is not flooded.
+pub fn Eng.next_reel(mut e: Eng) needs { All } {
+    while e.s.connected && e.s.resolving.len() < 2 {
+        if e.s.reels.is_empty() { return }
+        let x = e.s.reels.pop() ?? obj()
+        e.s.tried.insert(x.s("id"), true)
+        e.resolve_media(x.s("room"), x.s("id"))
+    }
+}
+/// Fetches a message's file; the job gets its path. Problems are reported.
+pub fn Eng.load_media(mut e: Eng, room: str, event: str, move done: V) needs { All } {
+    if !e.h.is_open() { return }
+    let m = e.h.current(room, event)
+    let src = media_url(m.content)
+    if m.redacted || src.is_empty() || m.kind() == "limited" { e.error("The attachment is unavailable."); return }
+    if !e.s.connected && !e.s.files.contains(src) {
+        let hash = key_for(src)
+        if !inside(e.media_folder(), "${e.media_folder()}/${left(hash, 2)}/$hash") { e.error("Reconnect to download the attachment."); return }
+    }
+    let file = m.content.get("file")
+    let _ = e.fetch(src, file.object(), true, job("media.loaded").kv("then", move done))
+}
+pub fn Eng.save_as(mut e: Eng, room: str, event: str, dest: str) needs { All } {
+    let target = local_file(dest)
+    if !target.is_empty() { e.load_media(room, event, job("media.save").ks("target", target)) }
+}
+pub fn Eng.open_file(mut e: Eng, room: str, event: str) needs { All } { e.load_media(room, event, job("media.open")) }
+pub fn Eng.copy_image(mut e: Eng, room: str, event: str) needs { All } { e.load_media(room, event, job("media.copy")) }
+/// Opens something in the program meant for it.
+pub fn Eng.open_outside(mut e: Eng, what: str) needs { All } {
+    if std.os.target() is .Windows { let at = cstr(what); if Sys.open_outside(at.view_of()) == 0 { e.error("Couldn’t open this in another app.") }; return }
+    let _ = e.run(["xdg-open", what.clone()], quiet()) }
+priv fn safe_to_open(mime: str) -> bool {
+    // Never feed arbitrary executable, script or .desktop files to the shell.
+    mime == "application/pdf" || mime == "text/plain" || mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/")
+}
+
+/// The clipboard's picture as a file, or nothing.
+pub fn Eng.paste_image(mut e: Eng) -> str needs { All } {
+    if e.media_folder().is_empty() { return "" }
+    let path = "${chop(e.recording_path(), 4)}.png"
+    if std.os.target() is .Windows {
+        let at = cstr(path)
+        if Sys.paste_picture(at.view_of()) == 0 || image_size(path).0 <= 0 { delete_file(path); return "" }
+        return path
+    }
+    let script = if (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() {
+        "xclip -selection clipboard -t TARGETS -o | grep -qx image/png && xclip -selection clipboard -t image/png -o > \"$$1\""
+    } else {
+        "wl-paste --list-types | grep -qx image/png && wl-paste --type image/png > \"$$1\""
+    }
+    let (code, _) = finish(["timeout", "5", "sh", "-c", script, "sh", path.clone()], 6000)
+    let (w, _) = image_size(path)
+    if code != 0 || w <= 0 { delete_file(path); return "" }
+    let name = cstr(path)
+    Sys.chmod(name.view_of(), 0o600)
+    path
+}
+priv const PUT_IMAGE: str = "if [ -n \"$$WAYLAND_DISPLAY\" ]; then wl-copy --type image/png < \"$$1\"; else xclip -selection clipboard -t image/png -i \"$$1\"; fi >/dev/null 2>&1"
+
+/// Sends a file. The job gets the transaction, or why it failed; without one
+/// a problem is reported.
+pub fn Eng.send_file(mut e: Eng, id: str, data: V, move done: V = V {}, options: V = V {}) needs { All } {
+    let why = e.start_file(id, data, done, options)
+    if !why.is_empty() { e.answer(done, nil(), why) }
+}
+priv fn Eng.start_file(mut e: Eng, id: str, data: V, done: V, options: V) -> str needs { All } {
+    if !e.known(id) || !e.s.connected { return "Reconnect before attaching a file." }
+    if e.mb(id, "space") { return "Choose an account for the attachment." }
+    let path = local_file(data.s("file"))
+    let info = file_info(path)
+    if path.is_empty() || !info.regular || info.size <= 0 || read_start(path, 1).is_empty() { return "Select a readable, non-empty file." }
+    let mime = mime_of(path)
+    let kind = media_type(mime)
+    let name = file_name(or(data.s("filename"), file_name(path)))
+    let caption = data.s("caption")
+    if name.is_empty() || name == ".." || name == "." { name = "attachment" }
+    if data.b("voice") { name = "Voice message.m4a" }
+    let about = obj().ki("size", info.size).ks("mimetype", mime)
+    if kind == "image" { let (w, h) = image_size(path); if w > 0 { about.seti("w", w); about.seti("h", h) } }
+    if data.i("duration") > 0 { about.set("duration", data.get("duration")) }
+    let content = obj().ks("msgtype", "m.$kind").kv("info", about.clone()).ks("body", or(caption, name)).ks("filename", name)
+    add_reply(mut content, data)
+    if !caption.is_empty() && !data.list("mentions").is_empty() { content.set("m.mentions", obj().kv("user_ids", data.get("mentions"))) }
+    if !caption.is_empty() { e.format_text(id, mut content) }
+    if data.b("voice") {
+        content.set("org.matrix.msc3245.voice", obj())
+        content.set("org.matrix.msc1767.audio", obj().kv("duration", data.get("duration")))
+    }
+    let ty = if data.b("sticker") { "m.sticker" } else { "m.room.message" }
+    let refused = e.policy(id).attachment(ty, content)
+    if !refused.is_empty() { return refused }
+    if ty == "m.sticker" {
+        content.drop("msgtype"); content.drop("filename")
+        let bridge = data.get("stickerBridge")
+        if !bridge.is_empty() && network_id(bridge.s("network")) == e.ms(id, "network") && bridge.raw().len() < 8192 {
+            about.set("fi.mau.bridged_sticker", bridge)
+            content.set("info", move about)
+        }
+    }
+    let rest = job("media.uploaded").ks("id", id).kv("content", content).ks("type", ty).ks("path", path).ks("caption", caption).kv("done", done.clone())
+        .kv("options", options.clone()).kv("source", data.get("stickerSource")).ks("mime", mime).ks("name", name)
+    if id.ends_with(".localhost") {
+        let dir = "${e.media_folder()}/sent/${left(key_for(id), 12)}"
+        let dest = "$dir/${uuid()}_$name"
+        if !private_folder(dir) || !copy_private(path, dest) { return "Couldn’t stage this attachment." }
+        return e.post_file(rest, file_url(dest), obj())
+    }
+    e.call("beginFileUpload", [txt(id), yes(false)], rest.ks("do", "media.begun"))
+    ""
+}
+priv fn Eng.post_file(mut e: Eng, j: V, url: str, encrypted: V) -> str needs { All } {
+    if url.is_empty() { return "Beeper didn’t return a media URL." }
+    let id = j.s("id")
+    let content = j.get("content")
+    if encrypted.is_empty() { content.sets("url", url) } else { content.set("file", encrypted.clone().ks("url", url)) }
+    let ty = j.s("type")
+    let source = j.get("source")
+    if ty == "m.sticker" && !source.s("shortcode").is_empty() && e.known(source.s("room_id")) {
+        content.set("com.beeper.msc4459.image_source_packs", obj().kv(url, source))
+    }
+    let options = j.get("options")
+    let transaction = e.send(id, ty, content, options.object())
+    if transaction.is_empty() { return "Could not send this attachment." }
+    if !options.has("blast") && !options.has("schedule") { e.discard_recording(j.s("path")) }
+    let done = j.get("done")
+    if done.kind == 'o' { e.answer(done, txt(transaction), "") }
+    else { e.submitted(id, j.s("caption"), if relation(content) == "m.thread" { target(content) } else { "" }) }
+    ""
+}
+
+/// Removes files that can be fetched again.
+pub fn Eng.prune_media(mut e: Eng, days: i64, kinds: Vec<str>, manual: bool) needs { All } {
+    let root = e.media_folder()
+    if root.is_empty() || e.s.cleaning { return }
+    e.s.cleaning = true
+    e.transfers_changed()
+    e.work(obj().ks("task", "prune").ks("root", root).ki("days", days).kv("kinds", texts(kinds)), job("media.pruned").kb("manual", manual))
+}
+pub fn Eng.storage(mut e: Eng) needs { All } {
+    if !e.h.is_open() || e.s.scanning { return }
+    e.s.scanning = true
+    let rooms = arr()
+    for r in e.h.db.rows("SELECT room,count(*),sum(length(content)) FROM events WHERE hidden=0 GROUP BY room ORDER BY 3 DESC LIMIT 100") {
+        rooms.add(obj().kv("id", r[0].clone()).kv("count", r[1].clone()).kv("size", r[2].clone()).ks("name", e.room(r[0].str()).s("title")))
+    }
+    e.work(obj().ks("task", "size").ks("root", e.h.folder), job("media.sized").kv("rooms", move rooms))
+}
+
+// Chat photos.
+
+priv const OWN_PHOTO: str = "de.gematik.msc4431.room.avatar.private"
+pub fn Eng.can_change_photo(e: Eng, id: str, personal: bool) -> bool {
+    if !e.known(id) || !e.s.connected { return false }
+    let m = e.meta(id)
+    if m.b("invited") || m.b("request") { return false }
+    if personal { return !m.b("space") }
+    if e.s.union_rooms.contains(id) { return among(e.s.unions, id) && m.s("creator") == e.h.me }
+    (m.b("group") || m.b("notebook")) && Policy.of(m, e.features(m), id, e.h.me).state("m.room.avatar")
+}
+pub fn Eng.change_photo(mut e: Eng, id: str, edit: V) needs { All } {
+    if e.s.changing_photos.contains(id) { e.error("A chat photo is already being updated."); return }
+    let personal = edit.s("target") == "personal"
+    if !e.can_change_photo(id, personal) { e.error("You can’t change this photo right now."); return }
+    e.s.changing_photos.insert(id.clone(), true)
+    e.dirty(id)
+    let j = job("media.photo").ks("id", id).kb("personal", personal)
+    if edit.b("remove") { e.publish_photo(j, obj()); return }
+    if !edit.s("color").is_empty() && !e.mb(id, "notebook") { e.photo_done(j, obj(), "Choose a photo for this chat."); return }
+    let dir = "${e.media_folder()}/outgoing/photo-${left(uuid(), 8)}"
+    if !private_folder(dir) { e.photo_done(j, obj(), "Can’t prepare a photo in this profile."); return }
+    e.work(edit.clone().ks("task", "photo").ks("to", "$dir/avatar.png"), j.ks("do", "media.drawn").ks("path", "$dir/avatar.png"))
+}
+priv fn Eng.photo_done(mut e: Eng, j: V, data: V, why: str) needs { All } {
+    let id = j.s("id")
+    e.s.changing_photos.remove(id)
+    let path = j.s("path")
+    if !path.is_empty() { delete_file(path); let dir = cstr(folder_of(path)); let _ = Sys.rmdir(dir.view_of()) }
+    if !e.known(id) { return }
+    e.dirty(id)
+    if !why.is_empty() { e.error(why); return }
+    let m = e.meta(id)
+    if j.b("personal") { parse_room_account(mut m, OWN_PHOTO, data) } else { m.sets("avatar", data.s("url")) }
+    e.set_room(id, m)
+    e.chat("actionDone", [txt("photo"), txt(id)])
+}
+priv fn Eng.publish_photo(mut e: Eng, j: V, data: V) needs { All } {
+    let id = j.s("id")
+    let personal = j.b("personal")
+    if !e.can_change_photo(id, personal) { e.photo_done(j, obj(), "You no longer have permission to change this photo."); return }
+    let done = j.clone().ks("do", "media.published").kv("data", data.clone())
+    if personal { e.account_data(id, OWN_PHOTO, data, done) }
+    else if e.s.union_rooms.contains(id) { e.union_state(id, obj().ks("type", "m.room.avatar").ks("state_key", "").kv("content", data.clone()), done) }
+    else { e.set_state(id, "m.room.avatar", "", data, done) }
+}
+
+pub fn Eng.media_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let id = j.s("id")
+    match after(j.s("do"), ".") {
+        "fetched" => e.fetch_done(j, why)
+        "resolved" => if !why.is_empty() { e.unresolved(j.s("room"), id) }
+        "replaced" => e.resolved(j.s("room"), id)
+        "resolving" => e.unresolved(j.s("room"), id)
+        "card" => e.card(j.s("link"), v, why)
+        "loaded" => if v.str().is_empty() { e.error("Couldn’t download the attachment.") } else { e.answer(j.get("then"), v, "") }
+        "save" => e.work(obj().ks("task", "save").ks("from", v.str()).ks("to", j.s("target")), job("media.saved"))
+        "saved" => if v.str().is_empty() { e.error("Couldn’t save the file.") } else { e.notice("Saved ${file_name(v.str())}") }
+        "open" => if safe_to_open(mime_of(v.str())) { e.open_outside(v.str()) } else { e.notice("Save this file first, then open it in a trusted app.") }
+        "copy" => {
+            let to = "${runtime_folder()}/bleeper-copy-${uuid()}.png"
+            e.work(obj().ks("task", "png").ks("from", v.str()).ks("to", to), job("media.copying").ks("path", to))
+        }
+        "copying" => {
+            let path = j.s("path")
+            if v.str().is_empty() { delete_file(path); e.error("Couldn’t open this image."); return }
+            if std.os.target() is .Windows {
+                let at = cstr(path)
+                e.resume(job("media.copied").ks("path", path), nil(), if Sys.copy_picture(at.view_of()) != 0 { "" } else { "failed" })
+                return
+            }
+            let _ = e.run(["timeout", "5", "sh", "-c", PUT_IMAGE, "sh", path.clone()], job("media.copied").ks("path", path))
+        }
+        "copied" => { delete_file(j.s("path")); if why.is_empty() { e.notice("Image copied") } else { e.error("Couldn’t copy this image.") } }
+        "begun" => {
+            let src = v.str()
+            if !why.is_empty() || src.is_empty() { e.answer(j.get("done"), nil(), or(why, "Couldn’t start the upload.")); return }
+            e.s.transfers.insert(src.clone(), true)
+            e.transfers_changed()
+            e.call("completeFileUpload", [txt(src), txt(j.s("mime")), txt(j.s("name")), txt(j.s("path"))], j.clone().ks("do", "media.uploaded").ks("src", src))
+        }
+        "uploaded" => {
+            let src = j.s("src")
+            e.s.transfers.remove(src)
+            e.transfers_changed()
+            let file = v.object()
+            let issue = if !why.is_empty() {
+                why.clone()
+            } else if e.mb(id, "encrypted") && file.is_empty() {
+                "Missing encrypted media information."
+            } else {
+                e.post_file(j, src, file)
+            }
+            if !issue.is_empty() { e.answer(j.get("done"), nil(), issue) }
+        }
+        "pruned" => {
+            e.s.cleaning = false
+            let count = v.int()
+            if count > 0 {
+                e.s.files.clear(); e.s.attempted.clear()
+                // Invalidate embedded localFile paths as well as future lookups.
+                if !e.s.selected.is_empty() { e.update_messages() }
+                let feeds: Vec<str> = [f.key.clone() for f in e.s.feeds]
+                for key in feeds { e.feed_refresh(key, true) }
+                e.chat("mediaPruned")
+            }
+            if j.b("manual") { e.notice("Cleared $count cached files") }
+            e.transfers_changed()
+            if j.b("manual") { e.storage() }
+        }
+        "sized" => {
+            e.s.scanning = false
+            let going = e.s.transfers.len().to_i64() + if e.s.cleaning { 1 } else { 0 }
+            e.chat("storageReady", [obj().ki("total", v.i("total")).ki("media", v.i("media")).kv("rooms", j.get("rooms")).ki("transfers", going)])
+        }
+        "drawn" => {
+            if v.str().is_empty() { e.photo_done(j, obj(), "Couldn’t open this photo. Try a JPEG, PNG or WebP image."); return }
+            if !e.can_change_photo(id, j.b("personal")) { e.photo_done(j, obj(), "Reconnect and check your access to this chat."); return }
+            // State events need a plain address. Personal photos are account data.
+            e.call("beginFileUpload", [txt(id), yes(!j.b("personal"))], j.clone().ks("do", "media.photoBegun"))
+        }
+        "photoBegun" => {
+            let src = v.str()
+            if !why.is_empty() || src.is_empty() { e.photo_done(j, obj(), or(why, "Couldn’t start the photo upload.")); return }
+            e.call("completeFileUpload", [txt(src), txt("image/png"), txt("avatar.png"), txt(j.s("path"))],
+                j.clone().ks("do", "media.photoSent").ks("src", src))
+        }
+        "photoSent" => {
+            let personal = j.b("personal")
+            let src = j.s("src")
+            if !why.is_empty() { e.photo_done(j, obj(), why); return }
+            if personal && e.mb(id, "encrypted") && !sealed(v, v.s("url")) { e.photo_done(j, obj(), "Missing encrypted photo information."); return }
+            if !personal && v.has("key") { e.photo_done(j, obj(), "This image can’t be used as a public chat photo."); return }
+            if !src.starts_with("mxc://") && !src.starts_with("localmxc://") { e.photo_done(j, obj(), "No chat photo URL was returned."); return }
+            let data = if personal && !v.is_empty() { obj().kv("file", v.clone().ks("url", src)) } else { obj().ks("url", src) }
+            if personal { data.set("info", obj().ks("mimetype", "image/png").ki("size", file_info(j.s("path")).size)) }
+            e.publish_photo(j, data)
+        }
+        "published" => e.photo_done(j, j.get("data"), why)
+        _ => {}
+    }
+}
+
+test "file addresses" {
+    if std.os.target() is .Windows { assert file_url("C:/a b.png") == "file:///C:/a%20b.png" && local_file("file:///C:/a%20b.png") == "C:/a b.png" && local_file("C:\\a") == "C:/a"; return }
+    assert file_url("/a b/ü#1.png") == "file:///a%20b/%C3%BC%231.png" && local_file("file:///a%20b/%C3%BC%231.png") == "/a b/ü#1.png"
+    assert public_link("https://example.org/a?b=1") && !public_link("http://192.168.0.1/") && !public_link("https://nas.local/x")
+        && !public_link("https://a@b.org/") && !public_link("https://b.org:8080/")
+    assert media_address("mxc://beeper.com/abc") && !media_address("mxc://beeper.com/../a") && !media_address("mxc:///a")
+    assert unpercent("a%2") == "a%2"
+}
+test "a visible or manually opened photo keeps priority over speculative downloads" {
+    let queue: Vec<V> = []
+    let task = obj().ks("src", "mxc://home/one").kv("file", obj().ks("url", "mxc://home/one"))
+    assert queue_media(mut queue, task.clone().ks("lane", "idle"))
+    assert queue_media(mut queue, task.clone().ks("lane", "view"))
+    assert !queue_media(mut queue, task.clone().ks("lane", "ahead"))
+    assert queue.len() == 1 && queue[0].s("lane") == "view"
+    assert queue_media(mut queue, task.clone().ks("lane", "again"))
+    assert !queue_media(mut queue, task.clone().ks("lane", "view"))
+    assert queue_media(mut queue, obj().ks("src", "mxc://home/one").ks("lane", "asked"))
+    assert !queue_media(mut queue, task.clone().ks("lane", "idle"))
+    assert queue.len() == 1 && queue[0].s("lane") == "asked" && queue[0].s2("file", "url") == "mxc://home/one"
+}
+
+test "files of both kinds of encryption are accepted" {
+    assert sealed(parse("{\"url\":\"mxc://a/b\",\"key\":{},\"hashes\":{},\"iv\":\"x\"}"), "mxc://a/b")
+    assert sealed(parse("{\"url\":\"mxc://a/b\",\"floe_key\":\"k\",\"floe_header\":\"h\"}"), "mxc://a/b")
+    assert !sealed(parse("{\"url\":\"mxc://a/b\"}"), "mxc://a/b")
+        && !sealed(parse("{\"url\":\"mxc://a/c\",\"floe_key\":\"k\",\"floe_header\":\"h\"}"), "mxc://a/b")
+}
+
+/// Keeps a window of ours over the others. Only KDE lets a program ask for that.
+pub fn Eng.keep_above(mut e: Eng, title: str) needs { All } {
+    if std.os.target() is .Windows { e.tell(["above", title.clone()]); return }
+    if !(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").contains("KDE") { return }
+    let path = "${runtime_folder()}/bleeper-above.js"
+    if !write_private(path, std.bytes.of_str("for (const w of workspace.windowList()) if (w.caption == ${txt(title).raw()}) w.keepAbove = true;").view_of()) {
+        return
+    }
+    let call = "gdbus call --session --dest org.kde.KWin --object-path"
+    let script = "id=$$($call /Scripting --method org.kde.kwin.Scripting.loadScript \"$$1\" bleeper-above | tr -dc 0-9); $call /Scripting/Script$$id --method org.kde.kwin.Script.run; $call /Scripting --method org.kde.kwin.Scripting.unloadScript bleeper-above"
+    let _ = e.run(["sh", "-c", script, "sh", path], quiet(), "", 5000)
+}

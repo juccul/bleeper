@@ -1,0 +1,259 @@
+namespace engine
+
+// Files on this computer: where Bleeper keeps its own, and what others are.
+
+/// Whether a path starts at a root. On Windows that is a drive or a share, and
+/// inside Bleeper its parts are joined by "/" as well.
+pub fn rooted(path: str) -> bool {
+    if std.os.target() is .Windows { return path.starts_with("//") || path.len() > 2 && path.byte(1) == ':' && path.byte(2) == '/' }
+    path.starts_with("/")
+}
+/// One of the folders Windows names.
+pub fn win_folder(which: i32) -> str needs { Sys } {
+    let out = std.bytes.Bytes.zeroed(1024)
+    if Sys.folder(which, mut out.slice_mut(0, 1024)) == 0 { return "C:/Bleeper" }
+    written(out)
+}
+/// The path with links resolved, or nothing if it does not exist.
+pub fn real_path(path: str) -> str needs { Sys } {
+    if path.is_empty() || path.contains("\u{0}") { return "" }
+    let out = std.bytes.Bytes.zeroed(4097)
+    let name = cstr(path)
+    if Sys.realpath(name.view_of(), mut out.slice_mut(0, 4097)) == 0 { return "" }
+    let n: u64 = 0
+    while out.view_of()[n] != 0 { n += 1 }
+    utf8(out.view_of()[0..n])
+}
+@derive(Copy)
+pub struct Found { regular: bool = false, folder: bool = false, size: i64 = 0, changed: i64 = 0, mode: i64 = 0 }
+pub fn file_info(path: str) -> Found needs { std.sys.Host, Sys } {
+    let real = if rooted(path) { real_path(path) } else { "" }
+    if real.is_empty() { return Found {} }
+    let at: Option<std.sys.Stat> = try std.sys.Fs.lstat(real)
+    match at {
+        .Some(s) => Found { regular: s.kind is .File, folder: s.kind is .Dir, size: s.len.to_i64(), changed: std.i64.div_floor(s.modified.ns, 1000000),
+            mode: s.mode.to_i64() }
+        .None => Found {}
+    }
+}
+pub fn file_name(path: str) -> str { after_last(path, "/") }
+pub fn folder_of(path: str) -> str { chop(path, file_name(path).len() + 1) }
+pub fn app_folder() -> str needs { std.sys.Host, Sys } { folder_of(own_program()) }
+/// This program's file. An update while it runs puts a new one in its place.
+pub fn own_program() -> str needs { std.sys.Host, Sys } {
+    let here = real_path("/proc/self/exe")
+    if !here.is_empty() { return here }
+    if std.os.target() is .Windows { return real_path(std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }) }
+    let link = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    let gone = " (deleted)"
+    if link.ends_with(gone) { link[0..link.len() - gone.len()].clone() } else { link }
+}
+/// One of the files Bleeper comes with.
+pub fn asset(name: str) -> str needs { std.sys.Host, Sys } {
+    let here = app_folder()
+    for at in ["$here/../share/bleeper", "$here/../../share/bleeper", "$here/assets", "$here/engine", "$here/../assets", "$here/../engine"] {
+        if file_info("$at/$name").regular { return real_path("$at/$name") }
+    }
+    ""
+}
+pub fn read_file(path: str, most: u64 = 67108864) -> Option<Vec<u8>> needs { std.sys.Host } {
+    let b: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, most)
+    match b { .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)), .None => .None }
+}
+pub fn read_text(path: str, most: u64 = 67108864) -> str needs { std.sys.Host } {
+    match read_file(path, most) { .Some(b) => utf8(b.view_of()), .None => "" }
+}
+/// Replaces a file that only this user may read.
+pub fn write_private(path: str, data: [u8]) -> bool needs { std.sys.Host, Sys } {
+    let made: Option<()> = try std.sys.Fs.write_atomic(path, data)
+    if made is .None { return false }
+    let name = cstr(path)
+    Sys.chmod(name.view_of(), 0o600) == 0
+}
+pub fn delete_file(path: str) -> bool needs { std.sys.Host } { let gone: Option<()> = try std.sys.Fs.remove(path); gone is .Some(_) }
+pub fn move_file(from: str, to: str) -> bool needs { Sys } { let a = cstr(from); let b = cstr(to); Sys.rename(a.view_of(), b.view_of()) == 0 }
+pub fn make_folder(path: str) -> bool needs { std.sys.Host, Sys } {
+    let made: Option<()> = try std.sys.Fs.make_dir_all(path)
+    let _ = made
+    file_info(path).folder
+}
+pub fn copy_private(from: str, to: str) -> bool needs { std.sys.Host, Sys } {
+    let n: Option<u64> = try std.sys.Fs.copy_file(from, to)
+    if n is .None { return false }
+    let name = cstr(to)
+    Sys.chmod(name.view_of(), 0o600) == 0
+}
+pub fn list_folder(path: str) -> Vec<str> needs { std.sys.Host } {
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    match all { .Some(v) => [x.name.clone() for x in v], .None => [] }
+}
+/// A folder for what this session shows and forgets.
+pub fn runtime_folder() -> str needs { std.sys.Host, Sys } {
+    if std.os.target() is .Windows { let at = "${win_folder(2)}/Bleeper"; return if file_info(at).folder || make_folder(at) { at } else { win_folder(2) } }
+    let at = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    // Copies of a Flatpak share only their own part of it.
+    if !flatpak().is_empty() { return "$at/app/${flatpak()}" }
+    if file_info(at).folder { at } else { "/tmp" }
+}
+pub fn config_home() -> str needs { std.sys.Host, Sys } {
+    if std.os.target() is .Windows { return win_folder(1) }
+    let at = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    if at.starts_with("/") { at } else { "${home()}/.config" }
+}
+
+// What a file is.
+
+const KINDS: [(str, str); 60] = [
+    ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("png", "image/png"), ("gif", "image/gif"), ("webp", "image/webp"), ("svg", "image/svg+xml"), ("bmp",
+        "image/bmp"), ("tif", "image/tiff"), ("tiff", "image/tiff"), ("avif", "image/avif"), ("heic", "image/heic"), ("ico", "image/x-icon"),
+    ("mp4", "video/mp4"), ("m4v", "video/mp4"), ("mov", "video/quicktime"), ("webm", "video/webm"), ("mkv", "video/x-matroska"), ("avi",
+        "video/x-msvideo"), ("mpg", "video/mpeg"),
+    ("mp3", "audio/mpeg"), ("ogg", "audio/ogg"), ("oga", "audio/ogg"), ("opus", "audio/ogg"), ("wav", "audio/x-wav"), ("flac", "audio/flac"), ("m4a",
+        "audio/mp4"), ("aac", "audio/aac"),
+    ("pdf", "application/pdf"), ("zip", "application/zip"), ("gz", "application/gzip"), ("tar", "application/x-tar"), ("7z",
+        "application/x-7z-compressed"), ("rar", "application/vnd.rar"), ("json", "application/json"), ("xml", "application/xml"),
+    ("txt", "text/plain"), ("md", "text/markdown"), ("csv", "text/csv"), ("html", "text/html"), ("htm", "text/html"), ("css", "text/css"), ("js",
+        "text/javascript"), ("vcf", "text/vcard"), ("ics", "text/calendar"), ("log", "text/x-log"),
+    ("doc", "application/msword"), ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("xls",
+        "application/vnd.ms-excel"), ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    ("ppt", "application/vnd.ms-powerpoint"), ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("odt",
+        "application/vnd.oasis.opendocument.text"), ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"), ("rtf", "application/rtf"), ("epub", "application/epub+zip"), ("apk",
+        "application/vnd.android.package-archive"), ("tgs", "application/gzip"), ("lottie", "application/zip"), ("exe", "application/x-msdownload")
+]
+pub fn mime_of_name(name: str) -> str {
+    let ext = if name.contains(".") { low(after_last(name, ".")) } else { "" }
+    for (k, m) in KINDS { if k == ext { return m.clone() } }
+    ""
+}
+/// A file ending for a type, without the dot.
+pub fn ending_for(mime: str) -> str {
+    match mime { "audio/ogg" => return "ogg", "audio/wav" => return "wav", "text/plain" => return "txt", _ => {} }
+    for (k, m) in KINDS { if m == mime { return k.clone() } }
+    ""
+}
+priv fn has_at(b: [u8], at: u64, s: str) -> bool { at + s.len() <= b.len() && b[at..at + s.len()] == std.bytes.of_str(s).view_of() }
+/// The type its content shows, or what the name says.
+pub fn mime_of(path: str) -> str needs { Sys } {
+    let named = mime_of_name(path)
+    let start = read_start(path, 4096)
+    let b = start.view_of()
+    if b.len() == 0 { return or(named, "application/octet-stream") }
+    if b[0] == 0xff && b.len() > 2 && b[1] == 0xd8 && b[2] == 0xff { return "image/jpeg" }
+    if b[0] == 0x89 && has_at(b, 1, "PNG") { return "image/png" }
+    if has_at(b, 0, "GIF8") { return "image/gif" }
+    if has_at(b, 0, "RIFF") {
+        if has_at(b, 8, "WEBP") { return "image/webp" }
+        if has_at(b, 8, "WAVE") { return "audio/x-wav" }
+        if has_at(b, 8, "AVI ") { return "video/x-msvideo" }
+    }
+    if has_at(b, 0, "%PDF-") { return "application/pdf" }
+    if has_at(b, 0, "OggS") { return if named.starts_with("video/") || contains_bytes(b, "theora") { "video/ogg" } else { "audio/ogg" } }
+    if has_at(b, 0, "fLaC") { return "audio/flac" }
+    if has_at(b, 0, "ID3") || b[0] == 0xff && b.len() > 1 && b[1] & 0xe6 == 0xe2 { return "audio/mpeg" }
+    if has_at(b, 4, "ftyp") {
+        if has_at(b, 8, "avif") { return "image/avif" }
+        if has_at(b, 8, "heic") || has_at(b, 8, "mif1") { return "image/heic" }
+        if has_at(b, 8, "M4A") { return "audio/mp4" }
+        if has_at(b, 8, "qt") { return "video/quicktime" }
+        return if named.starts_with("audio/") { named } else { "video/mp4" }
+    }
+    if b[0] == 0x1a && b.len() > 3 && b[1] == 0x45 {
+        return if contains_bytes(b, "webm") { if named.starts_with("audio/") { named } else { "video/webm" } } else { "video/x-matroska" }
+    }
+    if has_at(b, 0, "BM") && named == "image/bmp" { return named }
+    if contains_bytes(b, "<svg") { return "image/svg+xml" }
+    if !named.is_empty() && !named.starts_with("image/") && !named.starts_with("video/") && !named.starts_with("audio/") { return named }
+    if has_at(b, 0, "PK") { return "application/zip" }
+    for c in b { if c == 0 { return or(named, "application/octet-stream") } }
+    let ok = !utf8(b[0..text_end(b)]).is_empty()
+    if ok { "text/plain" } else { or(named, "application/octet-stream") }
+}
+// A cut can fall inside a character.
+priv fn text_end(b: [u8]) -> u64 { let n = b.len(); let k: u64 = 0; while k < 3 && n > 0 && b[n - 1] >= 128 { n -= 1; k += 1 }; n }
+pub fn contains_bytes(b: [u8], s: str) -> bool {
+    let w = std.bytes.of_str(s)
+    if b.len() < w.len() { return false }
+    for i in 0..b.len() - w.len() + 1 { if b[i] == w[0] && b[i..i + w.len()] == w.view_of() { return true } }
+    false
+}
+pub fn read_start(path: str, n: u64) -> Vec<u8> needs { Sys } {
+    let name = cstr(path)
+    // Not a terminal, and never waiting on a pipe.
+    let fd = Sys.open(name.view_of(), CLOEXEC + NONBLOCK, 0)
+    if fd < 0 { return [] }
+    defer { let _ = Sys.close(fd) }
+    let out = std.bytes.Bytes.zeroed(n)
+    let have: u64 = 0
+    while have < n {
+        let got = Sys.read(fd, mut out.slice_mut(have, n))
+        if got <= 0 { break }
+        have += got.to_u64()
+    }
+    out.view_of()[0..have].to_vec()
+}
+/// A picture's size from its first bytes, turned the way it is shown.
+pub fn image_size(path: str) -> (i64, i64) needs { Sys } {
+    let data = read_start(path, 1048576)
+    let b = data.view_of()
+    if b.len() < 24 { return (0, 0) }
+    if b[0] == 0x89 && has_at(b, 1, "PNG") { return (big(b, 16, 4), big(b, 20, 4)) }
+    if has_at(b, 0, "GIF8") { return (le(b, 6, 2), le(b, 8, 2)) }
+    if has_at(b, 0, "RIFF") && has_at(b, 8, "WEBP") && b.len() > 30 {
+        if has_at(b, 12, "VP8X") { return (le(b, 24, 3) + 1, le(b, 27, 3) + 1) }
+        if has_at(b, 12, "VP8L") { let n = le(b, 21, 4); return (n % 16384 + 1, n / 16384 % 16384 + 1) }
+        return (le(b, 26, 2) % 16384, le(b, 28, 2) % 16384)
+    }
+    if has_at(b, 0, "BM") && b.len() > 26 { return (le(b, 18, 4), le(b, 22, 4)) }
+    if b[0] == 0xff && b[1] == 0xd8 {
+        let turned = false
+        let i: u64 = 2
+        while i + 9 < b.len() {
+            if b[i] != 0xff { return (0, 0) }
+            let m = b[i + 1]
+            if m == 0xff { i += 1; continue }
+            let len = big(b, i + 2, 2).to_u64()
+            if m == 0xe1 && len >= 8 && has_at(b, i + 4, "Exif") { turned = orientation(b[i + 10..min(b.len(), i + 2 + len)]) >= 5 }
+            if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+                let h = big(b, i + 5, 2)
+                let w = big(b, i + 7, 2)
+                return if turned { (h, w) } else { (w, h) }
+            }
+            i += 2 + len
+        }
+    }
+    (0, 0)
+}
+priv fn big(b: [u8], at: u64, n: u64) -> i64 { let v: i64 = 0; for i in 0..n { v = v * 256 + b[at + i].to_i64() }; v }
+/// The way a photo was held, from its Exif data: 1 upright, 3 upside down,
+/// 6 and 8 on a side, the others mirrored.
+pub fn orientation(t: [u8]) -> i64 {
+    if t.len() < 14 { return 1 }
+    let small = t[0] == 'I'
+    let at = if small { le(t, 4, 4) } else { big(t, 4, 4) }
+    if at < 8 || at + 2 > t.len().to_i64() { return 1 }
+    let p = at.to_u64()
+    let n = if small { le(t, p, 2) } else { big(t, p, 2) }
+    for k in 0..n.to_u64() {
+        let q = p + 2 + k * 12
+        if q + 12 > t.len() { return 1 }
+        let tag = if small { le(t, q, 2) } else { big(t, q, 2) }
+        if tag == 0x112 { let v = if small { le(t, q + 8, 2) } else { big(t, q + 8, 2) }; return if v >= 1 && v <= 8 { v } else { 1 } }
+    }
+    1
+}
+
+test "files are told apart by content" {
+    provide { std.sys.Host, Sys } {
+        let dir = "${runtime_folder()}/bleeper-files-${now()}"
+        assert make_folder(dir)
+        assert write_private("$dir/a.bin", std.bytes.of_str("GIF89a\u{5}\u{0}\u{7}\u{0}              ").view_of())
+        assert mime_of("$dir/a.bin") == "image/gif" && image_size("$dir/a.bin") == (5, 7)
+        assert write_private("$dir/b.txt", std.bytes.of_str("hello").view_of()) && mime_of("$dir/b.txt") == "text/plain"
+        assert file_info("$dir/b.txt").size == 5 && real_path("$dir/../${file_name(dir)}/b.txt") == "$dir/b.txt"
+        // A damaged photo has no size, and does no harm.
+        let bad: Vec<u8> = [0xff, 0xd8, 0xff, 0xe1, 0, 4, 'E', 'x', 'i', 'f', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        assert write_private("$dir/c.jpg", bad.view_of()) && image_size("$dir/c.jpg") == (0, 0)
+        let _ = std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,0 +1,386 @@
+namespace engine
+
+pub bundle All = { std.sys.Host, Sys, Enchant, lean.Mem }
+
+/// Rows keyed by ID. Only IDs changed since the last flush need a payload.
+pub struct Table {
+    ids: Vec<str> = []
+    rows: Map<str, Row> = Map.new()
+    changed: Set<str> = Set.new()
+    order: Vec<str> = []
+    dirty: bool = false
+}
+pub fn Table.len(t: Table) -> u64 { t.ids.len() }
+pub fn Table.get(t: Table, id: str) -> V { match t.rows.get_view(id) { .Some(r) => r.whole(), .None => obj() } }
+pub fn Table.has(t: Table, id: str) -> bool { t.rows.contains(id) }
+pub fn Table.upsert(mut t: Table, row: V) -> bool {
+    let id = row.s("id")
+    let next = row_of(row)
+    let known = false
+    if t.rows.get_view(id) is .Some(old) {
+        if old.raw == next.raw { return false }
+        known = true
+    }
+    if !known { t.ids.push(id.clone()) }
+    t.changed.insert(id.clone())
+    t.rows.insert(move id, move next)
+    t.dirty = true
+    true
+}
+pub fn Table.remove(mut t: Table, id: str) {
+    if !t.rows.contains(id) { return }
+    t.rows.remove(id)
+    t.changed.remove(id)
+    t.ids = [x.clone() for x in t.ids if x != id]
+    t.dirty = true
+}
+pub fn Table.replace(mut t: Table, list: Vec<V>) {
+    let keep: Map<str, bool> = Map.new()
+    let ids: Vec<str> = []
+    for row in list { let id = row.s("id"); keep.insert(id.clone(), true); ids.push(move id) }
+    for id in t.ids { if !keep.contains(id) { t.rows.remove(id); let _ = t.changed.remove(id) } }
+    for row in list { let _ = t.upsert(row) }
+    if ids != t.order { t.dirty = true }
+    t.ids = move ids
+}
+pub fn Table.index(t: Table, id: str) -> i64 {
+    for i in 0..t.ids.len() { if t.ids[i] == id { return i.to_i64() } }
+    -1
+}
+/// The inbox or the pinned chats: some of the chats, in an order.
+pub struct Lens {
+    pins: bool = false
+    ids: Vec<str> = []
+    order: Vec<str> = []
+}
+/// Another window's view of a chat or a thread.
+pub struct Feed {
+    key: str
+    room: str
+    root: str
+    range: Range = Range {}
+    view: V = V {}
+    table: Table = Table {}
+}
+/// What a network lets its chats do. Hundreds of chats share a few of these,
+/// so each is kept once and a chat's "features" only name it.
+pub struct Shape { is: V, raw: str }
+pub struct Timer { name: str, at: i64, job: V, kept: bool }
+
+/// Everything known about the signed-in account; dropped when it signs out.
+pub struct Sess {
+    device: str = ""
+    rooms: Map<str, V> = Map.new()
+    shapes: Map<str, Shape> = Map.new()
+    globals: V = V { kind: 'o' }
+    person: V = V { kind: 'o' }
+    typing: Map<str, Vec<str>> = Map.new()
+    typed_at: Map<str, i64> = Map.new()
+    unsent: Map<str, str> = Map.new()
+    deferred: Map<str, bool> = Map.new()
+    /// Read positions to ask the server about, and those asked since going online.
+    seek_reads: bool = false
+    seeking_read: bool = false
+    sought: Map<str, bool> = Map.new()
+    /// The few things asked about each chat's last message.
+    latest: Map<str, Row> = Map.new()
+    changed: Map<str, bool> = Map.new()
+    stale: Map<str, bool> = Map.new()
+    paginating: Map<str, bool> = Map.new()
+    ended: Map<str, bool> = Map.new()
+    timed: Map<str, bool> = Map.new()
+    next_expiry: i64 = 0
+    all: Table = Table {}
+    inbox: Lens = Lens {}
+    pinned: Lens = Lens { pins: true }
+    messages: Table = Table {}
+    feeds: Vec<Feed> = []
+    selected: str = ""
+    range: Range = Range {}
+    view: V = V { kind: 'o' }
+    seeking: str = ""
+    at_end: bool = false
+    connected: bool = false
+    first_sync: bool = true
+    viewed: str = ""
+    totals: V = V { kind: 'o' }
+    spaces: V = V { kind: 'a' }
+    labels: V = V { kind: 'a' }
+    scheduled: V = V { kind: 'a' }
+    saved: V = V { kind: 'a' }
+    accounts: V = V { kind: 'a' }
+    networks: V = V { kind: 'a' }
+    sessions: V = V { kind: 'a' }
+    login: V = V { kind: 'o' }
+    links: V = V { kind: 'o' }
+    reminders: V = V { kind: 'a' }
+    unread_threads: V = V { kind: 'a' }
+    reminders_by: Map<str, Map<str, V>> = Map.new()
+    saving_reminders: Map<str, bool> = Map.new()
+    refresh_reminders: bool = false
+    next_reminder: i64 = 0
+    threads_by: Map<str, Map<str, V>> = Map.new()
+    thread_updates: Map<str, bool> = Map.new()
+    writing_follows: Map<str, bool> = Map.new()
+    follow_queue: Map<str, Vec<(str, str)>> = Map.new()
+    label_of: Map<str, Vec<str>> = Map.new()
+    label_rooms: Map<str, bool> = Map.new()
+    labels_dirty: bool = false
+    next_label: i64 = 0
+    union_rooms: Map<str, bool> = Map.new()
+    changing_unions: Map<str, bool> = Map.new()
+    union_parents: Map<str, str> = Map.new()
+    union_sources: Map<str, Vec<str>> = Map.new()
+    unions: Vec<str> = []
+    merges_dirty: bool = false
+    pin_ranks: Map<str, i64> = Map.new()
+    pin_order: Vec<str> = []
+    saving_pins: bool = false
+    pending_refs: Vec<(str, str)> = []
+    ref_until: Map<str, i64> = Map.new()
+    fetching_refs: i64 = 0
+    creating_notebook: bool = false
+    editing_notes: Map<str, V> = Map.new()
+    changing_access: Map<str, bool> = Map.new()
+    changing_photos: Map<str, bool> = Map.new()
+    changing_ignored: bool = false
+    changing_pack: bool = false
+    avatar_files: Map<str, V> = Map.new()
+    in_flight: Map<str, bool> = Map.new()
+    staging: Map<str, bool> = Map.new()
+    uploading: Map<str, bool> = Map.new()
+    transfers: Map<str, bool> = Map.new()
+    attempted: Map<str, i64> = Map.new()
+    pending: Vec<V> = []
+    active: Map<str, str> = Map.new()
+    resolving: Map<str, bool> = Map.new()
+    tried: Map<str, bool> = Map.new()
+    reels: Vec<V> = []
+    /// Chats whose history is fetched ahead: those waiting, and those asked for.
+    ahead: Vec<V> = []
+    filling: Map<str, bool> = Map.new()
+    markup: Map<str, V> = Map.new()
+    list_rules: Map<str, str> = Map.new()
+    discard: Map<str, bool> = Map.new()
+    files: Map<str, str> = Map.new()
+    downloads: Map<str, Vec<V>> = Map.new()
+    awaited_emoji: Map<str, bool> = Map.new()
+    cards: Map<str, V> = Map.new()
+    language: Map<str, bool> = Map.new()
+    last_notice: Map<str, str> = Map.new()
+    bridges_started: Map<str, bool> = Map.new()
+    capabilities: Map<str, V> = Map.new()
+    fetching_caps: Map<str, bool> = Map.new()
+    contacts: Map<str, V> = Map.new()
+    waiting_contacts: Map<str, Vec<V>> = Map.new()
+    lookups: Map<str, V> = Map.new()
+    queries: Map<str, ContactQuery> = Map.new()
+    refreshing: bool = false
+    refresh_again: bool = false
+    process: str = ""
+    bridge: str = ""
+    writing_blasts: Map<str, bool> = Map.new()
+    next_blast: i64 = 0
+    next_cleanup: i64 = 0
+    cleaning: bool = false
+    scanning: bool = false
+    limited: V = V { kind: 'o' }
+    limited_fd: i32 = -1
+    batching: bool = false
+    after: Vec<V> = []
+    space: str = "inbox"
+    needle: str = ""
+    mode: str = ""
+}
+
+pub linear struct Eng {
+    h: History
+    s: Sess
+    prefs: V
+    ui: Pipe
+    door: i32
+    launches: i32
+    callers: Vec<Pipe>
+    node: Host
+    bus: Bus
+    kids: Vec<Kid>
+    hands: Vec<Hand>
+    /// When the window or the library last sent something; 0 once memory was given back since.
+    stirred: i64
+    /// The local day and distance to UTC the window last drew with.
+    day: str
+    queue: Vec<V>
+    timers: Vec<Timer>
+    touched: Vec<str>
+    last: Map<str, str>
+    events: Vec<V>
+    restart: bool = false
+    alive: bool
+    focused: bool
+    serial: i64
+    generation: i64
+    searching: i64
+    sign_in: i32
+    desk: Desk
+    api: Api
+    play: Player
+    gate: Gate
+    update: Update
+    conf: V
+    emoji: V
+    words: Words
+    /// The interface language, and its table as the interface gets it.
+    tongue: lean.Tongue
+    table: str
+}
+pub fn Eng.new() -> Eng {
+    Eng {
+        h: History.new(), s: Sess {}, prefs: obj(), ui: Pipe {}, door: -1, launches: -1, callers: [], node: Host {}, bus: Bus {}, kids: [], hands: [], stirred: 1, day: "", queue: []
+        timers: [], touched: [], last: Map.new(), events: [], alive: true, focused: false, serial: 0, generation: 0, searching: 0, sign_in: 0
+        desk: Desk {}, api: Api {}, play: Player {}, gate: Gate {}, update: Update {}, conf: obj(), emoji: nil(), words: Words {}, tongue: lean.Tongue {}, table: ""
+    }
+}
+pub fn Eng.next(mut e: Eng) -> i64 { e.serial += 1; e.serial }
+
+// What the interface sees.
+
+pub fn Eng.touch(mut e: Eng, name: str) { if !among(e.touched, name) { e.touched.push(name.clone()) } }
+pub fn Eng.touch_all(mut e: Eng, names: [str]) { for n in names { e.touch(n) } }
+pub fn Eng.flush_ui(mut e: Eng) needs { All } {
+    if !e.ui.live() { return }
+    let names = std.mem.replace(mut e.touched, [])
+    for n in names {
+        let line = e.property(n).raw()
+        if e.last.get_view(n) is .Some(old) { if old == line { continue } }
+        e.ui.line("{\"k\":${quoted(n)},\"t\":\"state\",\"v\":$line}")
+        e.last.insert(n.clone(), move line)
+    }
+    if e.s.all.dirty {
+        e.look()
+        let line = e.s.all.line("allChats")
+        if !line.is_empty() { e.ui.line(line) }
+        // The window finds these chats' rows among all of them.
+        let line = order_line("inbox", e.s.inbox.ids, mut e.s.inbox.order)
+        if !line.is_empty() { e.ui.line(line) }
+        let line = order_line("pins", e.s.pinned.ids, mut e.s.pinned.order)
+        if !line.is_empty() { e.ui.line(line) }
+    }
+    if e.s.messages.dirty { let line = e.s.messages.line("messages"); if !line.is_empty() { e.ui.line(line) } }
+    for i in 0..e.s.feeds.len() {
+        if e.s.feeds[i].table.dirty { let k = e.s.feeds[i].key.clone(); let line = e.s.feeds[i].table.line(k); if !line.is_empty() { e.ui.line(line) } }
+    }
+}
+priv fn Table.line(mut t: Table, name: str) -> str {
+    t.dirty = false
+    let moved = t.ids != t.order
+    if !moved && t.changed.is_empty() { return "" }
+    let out = "{\"k\":${quoted(name)},\"t\":\"rows\","
+    if moved {
+        out.push("\"order\":${std.json.encode(t.ids)},")
+        t.order = t.ids.clone()
+    }
+    out.push("\"rows\":[")
+    let first = true
+    for id in t.changed.items_view() {
+        if t.rows.get_view(id) is .Some(row) {
+            if !first { out.push(",") }
+            out.push(row.raw)
+            first = false
+        }
+    }
+    t.changed.clear()
+    out.push("]}")
+    out
+}
+priv fn order_line(name: str, ids: Vec<str>, mut order: Vec<str>) -> str {
+    if ids == order { return "" }
+    order = ids.clone()
+    "{\"k\":${quoted(name)},\"t\":\"rows\",\"order\":${std.json.encode(ids)},\"rows\":[]}"
+}
+/// Reports something that happened. Changed values and rows go first.
+pub fn Eng.signal(mut e: Eng, from: str, name: str, args: Vec<V> = []) needs { All } {
+    e.flush_ui()
+    e.ui.line("{\"a\":${list_of(args.clone()).raw()},\"k\":${quoted(name)},\"o\":${quoted(from)},\"t\":\"signal\"}")
+}
+pub fn Eng.chat(mut e: Eng, name: str, args: Vec<V> = []) needs { All } { e.signal("chat", name, args) }
+pub fn Eng.notice(mut e: Eng, text: str) needs { All } { e.chat("notice", [txt(text)]) }
+/// Queues an event for the interface's session logic.
+pub fn Eng.push(mut e: Eng, kind: str, a: str = "", b: str = "", c: str = "") {
+    e.events.push(obj().ks("a", a).ks("b", b).ks("c", c).ks("kind", kind))
+}
+pub fn Eng.error(mut e: Eng, text: str) { e.push("error", text) }
+pub fn Eng.show(mut e: Eng) needs { All } { e.ui.line("{\"t\":\"show\"}") }
+
+// Work that continues later. A job is a value: "do" names it, the other
+// members are what it needs to go on.
+
+pub fn job(name: str) -> V { obj().ks("do", name) }
+/// Runs a job after some time. A named one replaces the one waiting before.
+pub fn Eng.after(mut e: Eng, ms: i64, move work: V, name: str = "", kept: bool = false) needs { All } {
+    if !name.is_empty() { e.cancel(name) }
+    e.timers.push(Timer { name: name.clone(), at: now() + max(ms, 0), job: move work, kept })
+}
+pub fn Eng.cancel(mut e: Eng, name: str) { e.timers.retain() { t => t.name != name } }
+pub fn Eng.waits(e: Eng, name: str) -> bool { for t in e.timers { if t.name == name { return true } }; false }
+/// Runs a job now, or once the current batch has been saved.
+pub fn Eng.later(mut e: Eng, move work: V) needs { All } {
+    if e.s.batching { e.s.after.push(move work) } else { e.resume(work, nil(), "") }
+}
+pub fn Eng.due(mut e: Eng) needs { All } {
+    let t = now()
+    if e.timers.find_index({ x => x.at <= t }) is .None { return }
+    let ready: Vec<Timer> = []
+    for x in e.timers { if x.at <= t { ready.push(x.clone()) } }
+    e.timers.retain() { x => x.at > t }
+    ready.sort_by() { a, b => a.at.cmp(b.at) }
+    for x in ready { e.resume(x.job, nil(), "") }
+}
+/// Milliseconds until the next job, at most a minute.
+pub fn Eng.pause(e: Eng) -> i32 needs { All } {
+    let best: i64 = 60000
+    let t = now()
+    for x in e.timers { best = min(best, x.at - t) }
+    max(best, 0).to_i32()
+}
+
+// The account's chats.
+
+pub fn Eng.me(e: Eng) -> str { e.h.me.clone() }
+pub fn Eng.meta(e: Eng, id: str) -> V { e.s.rooms.get_cloned(id) ?? obj() }
+pub fn Eng.share(mut e: Eng, given: V) -> str {
+    // The server names them in any order.
+    let features = given.sorted()
+    let raw = features.raw()
+    let key = left(hex_of(std.crypto.sha256(std.bytes.of_str(raw).view_of())), 22)
+    if !e.s.shapes.contains(key) { e.s.shapes.insert(key.clone(), Shape { is: features.clone(), raw: move raw }) }
+    key
+}
+pub fn Eng.features(e: Eng, m: V) -> V { match e.s.shapes.get_view(m.s("features")) { .Some(x) => x.is.clone(), .None => nil() } }
+/// What the interface asks about a chat's features.
+pub fn Eng.features_shown(e: Eng, m: V) -> V {
+    let out = obj()
+    if e.s.shapes.get_view(m.s("features")) is .Some(x) {
+        for k in ["allowed_reactions", "custom_emoji_reactions", "no_unblock", "edit_max_age", "delete_max_age"] { if x.is.has(k) { out.set(k, x.is.get(k)) } }
+    }
+    out
+}
+pub fn Eng.known(e: Eng, id: str) -> bool { e.s.rooms.contains(id) }
+pub fn Eng.ms(e: Eng, id: str, key: str) -> str { match e.s.rooms.get_view(id) { .Some(m) => m.s(key), .None => "" } }
+pub fn Eng.mi(e: Eng, id: str, key: str) -> i64 { match e.s.rooms.get_view(id) { .Some(m) => m.i(key), .None => 0 } }
+pub fn Eng.mb(e: Eng, id: str, key: str) -> bool { match e.s.rooms.get_view(id) { .Some(m) => m.b(key), .None => false } }
+pub fn Eng.mv(e: Eng, id: str, key: str) -> V { match e.s.rooms.get_view(id) { .Some(m) => m.get(key), .None => nil() } }
+pub fn Eng.room(e: Eng, id: str) -> V { e.s.all.get(id) }
+pub fn Eng.last_of(e: Eng, id: str) -> V { match e.s.latest.get_view(id) { .Some(r) => r.whole(), .None => obj() } }
+pub fn Eng.rs(e: Eng, id: str, key: str) -> str { match e.s.all.rows.get_view(id) { .Some(r) => r.s(key), .None => "" } }
+pub fn Eng.rb(e: Eng, id: str, key: str) -> bool { match e.s.all.rows.get_view(id) { .Some(r) => r.b(key), .None => false } }
+pub fn Eng.on(e: Eng, pref: str) -> bool { e.prefs.b(pref) }
+
+test "tables send only what changed" {
+    let t = Table {}
+    t.upsert(obj().ks("id", "a").ki("n", 1))
+    t.upsert(obj().ks("id", "b").ki("n", 2))
+    assert t.line("x") == "{\"k\":\"x\",\"t\":\"rows\",\"order\":[\"a\",\"b\"],\"rows\":[{\"id\":\"a\",\"n\":1},{\"id\":\"b\",\"n\":2}]}"
+    assert !t.upsert(obj().ks("id", "a").ki("n", 1)) && t.line("x") == ""
+    t.replace([obj().ks("id", "b").ki("n", 3)])
+    assert t.line("x") == "{\"k\":\"x\",\"t\":\"rows\",\"order\":[\"b\"],\"rows\":[{\"id\":\"b\",\"n\":3}]}"
+}

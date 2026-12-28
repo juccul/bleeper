@@ -1,0 +1,565 @@
+namespace bleeper
+
+// The side panel: chat details, members, shared media, settings, or a thread.
+
+priv fn panel_w(s: State, p: Pen) -> f32 {
+    let name = s.panel(p.win)
+    if name.is_empty() { return 0.0 }
+    if !p.win.is_empty() { return 290.0 }
+    if s.app.view.selected.is_empty() || s.on("composing") { return 0.0 }
+    if name == "thread" { return min(p.w - 16.0, if p.w >= 1040.0 { std.f32.round(min(450.0, max(356.0, p.w * 0.325))) } else { 360.0 }) }
+    if p.w >= 1024.0 { 308.0 } else { 276.0 }
+}
+priv fn window_room(s: State, win: str) -> view J from { s } { if win.starts_with("w") { room_in(s, win) } else { s.chat() } }
+priv fn sync_notes(mut s: State, win: str) needs { Wire } {
+    let owner = "notesOf:$win"
+    let field = "chatNotes:$win"
+    let id = if s.panel(win) == "details" { window_room(s, win).s("id") } else { "" }
+    if s.var(owner) == id { return }
+    notes_flush(mut s, true)
+    s.set(owner, id)
+    if id.is_empty() { let _ = s.edits.remove(field); return }
+    let text = window_room(s, win).s("notes")
+    put(mut s, field, text)
+}
+priv fn panel_opened(mut s: State, name: str, data: J) needs { Wire } {
+    let r = desk_room(s)
+    if name == "pins" { s.link.tell("chat", "loadReferences", "\"pins\",${q(r.s("id"))}") }
+    if name == "members" || name == "banned" { s.want_focus = "panel:search" }
+}
+priv fn member_power(r: J, id: str) -> i64 {
+    let powers = r.get("powers")
+    let users = powers.get("users")
+    if users.has(id) { return users.i(id) }
+    if r.s("creator") == id && !powers.has("users") { 100 } else { powers.i("users_default") }
+}
+
+priv fn panel(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) { panel_shown(s, mut v, mut p, s.panel(p.win), w) }
+priv fn panel_shown(s: State, mut v: ui.View<Msg>, mut p: Pen, page: str, w: f32) {
+    let l = p.look
+    if page == "thread" {
+        let paper = v.style(page_style(l))
+        v.col("thread", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.all(4.0) }) { mut v => v.stack("p", ui.Box { h: .Fill, style: paper }) { mut v =>
+            if s.talks.contains("thread") { conversation(s, mut v, mut p, Talk { w: w - 8.0, h: p.h - 8.0, key: "thread" }) }
+        } }
+        return
+    }
+    let r = window_room(s, p.win)
+    let over = page == "details"
+    let id = r.s("id")
+    let names: [(str, str); 7] = [("person", "Contact Info"), ("members", "Members"), ("banned", "Banned Members"), ("media", "Shared Media"),
+        ("pins", "Pinned Messages"), ("edit", "Edit Chat"), ("options", "Chat Settings")]
+    let title = ""
+    for n in names { if n.0 == page { title = n.1.clone() } }
+    let back = v.style(ui.Style { bg: .Some(l.sidebar) })
+    v.col("info", ui.Box { w: .Fixed(w), h: .Fill, style: back }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(CHAT_HEAD + 4.0), align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, top: 4.0 }, gap: 2.0 }) { mut v =>
+            if over {
+                icon_button(s, mut v, mut p, "mute", if r.b("muted") { "bell" } else { "bell-off" },
+                    IconLook { icon: 17.0, hint: if r.b("muted") { "Unmute" } else { "Mute" } }, only(id, "mute"))
+                icon_button(s, mut v, mut p, "pin", if r.b("pinned") { "pin-off" } else { "pin" },
+                    IconLook { icon: 17.0, hint: if r.b("pinned") { "Unpin" } else { "Pin" } }, only(id, "pin"))
+                v.space()
+                button(s, mut v, mut p, "edit", "Edit", ButtonLook { kind: .Subtle, size: 13.0, pad: 9.0, round: 8.0 },
+                    if r.b("union") { act("merge", "edit", id) } else { act("panel", "edit") })
+            } else {
+                icon_button(s, mut v, mut p, "back", "chevron-left", IconLook { hint: "Back" },
+                    act("panel", if page == "banned" { "members" } else { "details" }))
+                v.space()
+                say(s, mut v, mut p, "t", title, 14.0, SEMIBOLD, l.ink, w - 94.0)
+                v.space()
+            }
+            icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Close" }, act("panel"))
+        }
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+            let pg = v.style(ui.Style { fade_enter: true, enter_dy: 6.0, transition: .Curve(M_QUICK) })
+            v.col("pg:$page", ui.Box { h: .Fill, style: pg }) { mut v =>
+                if page == "members" || page == "banned" { people_page(s, mut v, mut p, r, w, page == "banned") }
+                else if page == "media" || page == "pins" { media_page(s, mut v, mut p, r, w, page == "media") }
+                else {
+                    pane(mut v, p.win.clone(), "sheet:$page:$id",
+                            ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 14.0 } }) { mut v =>
+                        match page {
+                            "details" => details_page(s, mut v, mut p, r, w - 16.0)
+                            "person" => person_page(s, mut v, mut p, r, w - 16.0)
+                            _ => options_page(s, mut v, mut p, r, w - 16.0)
+                        }
+                    }
+                }
+            }
+        }
+        rule(mut v, l, "rule")
+        v.row("tools", ui.Box { h: .Fixed(59.0), align: .Center, pad: ui.Insets.all(3.0) }) { mut v =>
+            let side = std.f32.floor((w - 6.0) / 4.0)
+            let o = IconLook { size: side, h: 42.0, icon: 20.0 }
+            icon_button(s, mut v, mut p, "a", if r.b("archived") { "archive-restore" } else { "archive" },
+                IconLook { hint: if r.b("archived") { "Unarchive" } else { "Archive" }, ..o }, act("organize", id, "archive"))
+            icon_button(s, mut v, mut p, "b", "clock", IconLook { hint: "Remind Me", ink: if r.i("nextReminder") != 0 { l.blue } else { l.ink }, ..o },
+                act("dialog", "remind", "{\"row\":${r.raw}}"))
+            icon_button(s, mut v, mut p, "c", "search", IconLook { hint: "Search This Chat", ..o }, act("search", "room", id))
+            menu_button(s, mut v, mut p, "d", "chevron-down", IconLook { hint: "More", icon: 18.0, ..o }, "panelMore")
+        }
+    }
+}
+priv fn block(mut v: ui.View<Msg>, l: Look, key: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(l.slot), radius: 12.0, clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(w), style: st, pad: ui.Insets.xy(0.0, 5.0) }) { mut v => body(mut v) }
+}
+priv fn section(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, w: f32) {
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 12.0 } }) { mut v =>
+        say(s, mut v, mut p, "t", text, 12.0, SEMIBOLD, p.look.sub, w - 24.0)
+    }
+}
+priv fn member_row(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, e: J, w: f32) {
+    let id = e.s("id")
+    let name = or(e.s("name"), id)
+    let state = e.s("membership")
+    let admin = r.get("access").i("adminLevel")
+    item_row(s, mut v, mut p, "m:$id", w,
+        RowLook { h: 42.0, side: 28.0, inset: 12.0, face: name.clone(), avatar: e.s("avatar"),
+            label: "$name${if id == s.prop("chat.me").text() { " (${s.t("You")})" } else { "" }}",
+            hint: if state == "invite" { "Invited" } else if state == "ban" { "Banned" } else if member_power(r, id) >= admin { "Admin" } else { "" },
+            weight: REGULAR }, act("panel", "person", e.raw))
+    context(mut v, p.roll, "member", e.raw)
+}
+priv fn details_page(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, w: f32) {
+    let l = p.look
+    let id = r.s("id")
+    let union = r.b("union")
+    let access = r.get("access")
+    v.col("head", ui.Box { w: .Fixed(w), align: .Center, gap: 6.0, pad: ui.Insets { top: 4.0, bottom: 6.0 } }) { mut v =>
+        avatar(s, mut v, mut p, "a", Face { label: r.s("title"), url: r.s("avatar"), size: 64.0, group: r.b("group"), member: r.s("peerName"),
+            member_url: r.s("peerAvatar") })
+        para_own(s, mut v, mut p, "t", r.s("title"), 16.0, SEMIBOLD, l.ink, w - 12.0, 0, .Center)
+        para(s, mut v, mut p, "s", or(r.s("service"), "Beeper"), 12.0, REGULAR, l.hint, w, 0, .Center)
+        if !r.s("topic").is_empty() { para_own(s, mut v, mut p, "o", r.s("topic"), 12.0, REGULAR, l.sub, w - 14.0, 0, .Center) }
+    }
+    if r.b("mergeable") {
+        block(mut v, l, "merge", w) { mut v =>
+            item_row(s, mut v, mut p, "m", w, RowLook { label: "Merge Chats", glyph: "link", arrow: true }, act("merge", "one", id))
+        }
+    }
+    if union {
+        v.col("merging", ui.Box { w: .Fixed(w) }) { mut v => section(s, mut v, mut p, "s1", "Merged chats", w); block(mut v, l, "merged", w) { mut v =>
+            for k in r.strs("sources") {
+                let e = room_of(s, k)
+                item_row(s, mut v, mut p, "r:$k", w,
+                    RowLook { label: e.s("title"), detail: e.s("service"), face: e.s("title"), network: e.s("network"), avatar: e.s("avatar"),
+                        hint: if k == r.s("defaultSource") { "Default" } else { "" } }, act("merge", "edit", id))
+            }
+            item_row(s, mut v, mut p, "e", w, RowLook { label: "Edit Merged Chat", arrow: true }, act("merge", "edit", id))
+            item_row(s, mut v, mut p, "u", w, RowLook { label: "Unmerge Chats", danger: true }, act("merge", "split", id))
+        } }
+    } else if !r.b("notebook") {
+        let people = ask(s, mut p, "members", "${q(id)},\"\",false,7").items()
+        let all = max(people.len().to_i64(), r.i("members"))
+        v.col("members", ui.Box { w: .Fixed(w) }) { mut v =>
+            section(s, mut v, mut p, "s2", if people.len() > 6 { "Members ($all)" } else { "Members" }, w)
+            block(mut v, l, "people", w) { mut v =>
+                if access.b("invite") {
+                    item_row(s, mut v, mut p, "add", w,
+                        RowLook { h: 42.0, glyph: "user-round-plus", side: 28.0, label: "Add Members", ink: l.blue, inset: 12.0, weight: MEDIUM },
+                        act("dialog", "invite", "{\"row\":${r.raw}}"))
+                }
+                for i in 0..min(6, people.len()) { member_row(s, mut v, mut p, r, people[i], w) }
+                if people.len() > 6 || r.i("members") > people.len().to_i64() {
+                    item_row(s, mut v, mut p, "all", w, RowLook { label: "See All Members", ink: l.blue, arrow: true }, act("panel", "members"))
+                }
+            }
+        }
+    }
+    memo(s, mut v, mut p, "chatNotes:${p.win}", w, 128.0, 242.0, "Notes", 13.0)
+    if !union && access.b("leave") {
+        item_row(s, mut v, mut p, "leave", w, RowLook { label: "Leave Chat", glyph: "log-out", danger: true, h: 38.0, inset: 12.0 }, act("manage", id, "leave"))
+    }
+}
+priv fn people_page(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, w: f32, banned: bool) {
+    let l = p.look
+    let find = s.edit("panel:search")
+    let id = r.s("id")
+    let list = ask(s, mut p, "members", "${q(id)},${q(find)},$banned").items()
+    v.col("find", ui.Box { pad: ui.Insets { left: 9.0, right: 9.0, bottom: 8.0 } }) { mut v =>
+        input(s, mut v, mut p, "panel:search", FieldBox { w: w - 18.0, glyph: "search", clear: true, round: 10.0, hint: "Search members" })
+    }
+    pane(mut v, p.win.clone(), "rows:$banned", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        if !banned {
+            if r.get("access").b("invite") {
+                item_row(s, mut v, mut p, "add", w - 16.0, RowLook { h: 42.0, glyph: "user-round-plus", label: "Add Members", inset: 12.0, weight: SEMIBOLD },
+                    act("dialog", "invite", "{\"row\":${r.raw}}"))
+            }
+            if r.get("access").b("ban") {
+                let out = ask(s, mut p, "members", "${q(id)},${q(find)},true").items().len()
+                if out > 0 {
+                    item_row(s, mut v, mut p, "banned", w - 16.0, RowLook { label: "Banned Members", detail: "$out", glyph: "ban", arrow: true },
+                        act("panel", "banned"))
+                }
+            }
+        }
+        for e in list { member_row(s, mut v, mut p, r, e, w - 16.0) }
+        if list.is_empty() {
+            v.row("none", ui.Box { h: .Fixed(52.0), align: .Center, justify: .Center }) { mut v =>
+                say(s, mut v, mut p, "t", if !find.is_empty() { "No matching members" } else if banned { "No banned members" } else { "No members" }, 13.0,
+                    REGULAR, l.sub)
+            }
+        }
+    }
+}
+priv fn person_page(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, w: f32) {
+    let l = p.look
+    let who = s.panel_data(p.win)
+    let id = who.s("id")
+    v.row("a", ui.Box { justify: .Center }) { mut v => avatar(s, mut v, mut p, "a", Face { label: who.s("name"), url: who.s("avatar"), size: 88.0 }) }
+    para_own(s, mut v, mut p, "n", who.s("name"), 17.0, SEMIBOLD, l.ink, w, 0, .Center)
+    para_own(s, mut v, mut p, "i", id, 13.0, REGULAR, l.hint, w, 0, .Center)
+    block(mut v, l, "do", w) { mut v =>
+        if id != s.prop("chat.me").text() {
+            item_row(s, mut v, mut p, "m", w, RowLook { label: "Message", glyph: "message-circle" },
+                act("dialog", "person", "{\"person\":${who.raw},\"row\":${r.raw}}"))
+        }
+        item_row(s, mut v, mut p, "c", w, RowLook { label: "Copy User ID", glyph: "copy" }, act("copy", id))
+        item_row(s, mut v, mut p, "s", w, RowLook { label: "Search Messages", glyph: "search" }, act("searchBy", r.s("id"), id))
+        item_row(s, mut v, mut p, "o", w, RowLook { label: "More…", glyph: "ellipsis" }, .Tick)
+        opens(mut v, p.roll, "member", who.raw)
+    }
+}
+priv fn only(id: str, key: str, value: str = "") -> Msg { act("only", id, "{\"op\":${q(key)}${if value.is_empty() { "" } else { ",\"value\":$value" }}}") }
+priv fn edit_text(id: str, field: str, title: str, label: str, value: str, free: bool) -> Msg {
+    act("dialog", "text", "{\"title\":${q(title)},\"label\":${q(label)},\"value\":${q(value)},\"optional\":$free,\"do\":\"setField\",\"with\":${q("{\"id\":${q(id)},\"field\":${q(field)}}")}}")
+}
+priv fn options_page(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, w: f32) {
+    let l = p.look
+    let id = r.s("id")
+    let access = r.get("access")
+    let union = r.b("union")
+    let pending = r.b("photoPending")
+    section(s, mut v, mut p, "h1", "Only visible to you", w)
+    let bridged = s.prop("chat.canBridge").yes() || !r.b("encrypted")
+    let nick = edit_text(id, "alias", "Nickname", "Name", r.s("alias"), true)
+    let low = only(id, "low", "")
+    let hush = only(id, "mute")
+    let hide = only(id, "incognito", "${!r.b("incognito")}")
+    let name = edit_text(id, "name", "Rename Chat", "Chat name", or(r.s("originalTitle"), r.s("title")), false)
+    let topic = edit_text(id, "topic", "Chat Topic", "Topic", r.s("topic"), true)
+    block(mut v, l, "mine", w) { mut v =>
+        item_row(s, mut v, mut p, "nick", w, RowLook { label: "Nickname", detail: or(r.s("alias"), "Use original name"), arrow: true }, nick.clone())
+        if !union && !r.b("request") && bridged {
+            item_row(s, mut v, mut p, "photo", w,
+                RowLook { label: "Personal Photo", still: pending, arrow: !pending,
+                    detail: if pending { "Updating…" } else if r.s("customAvatar").is_empty() { "Use original photo" } else { "Custom" }, face: r.s("title"),
+                    avatar: r.s("avatar"), side: 30.0 }, .Tick)
+            if !pending { opens(mut v, p.roll, "photoMenu", "personal") }
+        }
+        item_row(s, mut v, mut p, "look", w, RowLook { label: "Appearance", arrow: true }, act("dialog", "appearance", "{\"row\":${r.raw}}"))
+        item_row(s, mut v, mut p, "labels", w, RowLook { label: "Labels", arrow: true }, act("dialog", "labels", "{\"rooms\":[${q(id)}]}"))
+        if r.b("threadSupport") {
+            let all = r.b("followAllThreads")
+            item_row(s, mut v, mut p, "follow", w, RowLook { label: "Follow All Threads", h: 42.0, inset: 12.0, flip: flip_of(all) },
+                tell("threadAction", "${q(if all { "some" } else { "all" })},${q(id)},\"\""))
+        }
+        item_row(s, mut v, mut p, "hide", w, RowLook { label: "Incognito Mode", h: 42.0, inset: 12.0, flip: flip_of(r.b("incognito")) }, hide.clone())
+        item_row(s, mut v, mut p, "low", w, RowLook { label: "Low Priority", h: 42.0, inset: 12.0, flip: flip_of(r.b("low")) }, low.clone())
+    }
+    section(s, mut v, mut p, "h2", "Notifications", w)
+    block(mut v, l, "bell", w) { mut v =>
+        item_row(s, mut v, mut p, "mute", w, RowLook { label: "Mute", h: 42.0, inset: 12.0, flip: flip_of(r.b("muted")) }, hush.clone())
+        item_row(s, mut v, mut p, "sound", w,
+            RowLook { label: "Notification Sound", arrow: true,
+                detail: if r.s("customSound").is_empty() { "Default" } else { base_name(r.s("customSound")) } }, .Tick)
+        opens(mut v, p.roll, "soundMenu", id)
+        let timer = r.get("expire").i("timer")
+        if access.b("hasTimer") || timer != 0 {
+            item_row(s, mut v, mut p, "timer", w,
+                RowLook { label: "Disappearing messages", still: !access.b("timer"), arrow: access.b("timer"), detail: elapsed(timer) }, .Tick)
+            if access.b("timer") { opens(mut v, p.roll, "timerMenu", id) }
+        }
+        item_row(s, mut v, mut p, "auto", w,
+            RowLook { label: "Auto-Archive", detail: if r.i("automatic") != 0 { s.clock().when(r.i("automatic")) } else { "" }, arrow: true },
+            act("dialog", "autoArchive", "{\"row\":${r.raw}}"))
+    }
+    section(s, mut v, mut p, "h3", "Chat", w)
+    block(mut v, l, "chat", w) { mut v =>
+        if access.b("avatar") && (r.b("group") || r.b("notebook")) && !union {
+            item_row(s, mut v, mut p, "photo", w,
+                RowLook { label: "Chat Photo", still: pending, arrow: !pending,
+                    detail: if pending { "Updating…" } else if r.s("customAvatar").is_empty() { "" } else { "Visible to others" }, face: r.s("title"),
+                    avatar: r.s("sharedAvatar"), side: 30.0 }, .Tick)
+            if !pending { opens(mut v, p.roll, "photoMenu", "shared") }
+        }
+        if access.b("name") { item_row(s, mut v, mut p, "name", w, RowLook { label: "Chat Name", arrow: true }, name.clone()) }
+        if access.b("topic") { item_row(s, mut v, mut p, "topic", w, RowLook { label: "Topic", arrow: true }, topic.clone()) }
+        if !r.b("notebook") { item_row(s, mut v, mut p, "people", w, RowLook { label: "Members", arrow: true }, act("panel", "members")) }
+        let safe = r.b("encrypted")
+        item_row(s, mut v, mut p, "lock", w,
+            RowLook { glyph: if safe { "lock" } else { "shield-alert" }, label: if safe { "End-to-end encrypted" } else { "Encryption not enabled" },
+                still: true }, .Tick)
+        item_row(s, mut v, mut p, "id", w, RowLook { label: "Copy Chat ID", detail: id.clone() }, act("copy", id))
+        if !r.list("merged").is_empty() { item_row(s, mut v, mut p, "split", w, RowLook { label: "Unmerge Chats" }, act("merge", "split", id)) }
+        if access.b("block") || access.b("unblock") {
+            let on = r.b("blocked")
+            item_row(s, mut v, mut p, "block", w, RowLook { label: if on { "Unblock" } else { "Block" }, danger: !on },
+                act("manage", id, if on { "unblock" } else { "block" }))
+        }
+        if access.b("leave") { item_row(s, mut v, mut p, "leave", w, RowLook { label: "Leave Chat", danger: true }, act("manage", id, "leave")) }
+        if access.b("deleteChat") { item_row(s, mut v, mut p, "del", w, RowLook { label: "Delete for Me", danger: true }, act("manage", id, "deleteChat")) }
+        if access.b("deleteEveryone") {
+            item_row(s, mut v, mut p, "dele", w, RowLook { label: "Delete for Everyone", danger: true }, act("manage", id, "deleteEveryone"))
+        }
+    }
+    let _ = l
+}
+priv fn media_page(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, w: f32, media: bool) {
+    let l = p.look
+    let id = r.s("id")
+    let kind = or(s.var("panel:kind"), "media")
+    let limit = s.num("panel:limit", 72)
+    let tiles = media && kind == "media"
+    let list: Vec<J> = []
+    if media { list = ask(s, mut p, "search", "\"\",{\"room\":${q(id)},\"kind\":${q(kind)},\"detail\":true},$limit").items() }
+    else { list = ask(s, mut p, "pinnedMessages", "${q(id)},${qs(r.strs("pinnedEvents"))}").items() }
+    if media {
+        let names = [("media", "Media"), ("file", "Files"), ("audio", "Audio"), ("links", "Links")]
+        v.col("tabs", ui.Box { h: .Fixed(35.0), pad: ui.Insets { left: 6.0, right: 6.0, bottom: 4.0 } }) { mut v =>
+            tabs(s, mut v, mut p, "media", names, kind, std.f32.floor((w - 16.0) / 4.0), .Fill) { id =>
+                .Many { list: [set("panel:kind", id), set("panel:limit", "")] }
+            }
+        }
+    }
+    let iw = w - 12.0
+    pane(mut v, p.win.clone(), "grid:$kind", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        if list.is_empty() {
+            v.row("none", ui.Box { h: .Fixed(200.0), align: .End, justify: .Center }) { mut v =>
+                say(s, mut v, mut p, "t", if media { "Nothing shared yet" } else { "No pinned messages" }, 13.0, REGULAR, l.hint)
+            }
+        }
+        if tiles {
+            let side = std.f32.floor(iw / 3.0)
+            for row in 0..(list.len() + 2) / 3 {
+                v.row_ix(row, ui.Box { h: .Fixed(side) }) { mut v => for i in row * 3..min(list.len(), row * 3 + 3) {
+                    let m = list[i]
+                    v.col_ix(i, fixed(side, side)) { mut v =>
+                        media_tile(s, mut v, mut p, m, side - 2.0, act("shared", or(m.s("room"), id), m.raw))
+                        context(mut v, p.roll, "sharedMenu", m.raw)
+                    }
+                } }
+            }
+        } else {
+            for i in 0..list.len() {
+                let m = list[i]
+                let st = v.style(ui.Style { radius: 7.0, hover_bg: .Some(l.selected) })
+                v.col_ix(i, ui.Box { style: st, gap: 5.0, pad: ui.Insets.all(8.0), ..fixed(iw - 2.0, 59.0) }) { mut v =>
+                    v.on_click(act("shared", or(m.s("room"), id), m.raw))
+                    say_own(s, mut v, mut p, "a", "${if m.b("mine") { s.t("You") } else { m.s("name") }}  ·  ${s.clock().stamp(m.i("time"))}", 12.0, REGULAR,
+                        l.hint, iw - 18.0)
+                    say_own(s, mut v, mut p, "b", or(m.s("body"), m.s("preview")), 13.0, REGULAR, l.ink, iw - 18.0)
+                }
+                context(mut v, p.roll, "sharedMenu", m.raw)
+            }
+        }
+        if media && list.len().to_i64() == limit {
+            v.row("more", ui.Box { h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v =>
+                button(s, mut v, mut p, "b", "Load More", ButtonLook { kind: .Subtle }, set("panel:limit", "${limit + 72}"))
+            }
+        }
+    }
+}
+
+priv fn panel_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "only" => { let j = json(b); organize_only(mut s, a, j.s("op"), j.get("value").raw) }
+        "shared" => {
+            let m = json(b)
+            if previewable(m) { perform(mut s, "gallery", "$a ${m.s("id")}", or(s.desk(), "main")) }
+            else if !m.s("src").is_empty() { s.link.tell("chat", "openFile", "${q(a)},${q(m.s("id"))}") }
+            else if s.var("panel:kind") == "links" { let url = first_url(m.s("body")); if !url.is_empty() { s.link.tell("chat", "openLink", q(url)) } }
+            else { let k = or(s.desk(), "main"); jump_to(mut s, k, m.s("id")) }
+        }
+        "photo" => { let j = json(a); photo_begin(mut s, j.s("room"), j.s("target"), j.s("title"), j.s("notice"), "") }
+        "photoRemove" => confirm(mut s, "Remove Chat Photo?", "The chat will use its original photo again.", "Remove", act("photoDrop", a, b), true)
+        "photoDrop" => session_push(mut s, "photo", a, "{\"target\":${q(b)},\"remove\":true}")
+        "sound" => choose_files(mut s, "sound $a", "open", "Choose Notification Sound", "Audio (*.opus *.ogg *.flac *.mp3 *.m4a *.wav)")
+        "soundSet" => organize_only(mut s, a, "customSound", q(b))
+        "expiry" => organize_only(mut s, a, "expiry", b)
+        _ => return false
+    }
+    true
+}
+priv fn panel_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let r = desk_room(s)
+    let id = r.s("id")
+    let data = "{\"row\":${r.raw}}"
+    match op {
+        "panelMore" => show_menu(mut s, [
+            item("Chat Settings", act("panel", "options"), "", "settings"), item("Chat Appearance…", act("dialog", "appearance", data), "",
+                "palette"), item("Media and Files", act("panel", "media"), "", "images"), item("Pinned Messages", act("panel", "pins"), "", "pin")
+            item("Assign Labels…", act("dialog", "labels", "{\"rooms\":[${q(id)}]}"), "", "tag"), item("Scheduled Messages", act("dialog", "queue", data),
+                "", "send")
+            if r.i("snooze") != 0 {
+                item("Unsnooze", act("organizeWith", id, "{\"op\":\"snooze\",\"value\":0}"))
+            } else {
+                item("Snooze…", act("dialog", "snooze", data), "", "clock")
+            }
+            line(), item("Open in New Window", act("detach", id), "", "external-link"), item("Copy Chat ID", act("copy", id), "",
+                "copy"), item("Copy Chat Link", act("copy", chat_link(r)), "", "link")], x + w - 234.0, y + h, 234.0, y)
+        "member" => {
+            let e = json(a)
+            let who = e.s("id")
+            let access = r.get("access")
+            let power = member_power(r, who)
+            let lower = who != s.prop("chat.me").text() && power < access.i("level") && !access.b("busy")
+            let state = e.s("membership")
+            let admin = power >= access.i("adminLevel")
+            let list: Vec<Entry> = [item("Contact Info", act("panel", "person", a)), item("Copy User ID", act("copy", who)),
+                item("Search Messages", act("searchBy", id, who))]
+            if state == "join" && lower && r.b("group") && access.b("roomPower") && access.i("adminLevel") <= access.i("level") {
+                list.push(item(if admin { "Dismiss as Admin…" } else { "Make Admin…" }, act("memberManage", if admin { "regular" } else { "admin" }, a), "",
+                    "", admin))
+            }
+            if lower && state == "invite" && access.b("revoke_invite") { list.push(item("Revoke Invite…", act("memberManage", "withdraw", a), "", "", true)) }
+            if lower && state == "join" && access.b("kick") { list.push(item("Remove…", act("memberManage", "kick", a), "", "", true)) }
+            if lower && state == "join" && access.b("ban") { list.push(item("Ban…", act("memberManage", "ban", a), "", "", true)) }
+            if lower && state == "ban" && access.b("ban") { list.push(item("Unban…", act("memberManage", "unban", a))) }
+            show_menu(mut s, move list, x, y + h, 200.0, y)
+        }
+        "photoMenu" => {
+            let mine = a == "personal"
+            let now = if mine { r.s("customAvatar") } else { r.s("sharedAvatar") }
+            let title = if mine { "Personal Photo" } else { "Chat Photo" }
+            let note = if mine {
+                "Only you can see this photo."
+            } else if r.b("notebook") {
+                "Use this photo for your notebook."
+            } else {
+                "Everyone in this chat will see this photo."
+            }
+            let pick = act("photo", "{\"room\":${q(id)},\"target\":${q(a)},\"title\":${q(title)},\"notice\":${q(note)}}")
+            show_menu(mut s, if now.is_empty() { [item("Choose Photo…", pick, "", "image")] } else { [item("Choose Photo…", pick, "", "image"),
+                item(if mine { "Use Original Photo" } else { "Remove Photo…" }, if mine { act("photoDrop", id, a) } else { act("photoRemove", id, a) }, "",
+                    "trash-2", true)] }, x, y + h, 205.0, y)
+        }
+        "soundMenu" => show_menu(mut s,
+            [item("Use Default", act("soundSet", a)), item("None", act("soundSet", a, "None")), item("Choose Sound…", act("sound", a))], x, y + h, 216.0, y)
+        "timerMenu" => {
+            let options = r.get("timerOptions")
+            let list: Vec<i64> = [0]
+            let given = options.list("timers")
+            if given.is_empty() {
+                for n in [10000i64, 300000, 1800000, 3600000, 14400000, 86400000, 172800000, 259200000, 604800000, 2592000000, 31536000000] { list.push(n) }
+            } else {
+                for g in given { let n = std.f64.round(g.number()).to_i64(); if n > 0 && !list.contains(n) { list.push(n) } }
+            }
+            let now = r.get("expire").i("timer")
+            if !list.contains(now) { list.push(now) }
+            for i in 1..list.len() { let k = i; while k > 0 && list[k - 1] > list[k] { let t = list[k - 1]; list[k - 1] = list[k]; list[k] = t; k -= 1 } }
+            let kinds = options.strs("types")
+            let kind = if kinds.is_empty() { "after_send" } else { kinds[0].clone() }
+            let out: Vec<Entry> = [heading(if kind == "after_send" { "After sending" } else if kind == "after_read" { "After reading" } else { "After a recipient reads" })]
+            for n in list { out.push(option(elapsed(n), n == now, if n == now { .Tick } else { act("expiry", id, "$n") })) }
+            show_menu(mut s, move out, x, y + h, 238.0, y)
+        }
+        "sharedMenu" => {
+            let m = json(a)
+            let e = m.s("id")
+            let k = or(s.desk(), "main")
+            show_menu(mut s, [item("View in Chat", act("open", id, e), "", "message-square"),
+                if m.s("src").is_empty() { line() } else { item("Download", act("saveMedia", "${or(m.s("room"), id)} $e"), "", "download") }
+                item("Forward…", act("dialog", "forward", "{\"messages\":[${m.raw}]}"), "", "forward"), item("Copy Message Link", act("copy", chat_link(r, e)),
+                    "", "link"), if r.b("notebook") { line() } else { item("Reply", act("msg", "$k reply $e"), "", "reply") }], x, y, 232.0)
+        }
+        _ => return false
+    }
+    true
+}
+
+// Choosing and framing a photo. The form is `photo`.
+
+priv fn photo_begin(mut s: State, room: str, target: str, title: str, notice: str, into: str) needs { Wire } {
+    form_clear(mut s, "photo")
+    s.set("photo:room", room)
+    s.set("photo:target", target)
+    s.set("photo:title", title)
+    s.set("photo:notice", notice)
+    s.set("photo:into", into)
+    s.set("photo:win", or(s.here, "main"))
+    choose_files(mut s, "photo", "open", title, "Images (*.jpg *.jpeg *.png *.webp *.avif *.bmp *.gif *.JPG *.JPEG *.PNG)")
+}
+priv fn number_var(s: State, key: str, otherwise: f64) -> f64 { if !s.on(key) { otherwise } else { decimal(s.var(key), otherwise) } }
+/// A photo framed the way the account will crop it.
+priv fn cropped(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, file: str, side: f32, zoom: f64, x: f64, y: f64) {
+    let n = px(s, side)
+    let crop = "[${std.f64.round(zoom).to_i64()},${std.f64.round(x).to_i64()},${std.f64.round(y).to_i64()}]"
+    if picture(s, mut p, "c|$n|$crop|$file", "\"file\":${q(file)},\"w\":$n,\"h\":$n,\"cover\":true,\"radius\":${n / 2 + 1},\"crop\":$crop") is .Some(im) {
+        v.image(key, ui.Size { w: side, h: side }, im.0)
+    }
+}
+priv fn photo_picker(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let file = s.var("photo:file")
+    if file.is_empty() || s.var("photo:win") != or(p.win, "main") { return }
+    let l = p.look
+    let w = min(340.0, p.w - 16.0)
+    let iw = w - 32.0
+    let side = std.f32.floor(min(iw - 24.0, min(224.0, max(105.0, p.h - 230.0))))
+    let zoom = number_var(s, "photo:zoom", 100.0)
+    let x = number_var(s, "photo:x", 5000.0)
+    let y = number_var(s, "photo:y", 5000.0)
+    let h = 32.0 + 25.0 + side + 26.0 + 34.0 + 30.0 + 40.0
+    popup(mut v, mut p, "photo", hex(0, 0.22), .Tick, w, h, 18.0) { mut v, mut p =>
+        v.col("c", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            para(s, mut v, mut p, "t", s.var("photo:title"), 16.0, SEMIBOLD, l.ink, iw, 1, .Center)
+            v.row("photo", ui.Box { h: .Fixed(side), justify: .Center }) { mut v =>
+                let ring = v.style(ui.Style { radius: side / 2.0, border_w: 1.0, border: .Some(l.outline), bg: .Some(l.input) })
+                v.stack("p", ui.Box { style: ring, ..fixed(side, side) }) { mut v => cropped(s, mut v, mut p, "i", file, side, zoom, x, y) }
+                v.on_drag() { e =>
+                    match e.kind { .Start => .Some(act("photoGrab")), .Move => .Some(act("photoDrag", "${e.dx / side} ${e.dy / side}")), _ => .None }
+                }
+            }
+            v.row("zoom", ui.Box { h: .Fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+                icon_button(s, mut v, mut p, "a", "minus", IconLook { size: 26.0, icon: 16.0, hint: "Zoom out" }, act("photoZoom", "${zoom - 20.0}"))
+                slider(mut v, "z", iw - 68.0, 26.0, ((zoom - 100.0) / 300.0).to_f32(), l.blue, "photoSlide", "")
+                icon_button(s, mut v, mut p, "b", "plus", IconLook { size: 26.0, icon: 16.0, hint: "Zoom in" }, act("photoZoom", "${zoom + 20.0}"))
+            }
+            v.col("note", ui.Box { h: .Fixed(34.0) }) { mut v => para(s, mut v, mut p, "t", s.var("photo:notice"), 12.0, REGULAR, l.sub, iw, 2, .Center) }
+            v.row("go", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                button(s, mut v, mut p, "a", "Cancel", ButtonLook {}, act("photoClose"))
+                button(s, mut v, mut p, "b", "Choose Photo", ButtonLook { kind: .Primary }, act("photoDone"))
+            }
+        }
+    }
+}
+priv fn whole(x: f64) -> i64 { std.f64.round(x).to_i64() }
+priv fn keep_in(n: f64) -> f64 { if n < 0.0 { 0.0 } else if n > 10000.0 { 10000.0 } else { n } }
+priv fn photo_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "photoClose" => form_clear(mut s, "photo")
+        "photoZoom" => { let z = decimal(a, 100.0); s.set("photo:zoom", "${if z < 100.0 { 100.0 } else if z > 400.0 { 400.0 } else { z }}") }
+        "photoSlide" => { let n = decimal(b); s.set("photo:zoom", "${100.0 + 300.0 * n}") }
+        "photoGrab" => {
+            let x = "${number_var(s, "photo:x", 5000.0)}"
+            let y = "${number_var(s, "photo:y", 5000.0)}"
+            s.set("photo:x0", x)
+            s.set("photo:y0", y)
+        }
+        "photoDrag" => {
+            let (dx, dy) = split_two(a)
+            // Moving by the whole hidden width goes from one edge to the other.
+            let size = json(or(s.var("photo:size"), "[1,1]")).items()
+            if size.len() < 2 { return true }
+            let w = size[0].number()
+            let h = size[1].number()
+            let least = if w < h { w } else { h }
+            let zoom = number_var(s, "photo:zoom", 100.0) / 100.0
+            let spare_x = w / least * zoom - 1.0
+            let spare_y = h / least * zoom - 1.0
+            if spare_x > 0.001 { let n = keep_in(number_var(s, "photo:x0", 5000.0) - (decimal(dx)) / spare_x * 10000.0); s.set("photo:x", "$n") }
+            if spare_y > 0.001 { let n = keep_in(number_var(s, "photo:y0", 5000.0) - (decimal(dy)) / spare_y * 10000.0); s.set("photo:y", "$n") }
+        }
+        "photoDone" => {
+            let edit = "{\"target\":${q(s.var("photo:target"))},\"file\":${q(s.var("photo:file"))},\"zoom\":${whole(number_var(s, "photo:zoom", 100.0))},\"x\":${whole(number_var(s, "photo:x", 5000.0))},\"y\":${whole(number_var(s, "photo:y", 5000.0))}}"
+            let into = s.var("photo:into")
+            let room = s.var("photo:room")
+            form_clear(mut s, "photo")
+            if into.is_empty() { session_push(mut s, "photo", room, edit) } else { s.set(into, edit) }
+        }
+        _ => return false
+    }
+    true
+}

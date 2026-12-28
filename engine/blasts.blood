@@ -1,0 +1,166 @@
+namespace engine
+
+// Blasts: one message to many chats, with a record Beeper keeps.
+
+const BLASTS: str = "!blasts:beeper.local"
+pub fn Eng.apply_blasts(mut e: Eng, events: Vec<V>) needs { All } {
+    let hit: Vec<str> = []
+    let me = e.me()
+    for x in events {
+        if x.s("sender") != me { continue }
+        let ty = x.s("type")
+        let c = x.get("content")
+        let id = c.s("blast_id")
+        let event = x.s("event_id")
+        if ty == "m.room.redaction" || ty == "com.beeper.blast" && (id.is_empty() || x.get("unsigned").has("redacted_because")) {
+            let victim = if ty == "m.room.redaction" { or(x.s("redacts"), c.s("redacts")) } else { event }
+            if victim.is_empty() { continue }
+            if e.h.db.row("SELECT id FROM blasts WHERE record=?", [txt(victim)]) is .Some(r) { insert_text(mut hit, r[0].str()) }
+            let _ = e.h.db.run("INSERT INTO blasts(record,deleted) VALUES(?,1) ON CONFLICT(record) DO UPDATE SET deleted=1", [txt(victim)])
+        } else if ty == "com.beeper.blast" && !event.is_empty() {
+            e.h.db.run("INSERT OR IGNORE INTO blasts(record,id) VALUES(?,?)", [txt(event), txt(id)])
+            insert_text(mut hit, id)
+        } else if ty == "com.beeper.blast.batch" && !id.is_empty() {
+            for row in c.list("recipients") {
+                let room = row.s("room_id")
+                if room.is_empty() { continue }
+                for m in row.strs("message_event_ids") {
+                    if m.starts_with("$") {
+                        e.h.blasted = true
+                        let _ = e.h.db.run("INSERT OR IGNORE INTO blast_messages VALUES(?,?,?)", [txt(room), txt(m), txt(id)])
+                    }
+                }
+            }
+            insert_text(mut hit, id)
+        }
+    }
+    for id in hit {
+        for r in e.h.db.rows("SELECT DISTINCT room FROM blast_messages WHERE blast=?", [txt(id)]) {
+            let room = r[0].str()
+            if e.known(room) { e.dirty(room, true) }
+        }
+    }
+}
+pub fn Eng.start_blast(mut e: Eng, request: V) needs { All } {
+    let rooms = request.strs("rooms")
+    if !e.may("blasts") { e.error("Blasts need Beeper Plus."); return }
+    if !e.s.connected || rooms.is_empty() { e.error("Reconnect and choose recipients before sending a Blast."); return }
+    for id in rooms {
+        let m = e.meta(id)
+        if !e.policy(id).writable || m.b("request") || m.b("space") || m.b("hidden") {
+            e.error("A selected chat is no longer available. Review your recipients.")
+            return
+        }
+    }
+    e.notice("Sending Blast…")
+    let path = request.s("file")
+    if path.is_empty() { e.create_blast(request, arr()); return }
+    let f = file_info(path)
+    if !rooted(path) || !f.regular || f.size == 0 { e.error("Choose an available attachment."); return }
+    let mime = mime_of(path)
+    let item = obj().ks("name", file_name(path)).ks("mimetype", mime).ki("size", f.size)
+    if mime.starts_with("image/") { let (w, h) = image_size(path); if w > 0 { item.set("info", obj().ki("w", w).ki("h", h)) } }
+    e.call("beginFileUpload", [txt(BLASTS), yes(false)],
+        job("blasts.upload").kv("request", request.clone()).kv("item", move item).ks("path", path).ks("mime", mime))
+}
+priv fn Eng.create_blast(mut e: Eng, request: V, files: V) needs { All } {
+    let input = obj().ks("text", request.s2("content", "body")).kv("recipientRoomIds", request.get("rooms"))
+        .kv("selectedLabelRoomIds", list_of(request.list("labels"))).kv("attachments", files.clone())
+    e.call("createBlast", [move input, txt(uuid())], job("blasts.created").kv("request", request.clone()))
+}
+priv fn Eng.send_blast(mut e: Eng, request: V, id: str) needs { All } {
+    let batch = uuid()
+    let content = request.get("content")
+    let file = request.s("file")
+    for room in request.strs("rooms") {
+        let txn = "~blast-v2-${uuid()}"
+        let info = obj().ks("blast", id).ks("txn", txn)
+        e.h.db.run("INSERT INTO blast_outbox VALUES(?,?,?,1,?,'pending','')", [txt(txn), txt(id), txt(room), txt(batch)])
+        if !file.is_empty() {
+            e.send_file(room, obj().ks("file", file).ks("caption", content.s("body")), job("blasts.sent").ks("room", room).ks("txn", txn), info)
+        }
+        else if e.send_text(room, content, false, info).is_empty() { e.blast_result(room, txn, "", false) }
+    }
+}
+pub fn Eng.blast_result(mut e: Eng, room: str, txn: str, event: str, ok: bool) needs { All } {
+    if !e.h.is_open() { return }
+    let r = match e.h.db.row("SELECT blast,batch,status FROM blast_outbox WHERE txn=? AND room=?", [txt(txn), txt(room)]) { .Some(r) => r, .None => return }
+    // The echo from sync may be the first to tell the server's ID.
+    if r[2].str() == "sent" || ok && !event.starts_with("$") { return }
+    let id = r[0].str()
+    let batch = or(r[1].str(), uuid())
+    e.h.db.run("UPDATE blast_outbox SET batch=?,status=?,event=? WHERE txn=?", [txt(batch), txt(if ok { "sent" } else { "failed" }), txt(event), txt(txn)])
+    if ok {
+        e.h.blasted = true; e.h.db.run("INSERT OR IGNORE INTO blast_messages VALUES(?,?,?)", [txt(room), txt(event), txt(id)])
+        if e.known(room) { e.dirty(room, true) }
+    }
+    if e.h.db.any("SELECT 1 FROM blast_outbox WHERE batch=? AND status='pending' LIMIT 1", [txt(batch)]) { return }
+    let failed = e.h.db.rows("SELECT DISTINCT room FROM blast_outbox WHERE batch=? AND status='failed'", [txt(batch)]).len()
+    e.later(job("blasts.told").ks("text", if failed == 0 { "Blast sent" } else { "Couldn’t send to $failed ${if failed == 1 { "chat" } else { "chats" }}." }))
+}
+pub fn Eng.flush_blasts(mut e: Eng) needs { All } {
+    if !e.s.connected || !e.h.is_open() { return }
+    e.s.next_blast = now() + 60000
+    for b in e.h.db.rows("SELECT batch,min(blast),max(attempt) FROM blast_outbox WHERE batch<>'' GROUP BY batch HAVING sum(status='pending')=0 LIMIT 40") {
+        let key = b[0].str()
+        if e.s.writing_blasts.contains(key) { continue }
+        let people: Vec<V> = []
+        let at = obj()
+        let ids: Vec<str> = []
+        let flush_ = false
+        for r in e.h.db.rows("SELECT room,status,event FROM blast_outbox WHERE batch=? ORDER BY room,length(txn),txn", [txt(key)]) {
+            let room = r[0].str()
+            if at.s("roomId") != room {
+                if flush_ { people.push(at.clone().kv("messageEventIds", texts(ids))) }
+                at = obj().ks("roomId", room).ks("outcome", "sent")
+                ids = []
+                flush_ = true
+            }
+            if r[1].str() == "failed" { at.sets("outcome", "failed") }
+            let event = r[2].str()
+            if !event.is_empty() { ids.push(move event) }
+        }
+        if flush_ { people.push(at.clone().kv("messageEventIds", texts(ids))) }
+        e.s.writing_blasts.insert(key.clone(), true)
+        e.call("appendBlastBatch", [obj().ks("blastId", b[1].str()).ki("attempt", b[2].int()).kv("recipients", list_of(move people)), txt(key)],
+            job("blasts.written").ks("key", key))
+    }
+}
+pub fn Eng.blasts_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "told" => { e.notice(j.s("text")); e.after(40, job("blasts.flush"), "blasts.flush") }
+        "flush" => e.flush_blasts()
+        "sent" => if !why.is_empty() { e.blast_result(j.s("room"), j.s("txn"), "", false); e.error(why) }
+        "written" => {
+            let key = j.s("key")
+            e.s.writing_blasts.remove(key)
+            if !why.is_empty() { return }
+            e.h.db.run("DELETE FROM blast_outbox WHERE batch=? AND status='sent'", [txt(key)])
+            let _ = e.h.db.run("UPDATE blast_outbox SET batch='' WHERE batch=? AND status='failed'", [txt(key)])
+        }
+        "upload" => {
+            let src = v.str()
+            if !why.is_empty() || src.is_empty() { e.error(or(why, "The upload couldn’t start.")); return }
+            e.s.transfers.insert(src.clone(), true)
+            e.chat("transferChanged")
+            e.call("completeFileUpload", [txt(src), txt(j.s("mime")), txt(j.get("item").s("name")), txt(j.s("path"))],
+                job("blasts.uploaded").kv("request", j.get("request")).kv("item", j.get("item")).ks("src", src))
+        }
+        "uploaded" => {
+            let src = j.s("src")
+            e.s.transfers.remove(src)
+            e.chat("transferChanged")
+            if !why.is_empty() { e.error(why); return }
+            if v.kind != 'o' || v.is_empty() { e.error("Beeper couldn’t encrypt the Blast attachment."); return }
+            e.create_blast(j.get("request"), list_of([j.get("item").kv("file", v.clone().ks("url", src))]))
+        }
+        "created" => {
+            let id = v.s("blast_id")
+            let event = v.s("event_id")
+            if !why.is_empty() || id.is_empty() || event.is_empty() { e.error(or(why, "Couldn’t save the Blast. No messages were sent.")); return }
+            e.h.db.run("INSERT OR IGNORE INTO blasts(record,id) VALUES(?,?)", [txt(event), txt(id)])
+            e.send_blast(j.get("request"), id)
+        }
+        _ => {}
+    }
+}

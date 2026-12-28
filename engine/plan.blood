@@ -1,0 +1,92 @@
+namespace engine
+
+// What the Beeper plan includes. Beeper tells each account what it may use,
+// which also covers early users who keep parts of Plus for free.
+
+/// The value of one of the account's feature flags.
+priv fn flag(globals: V, name: str) -> V {
+    for from in ["features", "userFeatures"] {
+        for app in ["appType:desktop", "*"] {
+            let x = globals.get(from).get2(app, name)
+            if x.kind != 'z' { return x }
+        }
+    }
+    nil()
+}
+priv fn subscribed(person: V) -> bool {
+    let more = person.get("subscription")
+    let plan = std.text.lower(or(or(more.s("planId"), more.s("plan")), or(person.s("plan"), person.s("subscriptionType"))))
+    more.bor("isActive", true) && spot(plan, "plus").is_some()
+}
+priv fn included(globals: V, person: V, name: str) -> bool {
+    // Nothing is known before the first sync.
+    if globals.get("features").is_empty() && globals.get("userFeatures").is_empty() && person.get("subscription").is_empty() { return true }
+    flag(globals, name).bool() || subscribed(person)
+}
+pub fn Eng.may(e: Eng, name: str) -> bool { included(e.s.globals, e.s.person, name) }
+
+/// Whether one more reminder or scheduled message is allowed. Beeper gives
+/// free accounts some each month; -1 stands for no limit.
+priv fn Eng.within(mut e: Eng, name: str, quota: str) -> bool needs { All } {
+    if e.may(name) { return true }
+    let most = flag(e.s.globals, quota).int()
+    most < 0 || e.used(quota) < most
+}
+priv fn Eng.used(mut e: Eng, quota: str) -> i64 needs { All } {
+    let kept = e.h.object("usage")
+    if kept.s("month") == left(iso(now()), 7) { kept.i(quota) } else { 0 }
+}
+priv fn Eng.spend(mut e: Eng, name: str, quota: str) needs { All } {
+    if e.may(name) { return }
+    let month = left(iso(now()), 7)
+    let kept = e.h.object("usage")
+    if kept.s("month") != month { kept = obj().ks("month", month) }
+    kept.seti(quota, kept.i(quota) + 1)
+    e.h.put("usage", kept)
+}
+const REMIND: str = "remind-later"
+const FREE_REMINDERS: str = "free-reminders-per-month"
+const SEND_LATER: str = "scheduled-message"
+const FREE_SENDS: str = "free-scheduled-sends-per-month"
+pub fn Eng.can_remind(mut e: Eng) -> bool needs { All } { e.within(REMIND, FREE_REMINDERS) }
+pub fn Eng.can_schedule(mut e: Eng) -> bool needs { All } { e.within(SEND_LATER, FREE_SENDS) }
+pub fn Eng.count_reminder(mut e: Eng) needs { All } { e.spend(REMIND, FREE_REMINDERS) }
+pub fn Eng.count_schedule(mut e: Eng) needs { All } { e.spend(SEND_LATER, FREE_SENDS) }
+pub const NO_REMINDER: str = "You need Beeper Plus to set more reminders this month."
+pub const NO_SCHEDULE: str = "You need Beeper Plus to schedule more messages this month."
+
+/// Turns off what the plan no longer includes, and says so.
+pub fn Eng.settle_plan(mut e: Eng) needs { All } {
+    if !e.may("stealth-mode") {
+        let had = e.on("incognito")
+        if had { e.preference("incognito", yes(false)) }
+        for id in e.s.rooms.keys() { if e.mb(id, "incognito") { e.mark(id, "incognito", yes(false)); had = true } }
+        if had { e.error("Incognito Mode is off because it needs Beeper Plus.") }
+    }
+    if !e.may("custom-app-icon") && !e.prefs.s("appIcon").is_empty() { e.preference("appIcon", txt("")) }
+}
+
+test "the plan decides what is included" {
+    provide { std.sys.Host, Sys, Enchant, lean.Mem } {
+        let free = parse("{\"subscription\":{\"isActive\":false,\"planId\":\"FREE\"}}")
+        let flags = parse("{\"features\":{\"*\":{\"scheduled-message\":true,\"stealth-mode\":false}},\"userFeatures\":{\"*\":{\"scheduled-message\":false,\"custom-app-icon\":true}}}")
+        assert included(obj(), obj(), "stealth-mode")
+        assert included(flags, free, "scheduled-message") && included(flags, free, "custom-app-icon")
+        assert !included(flags, free, "stealth-mode") && !included(flags, free, "remind-later")
+        assert included(flags, parse("{\"subscription\":{\"isActive\":true,\"planId\":\"PLUS_MONTHLY\"}}"), "remind-later")
+        assert !included(flags, parse("{\"subscription\":{\"isActive\":false,\"planId\":\"PLUS_MONTHLY\"}}"), "remind-later")
+        let dir = std.r#test.TempDir.with_prefix("plan")?
+        let e = Eng.new()
+        assert e.h.db.connect("${dir.path()}/t.db")
+        for sql in SCHEMA { let _ = e.h.db.run(sql) }
+        e.s.person = free.clone()
+        e.s.globals = parse("{\"features\":{\"*\":{\"remind-later\":false,\"free-reminders-per-month\":2,\"free-scheduled-sends-per-month\":-1}}}")
+        for _ in 0..2 { assert e.can_remind(); e.count_reminder() }
+        assert !e.can_remind() && e.can_schedule()
+        e.h.put("usage", obj().ks("month", "2020-01").ki("free-reminders-per-month", 9))
+        assert e.can_remind()
+        let Eng { h, .. } = move e
+        h.finish()
+        dir.close_quiet()
+    }
+}

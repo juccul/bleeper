@@ -1,0 +1,512 @@
+namespace engine
+
+// Connected networks: their accounts, signing in to one, and new chats.
+
+pub fn login_id(a: V) -> str { or(a.s("loginID"), a.s("id")) }
+pub fn desktop_id(bridge: str, login: str, provider: str) -> str {
+    if provider == "local" || bridge.starts_with("local-") { return "${bridge}_$login" }
+    if provider == "self-hosted" || bridge.starts_with("sh-") { return if login == bridge || login == "unknown" { bridge.clone() } else { "${bridge}_$login" } }
+    "$bridge.$login"
+}
+priv fn cloud_id(net: str) -> str {
+    match net {
+        "slack" => "slackgo", "discord" => "discordgo", "messenger" => "facebookgo", "instagram" => "instagramgo", "googlemessages" => "gmessages"
+        "googlevoice" => "gvoice", "x" => "twitter", "tumblr" => "tumblrdms", _ => net.clone()
+    }
+}
+pub fn Eng.account(e: Eng, id: str) -> V { for a in e.s.accounts.vals { if a.s("id") == id { return a.clone() } }; obj() }
+/// The account a chat belongs to.
+pub fn Eng.room_account(e: Eng, id: str, m: V, net: str) -> str {
+    // The local server's name is certain, even before its bridge has started.
+    let host = after(id, ":")
+    let parts = host.split(".")
+    if host.ends_with(".localhost") && parts.len() == 3 { if parts[1].starts_with("local-") { return desktop_id(parts[1], parts[0], "local") } }
+    if net == "beeper" { return e.h.me.clone() }
+    let event = m.get("bridge")
+    let bridge = or(event.s("com.beeper.bridge_name"), event.s("bridge_id"))
+    let receiver = event.s2("channel", "fi.mau.receiver")
+    let team = event.s2("network", "id")
+    let saved = m.s("account")
+    let specific = !receiver.is_empty() && receiver != "unknown" && receiver != bridge
+    let count: i64 = 0
+    let teams: i64 = 0
+    let only = ""
+    let workspace = ""
+    for a in e.s.accounts.vals {
+        if bridge.is_empty() && a.s("network") != net || !bridge.is_empty() && a.s("bridge") != bridge { continue }
+        let key = a.s("id")
+        let remote = login_id(a)
+        if specific && remote == receiver { return key }
+        if !specific && (key == saved || remote == saved) { return key }
+        if net == "slack" && !team.is_empty() && (remote == team || remote.starts_with("$team-")) { teams += 1; workspace = key.clone() }
+        count += 1
+        only = move key
+    }
+    if teams == 1 { return workspace }
+    if !specific && count == 1 { return only }
+    if specific && !bridge.is_empty() { return desktop_id(bridge, receiver, if event.b("com.beeper.self_hosted") { "self-hosted" } else { "cloud" }) }
+    or(saved, net)
+}
+
+/// The public page of a connected account, for Beeper Links.
+priv fn profile_link(network: str, who: V) -> V {
+    let user = who.s("username")
+    let id = who.s("id")
+    let phone = or(who.s("phone"), who.s("phone_number"))
+    let numeric = !id.is_empty()
+    for i in 0..id.len() { if id.byte(i) < '0' || id.byte(i) > '9' { numeric = false } }
+    let name = percent(user, "-._~")
+    if network == "whatsapp" || network == "signal" {
+        let digits = std.bytes.Bytes.new()
+        for i in 0..phone.len() { if phone.byte(i) >= '0' && phone.byte(i) <= '9' { digits.push_byte(phone.byte(i)) } }
+        if digits.len() == 0 { return obj() }
+        return obj().ks("url", "${if network == "signal" { "https://signal.me/#p/+" } else { "https://wa.me/" }}${digits.to_str() ?? ""}").ks("label", phone)
+            .kb("phone", true)
+    }
+    let known = !user.is_empty()
+    let url = match network {
+        "discord" => if numeric { "https://discord.com/users/$id" } else { "" }
+        "facebook" | "messenger" => if numeric { "https://www.facebook.com/profile.php?id=$id" } else { "" }
+        "x" => if known { "https://x.com/$name" } else if numeric { "https://x.com/i/user/$id" } else { "" }
+        "linkedin" => if known {
+            "https://www.linkedin.com/in/$name/"
+        } else if id.starts_with("ACoAA") && id.len() > 5 && percent(id, "-_") == id {
+            "https://www.linkedin.com/in/$id/"
+        } else {
+            ""
+        }
+        "telegram" => if known { "https://t.me/$name" } else { "" }
+        "instagram" => if known { "https://www.instagram.com/$name/" } else { "" }
+        "bluesky" => if known { "https://bsky.app/profile/$name" } else { "" }
+        "tumblr" => if known { "https://www.tumblr.com/$name" } else { "" }
+        _ => ""
+    }
+    if url.is_empty() { return obj() }
+    let label = if known {
+        "@$user"
+    } else {
+        let s = skip_start(url, 8)
+        let s = if s.starts_with("www.") { skip_start(s, 4) } else { s }
+        if s.ends_with("/") { chop(s, 1) } else { s }
+    }
+    obj().ks("url", url).ks("label", label).kb("phone", false)
+}
+
+pub fn Eng.load_capabilities(mut e: Eng, bridge: str) needs { All } {
+    if bridge.is_empty() || e.s.capabilities.contains(bridge) || e.s.fetching_caps.contains(bridge) { return }
+    e.s.fetching_caps.insert(bridge.clone(), true)
+    e.call("getProvisioningCapabilities", [txt(bridge)], job("accounts.caps").ks("bridge", bridge))
+}
+pub fn Eng.load_profile(mut e: Eng) needs { All } { let me = e.h.me.clone(); e.call("getProfile", [txt(me)], job("accounts.profile")) }
+pub fn Eng.save_person(mut e: Eng) needs { All } { let p = e.s.person.clone(); e.h.put("profile", p); e.profile_changed() }
+pub fn Eng.refresh_devices(mut e: Eng) needs { All } { if e.h.is_open() { e.call("getDevicesWithMetadata", [], job("accounts.devices")) } }
+priv fn Eng.devices_loaded(mut e: Eng, v: V, why: str) needs { All } {
+    if !why.is_empty() { e.error(why); return }
+    let list: Vec<V> = []
+    for d in (if v.kind == 'a' { v.items() } else { v.list("devices") }) {
+        let id = d.s("device_id")
+        if d.b("deleted") || d.s("display_name") == "Beeper login check" || id.is_empty() { continue }
+        list.push(obj().ks("id", id).ks("name", or(d.s("display_name"), id)).kb("current", id == e.s.device || d.b("current")).ks("trust", d.s("trust"))
+            .ki("time", d.i("last_seen_ts"))
+            .ks("ip", d.s("last_seen_ip")).ks("app", d.s("app_name")).ks("type", d.s("app_type")).ks("version", d.s("app_version")))
+    }
+    list.sort_by() { a, b => if a.b("current") != b.b("current") { if a.b("current") { .Less } else { .Greater } } else { b.i("time").cmp(a.i("time")) } }
+    e.s.sessions = list_of(move list)
+    e.touch("chat.sessions")
+}
+pub fn Eng.refresh_accounts(mut e: Eng) needs { All } {
+    if !e.h.is_open() { return }
+    if e.s.refreshing { e.s.refresh_again = true; return }
+    e.s.refreshing = true
+    if e.s.networks.is_empty() { e.call("getBridges", [], job("accounts.networks")) }
+    e.call("getAllBridgeAccounts", [], job("accounts.list"))
+}
+priv fn Eng.networks_loaded(mut e: Eng, v: V, why: str) {
+    if !why.is_empty() || v.kind != 'a' { return }
+    let list: Vec<V> = []
+    let found: Vec<str> = []
+    for x in v.items() {
+        let id = x.s("bridge_id")
+        let net = network_id(x.s("network_id"))
+        if id.is_empty() || net == "dummy" || net == "beeper" || among(found, net) { continue }
+        found.push(net.clone())
+        list.push(obj().ks("id", id).ks("network", net).ks("name", network_name(net)).kb("local", true).ks("cloud", cloud_id(net)))
+    }
+    for net in ["googlechat", "line", "snapchat"] {
+        if !among(found, net) { list.push(obj().ks("id", net).ks("network", net).ks("name", network_name(net)).kb("local", false).ks("cloud", net)) }
+    }
+    list.sort_by() { a, b => std.text.cmp(low(a.s("name")), low(b.s("name"))) }
+    e.s.networks = list_of(move list)
+    e.accounts_changed()
+}
+priv fn Eng.accounts_loaded(mut e: Eng, v: V, why: str) needs { All } {
+    e.s.refreshing = false
+    if e.s.refresh_again { e.s.refresh_again = false; e.after(100, job("accounts.again"), "accounts.again") }
+    if !why.is_empty() && !e.s.accounts.is_empty() { return }
+    let me = e.h.me.clone()
+    let out: Vec<V> = [obj().ks("id", me).ks("name", or(e.s.person.s("name"), localpart(me))).ks("network", "beeper").ks("bridge", "matrix")
+        .ks("service", "Beeper")
+        .ks("state", if e.s.connected { "CONNECTED" } else { "OFFLINE" }).ks("provider", "matrix").ks("identifier", me)]
+    for a in v.items() {
+        let bridge = a.s("bridgeID")
+        let remote = a.s("accountID")
+        if bridge.is_empty() || remote.is_empty() || bridge == "local-dummy" || bridge == "hungryserv" { continue }
+        let network = network_id(or(a.s2("network", "name"), bridge))
+        if network_name(network) == network { network = network_id(bridge) }
+        let provider = a.s2("bridge", "provider")
+        if provider.is_empty() { provider = if bridge.starts_with("local-") { "local" } else if bridge.starts_with("sh-") { "self-hosted" } else { "cloud" } }
+        let who = a.get("profile")
+        let link = profile_link(network, who)
+        if !link.is_empty() { link.sets("network", if provider == "self-hosted" { cloud_id(network) } else { bridge.replace("local-", "") }) }
+        let name = or(a.s("displayName"), or(or(who.s("name"), or(who.s("username"), who.s("email"))), network_name(network)))
+        let state = a.s2("state", "state")
+        let local = provider == "local" || bridge.starts_with("local-")
+        let devices: Vec<str> = []
+        let linked = a.get("devices")
+        for k in linked.keys { if linked.s2(k, "state") != "DELETED" { devices.push(k.clone()) } }
+        let off = a.b("disabled")
+        let setup = among(devices, e.s.device) || !linked.has(e.s.device) && a.s("localBridgeSetupIntent") == "SETUP"
+        if off { state = "DISABLED" } else if local && !setup { state = "UNCONFIGURED" }
+        if local && setup && !off && !e.s.bridges_started.contains(bridge) {
+            e.s.bridges_started.insert(bridge.clone(), true)
+            e.call("startBridge", [txt(bridge)], job("accounts.started").ks("bridge", bridge))
+        } else if (!local || setup) && !off { e.load_capabilities(bridge) }
+        out.push(obj().ks("id", desktop_id(bridge, remote, provider)).ks("loginID", remote).ks("bridge", bridge).ks("network", network).ks("name", name)
+            .kv("devices", texts(devices))
+            .kv("capabilities", e.s.capabilities.get_cloned(bridge) ?? obj()).ks("avatar", or(who.s("avatar_mxc"), or(who.s("avatar"), who.s("avatar_url"))))
+            .ks("identifier", or(who.s("phone"), or(who.s("phone_number"), or(who.s("username"), or(who.s("email"), who.s("id")))))).ks("service",
+                network_name(network)).ks("state", state)
+            .ks("provider", provider).kv("link", move link).kb("local", local).kb("setup", setup).ks("error", a.s2("state", "message")))
+    }
+    let list = list_of(move out)
+    if list.same(e.s.accounts) { return }
+    e.s.accounts = move list
+    let ids: Vec<str> = [a.s("id") for a in e.s.accounts.vals]
+    for k in e.s.contacts.keys() { if !among(ids, k) { let _ = e.s.contacts.remove(k) } }
+    for id in e.s.all.ids.clone() {
+        let net = e.rs(id, "network")
+        if net != "beeper" && e.room_account(id, e.meta(id), net) != e.rs(id, "account") { e.dirty(id) }
+    }
+    e.accounts_changed()
+    e.update_spaces()
+}
+
+/// Opens a chat with someone, a new group, or a room by its address. The job
+/// gets {id, existing}; without one the interface goes there.
+pub fn Eng.new_chat(mut e: Eng, data: V, move done: V = V {}) needs { All } {
+    if !e.s.connected { let why = "Reconnect to start a new chat."; if done.kind == 'o' { e.answer(done, nil(), why) } else { e.error(why) }; return }
+    let code = data.s("join").trim()
+    let me = e.h.me.clone()
+    let account = or(data.s("account"), me)
+    let own = account == me
+    let detail = e.account(account)
+    let bridge = if own { "matrix" } else { detail.s("bridge") }
+    let login = if own { me.clone() } else { login_id(detail) }
+    let name = data.s("name").trim()
+    let group = data.b("group")
+    let people = data.strs("participants")
+    let encrypted = data.bor("encrypted", true)
+    let j = job("accounts.opened").kb("group", group).kv("people", texts(people)).ks("name", name).ks("account", account).ks("network", detail.s("network"))
+        .ks("code", code)
+        .kb("encrypted", encrypted).ks("draft", data.s("draft")).kv("done", move done)
+    if !code.is_empty() {
+        let address = if code.starts_with("https://matrix.to/#/") { unpercent(before(before(skip_start(code, 20), "?"), "/")) } else { code.clone() }
+        if !address.starts_with("!") && !address.starts_with("#") || !address.contains(":") {
+            e.resume(j, nil(), "Enter a Matrix room ID, alias, or matrix.to link.")
+            return
+        }
+        if e.known(address) && !e.mb(address, "invited") { e.resume(j, txt(address), ""); return }
+        if address.starts_with("!") { e.call("joinRoomByID", [txt(address)], j.ks("room", address)) } else { e.call("joinRoom", [txt(address), txt("")], j) }
+        return
+    }
+    if bridge.is_empty() || !group && people.len() != 1 || group && people.is_empty() && name.is_empty() {
+        e.resume(j, nil(), "Select an account and recipients.")
+        return
+    }
+    if !own {
+        if among(["UNCONFIGURED", "BAD_CREDENTIALS", "LOGGED_OUT", "DISABLED"], detail.s("state")) {
+            e.resume(j, nil(), "Connect this account in Settings before starting a chat.")
+            return
+        }
+        let caps = e.s.capabilities.get_cloned(bridge) ?? obj()
+        if !caps.is_empty() && group {
+            let schema = caps.get2("group_creation", "group")
+            let title = schema.get("name")
+            let who = schema.get("participants")
+            let count = people.len().to_i64()
+            let why = if schema.is_empty() { "This network doesn’t support new groups." }
+                else if title.b("required") && name.is_empty() { "Enter a group name." }
+                else if !name.is_empty() && !title.b("allowed") { "This group can’t be named during creation." }
+                else if chars_in(name).to_i64() > title.ior("max_length", 2147483647) { "Choose a shorter group name." }
+                else if count < who.ior("min_length", if who.b("required") { 1 } else { 0 }) { "Choose more people for this group." }
+                else if count > who.ior("max_length", 2147483647) { "This network limits the number of people in a new group." }
+                else { "" }
+            if !why.is_empty() { e.resume(j, nil(), why); return }
+        }
+    }
+    if !group && own {
+        for id in e.s.rooms.keys() { if e.mb(id, "direct") && e.ms(id, "peer") == people[0] && !e.mb(id, "invited") { e.resume(j, txt(id), ""); return } }
+    }
+    if !group { e.call("createDM", [txt(bridge), txt(login), txt(people[0])], j); return }
+    let payload = obj().kv("participants", texts(people))
+    if !name.is_empty() { payload.set("name", obj().ks("name", name)) }
+    e.call("createGroup", [txt(bridge), txt(login), txt(if own && !encrypted { "unencrypted_group" } else { "group" }), txt(payload.raw())], j)
+}
+priv fn Eng.chat_opened(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let id = if !j.s("room").is_empty() { j.s("room") } else if v.kind == 's' { v.str() } else { or(v.s("dm_room_mxid"), or(v.s("room_id"), v.s("mxid"))) }
+    let done = j.get("done")
+    if !why.is_empty() || !id.starts_with("!") {
+        if done.kind == 'o' { e.answer(done, nil(), or(why, "The network couldn’t open this chat.")); return }
+        e.error(or(why, "The network couldn’t open this chat. Check the recipient and try again."))
+        e.chat("actionDone", [txt("newChat"), txt("")])
+        return
+    }
+    let existing = e.known(id)
+    if !existing {
+        let m = obj().ks("fallback", or(j.s("name"), j.s("code"))).ks("network", j.s("network")).ks("account", j.s("account"))
+        if j.s("code").is_empty() {
+            m.setb("group", j.b("group")); m.setb("direct", !j.b("group"))
+            m.setb("encrypted", j.b("encrypted") && j.s("account") == e.h.me)
+            let people = j.strs("people")
+            if people.len() == 1 { m.sets("peer", people[0]) }
+        }
+        e.set_room(id, m)
+        e.flush()
+    }
+    if done.kind == 'o' { e.answer(done, obj().ks("id", id).kb("existing", existing), ""); return }
+    if !v.get("failed_participants").is_empty() { e.notice("Some people couldn’t be added.") }
+    let quote = j.s("draft")
+    if !quote.is_empty() { let text = "$quote${e.ms(id, "draft")}"; e.draft(id, text); e.flush() }
+    e.chat("actionDone", [txt("newChat"), txt(id)])
+    e.push("select", id)
+}
+
+// Signing in to a network.
+
+priv fn Eng.login_changed(mut e: Eng) needs { All } { e.touch("chat.loginStep"); e.chat("loginChanged") }
+priv fn Eng.login_failed(mut e: Eng, why: str) needs { All } {
+    let b = e.s.bridge.clone()
+    e.s.login = obj().ks("type", "error").ks("message", why).ks("bridge", b)
+    e.login_changed()
+}
+priv fn Eng.show_step(mut e: Eng, step: V) needs { All } {
+    let kind = step.s("type")
+    let bridge = e.s.bridge.clone()
+    e.s.login = step.object()
+    e.s.login.sets("bridge", bridge)
+    if kind == "complete" {
+        e.s.process = ""
+        e.refresh_accounts()
+        e.chat("actionDone", [txt("paired"), txt(bridge)])
+    } else if kind == "display_and_wait" {
+        let process = e.s.process.clone()
+        e.call("bridgeLoginProcessWaitAndBlock", [txt(bridge), txt(process), txt(step.s("step_id"))],
+            job("accounts.waited").ki("turn", e.generation).ks("process", process))
+    } else if kind == "cookies" {
+        let url = step.s2("cookies", "url")
+        e.s.login.sets("origin", if provider_domain(bridge, url).is_empty() { "" } else { host_of(url) })
+        e.s.login.setb("local", bridge.starts_with("local-"))
+        let _ = e.s.login.drop("instructions")
+    } else if kind != "user_input" {
+        e.s.login = obj().ks("type", "error").ks("message",
+            or(step.s("instructions"), "Choose another sign-in method. The client library can’t complete this step."))
+    }
+    e.login_changed()
+}
+pub fn Eng.stop_sign_in(mut e: Eng) needs { Sys } {
+    if e.sign_in > 0 { Sys.kill(e.sign_in, 15); e.sign_in = 0 }
+}
+pub fn Eng.cancel_login(mut e: Eng) needs { All } {
+    e.generation += 1
+    e.stop_sign_in()
+    if !e.s.process.is_empty() { let args: Vec<V> = [txt(e.s.bridge), txt(e.s.process), yes(false)]; e.call("bridgeLoginCancelProcess", args, quiet()) }
+    e.s.login = obj()
+    e.s.process = ""
+    e.s.bridge = ""
+}
+pub fn Eng.bridge_action(mut e: Eng, op: str, args: V) needs { All } {
+    if !e.h.is_open() { return }
+    if op == "refresh" { e.refresh_accounts(); return }
+    if op == "cancel" { e.cancel_login(); e.login_changed(); return }
+    let remote = e.account(args.s("account"))
+    let bridge = or(remote.s("bridge"), args.s("bridge"))
+    let login = login_id(remote)
+    if among(["disconnect", "delete", "reconnect", "rename", "removeDevice"], op) {
+        if remote.is_empty() || bridge == "matrix" { return }
+        let done = job("accounts.changed").ks("op", op).ks("bridge", bridge)
+        match op {
+            "rename" => {
+                let name = args.s("name").trim()
+                if chars_in(name) > 128 { e.error("Use an account name up to 128 characters long."); return }
+                e.call("setBridgeAccountName", [txt(bridge), txt(login), txt(name)], done)
+            }
+            "removeDevice" => {
+                let devices = remote.strs("devices")
+                if !among(devices, args.s("device")) || devices.len() < 2 { e.error("This is the only device on the account."); return }
+                e.call("removeBridgeAccountFromDevice", [txt(bridge), txt(login), txt(args.s("device"))], done)
+            }
+            "reconnect" => if remote.b("local") {
+                e.call("stopBridge", [txt(bridge)], job("accounts.stopped").ks("bridge", bridge).kv("then", move done))
+            } else {
+                e.call("networkChanged", [], done)
+            }
+            _ => e.call(if op == "delete" { "deleteBridgeAccount" } else { "disconnectBridgeAccount" }, [txt(bridge), txt(login)], done)
+        }
+        return
+    }
+    if op == "flows" || op == "start" {
+        let supported = false
+        for n in e.s.networks.vals { if bridge == n.s("id") || bridge == n.s("cloud") { supported = true } }
+        if bridge.is_empty() || !supported && remote.is_empty() || bridge == "matrix" { return }
+        e.cancel_login()
+        e.s.bridge = bridge.clone()
+        e.s.login = obj().ks("type", "busy").ks("bridge", bridge)
+        e.login_changed()
+        let j = job("accounts.run").ks("op", op).ks("bridge", bridge).ks("login", login).ks("flow", args.s("flow")).ki("turn", e.generation)
+        if e.s.bridges_started.contains(bridge) { e.resume(j, nil(), "") } else { e.call("startBridge", [txt(bridge)], j) }
+        return
+    }
+    if e.s.process.is_empty() || e.s.login.b("busy") { return }
+    let step = e.s.login.s("step_id")
+    let kind = e.s.login.s("type")
+    let process = e.s.process.clone()
+    let bridge = e.s.bridge.clone()
+    let done = job("accounts.stepped").ki("turn", e.generation).ks("step", step)
+    if op == "submit" && kind == "user_input" {
+        let fields = obj()
+        for f in e.s.login.get("user_input").list("fields") { fields.sets(f.s("id"), args.get("fields").s(f.s("id"))) }
+        e.login_busy()
+        e.call("bridgeLoginProcessSubmitUserInput", [txt(bridge), txt(process), txt(step), txt(fields.raw())], done)
+    } else if op == "web" && kind == "cookies" {
+        let schema = e.s.login.get("cookies")
+        if provider_domain(bridge, schema.s("url")).is_empty() { return }
+        e.login_busy()
+        let mode = e.prefs.s("theme")
+        let request = obj().ks("service", network_name(network_id(bridge))).kv("schema", schema.clone()).ks("domain", provider_domain(bridge, schema.s("url")))
+            .kb("local", bridge.starts_with("local-")).kb("dark", mode == "Dark" || mode == "System" && e.desk.dark)
+        let helper = sign_in_program()
+        let j = job("accounts.web").ki("turn", e.generation).ks("step", step).ks("process", process)
+        if helper.is_empty() { e.resume(j, obj().ks("out", "{\"unsupported\":true}"), ""); return }
+        let pid = e.run([helper], j, "${request.raw()}\n", 0)
+        e.sign_in = pid
+    } else if op == "cancelStep" && kind == "display_and_wait" { e.call("bridgeLoginProcessCancelStep", [txt(bridge), txt(process), txt(step)], done) }
+}
+priv fn Eng.login_busy(mut e: Eng) needs { All } { e.s.login.setb("busy", true); e.s.login.drop("message"); e.login_changed() }
+priv fn sign_in_program() -> str needs { All } {
+    let here = app_folder()
+    if std.os.target() is .Windows { return program("bleeper-signin") }
+    for p in ["$here/bleeper/bleeper-signin", "$here/bleeper-signin", "$here/../libexec/bleeper/bleeper-signin"] {
+        if file_info(p).regular { return real_path(p) }
+    }
+    ""
+}
+
+pub fn Eng.accounts_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let bridge = j.s("bridge")
+    let stale = j.has("turn") && j.i("turn") != e.generation
+    match after(j.s("do"), ".") {
+        "caps" => {
+            e.s.fetching_caps.remove(bridge)
+            if !why.is_empty() || v.kind != 'o' { return }
+            e.s.capabilities.insert(bridge.clone(), v.clone())
+            let changed = false
+            for i in 0..e.s.accounts.vals.len() {
+                if e.s.accounts.vals[i].s("bridge") == bridge { e.s.accounts.vals[i].set("capabilities", v.clone()); changed = true }
+            }
+            if changed { e.accounts_changed() }
+        }
+        "profile" => {
+            if !why.is_empty() || v.kind != 'o' { return }
+            let me = e.h.me.clone()
+            e.s.person.sets("name", or(v.s("displayname"), or(v.s("displayName"), or(v.s("name"), localpart(me)))))
+            e.s.person.sets("avatar", or(v.s("avatar_url"), v.s("avatarURL")))
+            e.save_person()
+        }
+        "devices" => e.devices_loaded(v, why)
+        "again" => e.refresh_accounts()
+        "networks" => e.networks_loaded(v, why)
+        "list" => e.accounts_loaded(v, why)
+        "started" => if why.is_empty() { e.load_capabilities(bridge) } else { let _ = e.s.bridges_started.remove(bridge) }
+        "stopped" => e.call("startBridge", [txt(bridge)], j.get("then"))
+        "changed" => if why.is_empty() { e.refresh_accounts(); e.chat("actionDone", [txt(j.s("op")), txt(bridge)]) } else { e.error(why) }
+        "opened" => e.chat_opened(j, v, why)
+        "waited" => {
+            if stale || j.s("process") != e.s.process { return }
+            if why.is_empty() { e.show_step(v) } else { e.s.login = obj().ks("type", "error").ks("message", why); e.login_changed() }
+        }
+        "run" => {
+            if stale { return }
+            if !why.is_empty() { e.login_failed(why); return }
+            if bridge.starts_with("local-") { e.s.bridges_started.insert(bridge.clone(), true) }
+            if j.s("op") == "flows" { e.call("getBridgeLoginFlows", [txt(bridge)], j.clone().ks("do", "accounts.flows")) }
+            else { e.call("bridgeLoginStartProcess", [txt(bridge), txt(j.s("flow")), txt(j.s("login")), yes(false)], j.clone().ks("do", "accounts.begun")) }
+        }
+        "flows" => {
+            if stale { return }
+            let flows = arr()
+            for f in v.items() { if !f.s("id").is_empty() && !f.s("id").starts_with("DEBUG_") { flows.add(f.clone()) } }
+            if !why.is_empty() || flows.is_empty() { e.login_failed(or(why, "No sign-in methods are available for this account.")); return }
+            e.s.login = obj().ks("type", "flows").kv("flows", move flows).ks("bridge", bridge)
+            e.login_changed()
+        }
+        "begun" => {
+            let id = v.s("login_process_id")
+            if stale { if !id.is_empty() { e.call("bridgeLoginCancelProcess", [txt(bridge), txt(id), yes(false)], quiet()) }; return }
+            if !why.is_empty() || id.is_empty() { e.login_failed(or(why, "Couldn’t start a sign-in request.")); return }
+            e.s.process = move id
+            e.show_step(v.get("next_step"))
+        }
+        "stepped" => {
+            if stale || j.s("step") != e.s.login.s("step_id") { return }
+            if why.is_empty() { e.show_step(v) } else { e.s.login.setb("busy", false); e.s.login.sets("message", why); e.login_changed() }
+        }
+        "web" => {
+            if stale { return }
+            if j.s("process") != e.s.process || j.s("step") != e.s.login.s("step_id") { return }
+            let answer = parse(v.s("out").trim())
+            let session = answer.get("session")
+            if session.kind == 'o' && !session.is_empty() {
+                let args: Vec<V> = [txt(e.s.bridge), txt(e.s.process), txt(j.s("step")), txt(session.raw()), txt("webview")]
+                e.call("bridgeLoginProcessSubmitCookies", args, j.clone().ks("do", "accounts.stepped"))
+                return
+            }
+            e.s.login.setb("busy", false)
+            if answer.b("unsupported") { e.s.login.sets("message", "Install WebKitGTK to sign in on this network’s website.") }
+            else if !answer.b("cancelled") { e.s.login.sets("message", "The sign-in window closed unexpectedly. Try again.") }
+            e.login_changed()
+        }
+        _ => {}
+    }
+}
+
+// Websites a network's sign-in may show.
+
+pub fn host_of(url: str) -> str {
+    if !url.starts_with("https://") { return "" }
+    let place = before(before(before(skip_start(url, 8), "/"), "?"), "#")
+    if place.contains("@") || place.contains(":") || place.contains("\\") || place.is_empty() { "" } else { low(place) }
+}
+/// The site a network's sign-in belongs to; nothing for any other address.
+pub fn provider_domain(bridge: str, url: str) -> str {
+    let id = if bridge.starts_with("local-") { skip_start(bridge, 6) } else { bridge.clone() }
+    let host = host_of(url)
+    if among(["gmessages", "gvoice", "gchat", "googlechat"], id)
+            && among(["accounts.google.com", "messages.google.com", "voice.google.com", "chat.google.com"], host) {
+        return "google.com"
+    }
+    if among(["facebook", "facebookgo", "messenger"], id) {
+        if among(["facebook.com", "www.facebook.com", "m.facebook.com"], host) { return "facebook.com" }
+        if among(["messenger.com", "www.messenger.com"], host) { return "messenger.com" }
+    }
+    if among(["instagram", "instagramgo"], id) && among(["instagram.com", "www.instagram.com"], host) { return "instagram.com" }
+    if id == "threads" && among(["threads.com", "www.threads.com"], host) { return "threads.com" }
+    if among(["twitter", "twittergo"], id) && among(["x.com", "twitter.com"], host) { return host }
+    ""
+}
+
+test "sign-in pages belong to their network" {
+    assert provider_domain("local-instagram", "https://www.instagram.com/accounts/login") == "instagram.com"
+    assert provider_domain("twitter", "https://x.com.evil.org/") == "" && provider_domain("twitter", "http://x.com/") == ""
+    assert provider_domain("messenger", "https://user@messenger.com/") == "" && provider_domain("gmessages", "https://accounts.google.com?x=1") == "google.com"
+    assert desktop_id("local-whatsapp", "49", "local") == "local-whatsapp_49" && desktop_id("slackgo", "T1-U1", "cloud") == "slackgo.T1-U1"
+}

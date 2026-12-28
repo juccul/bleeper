@@ -1,0 +1,386 @@
+namespace engine
+
+// What waits in a composer: attachments, a reply, mentions and a schedule.
+
+pub fn draft_attachment(path: str, duration: i64 = 0) -> V needs { All } {
+    let info = file_info(path)
+    let real = real_path(path)
+    if !rooted(path) || !info.regular || info.size <= 0 || read_start(real, 1).is_empty() { return obj() }
+    let mime = mime_of(real)
+    let name = file_name(path)
+    let out = obj().ks("id", uuid()).ks("file", real).ks("name", name).ks("filename", name).ks("kind", media_type(mime)).ks("mime", mime)
+        .ki("size", info.size).ki("mtime", info.changed).kb("voice", false).ki("duration", 0)
+    if duration > 0 { out.sets("name", "Voice message"); out.sets("kind", "audio"); out.setb("voice", true); out.seti("duration", duration) }
+    if mime.starts_with("image/") { let (w, h) = image_size(real); if w > 0 { out.seti("width", w); out.seti("height", h) } }
+    out
+}
+pub fn unchanged(item: V) -> bool needs { All } {
+    let path = item.s("file")
+    let f = file_info(path)
+    f.regular && real_path(path) == path && f.size == item.i("size") && f.changed == item.i("mtime")
+}
+pub fn Eng.composition(mut e: Eng, id: str, root: str = "") -> V needs { All } {
+    if !e.h.is_open() || !e.known(id) { return obj() }
+    let data = match e.h.db.row("SELECT data FROM compositions WHERE room=? AND root=?", [txt(id), txt(root)]) {
+        .Some(r) => parse(r[0].str())
+        .None => return obj()
+    }
+    if data.kind != 'o' { return obj() }
+    let route = data.s("to")
+    if route.is_empty() { route = e.send_destination(id) }
+    // Never move a saved attachment to another account after an unmerge.
+    if !among(e.sources(id), route) { data.setb("routeMissing", true) }
+    let reply = data.s("reply")
+    if !reply.is_empty() {
+        let m = e.h.find(route, reply)
+        let quoted = e.h.display(m, false)
+        if !quoted.is_empty() && !quoted.b("redacted") {
+            e.local_preview(mut quoted)
+            data.set("quote", move quoted)
+        }
+    }
+    let files = arr()
+    for f in data.list("attachments") { files.add(f.clone().kb("unavailable", !unchanged(f)).kb("uploading", e.s.uploading.contains(f.s("id")))) }
+    data.set("attachments", move files)
+    data
+}
+pub fn Eng.save_composition(mut e: Eng, id: str, root: str, input: V) needs { All } {
+    if !e.h.is_open() || !e.known(id) { return }
+    let data = obj()
+    let files = arr()
+    for f in input.list("attachments") {
+        if f.s("id").is_empty() || f.s("file").is_empty() { continue }
+        let f = f.clone()
+        f.drop("unavailable"); f.drop("uploading")
+        files.add(move f)
+    }
+    if files.len() > 0 { data.set("attachments", files.clone()) }
+    for k in ["reply", "thread"] { if !input.s(k).is_empty() { data.sets(k, input.s(k)) } }
+    let mentions = arr()
+    for x in input.list("mentions") { if !x.s("id").is_empty() { mentions.add(obj().ks("id", x.s("id")).ks("name", x.s("name"))) } }
+    if mentions.len() > 0 { data.set("mentions", move mentions) }
+    let to = input.s("to")
+    if !to.is_empty() && to != id && (!data.is_empty() || !e.ms(id, "draft").is_empty() || !e.s.union_rooms.contains(id)) { data.sets("to", to) }
+    let changed = if data.is_empty() { e.h.db.run("DELETE FROM compositions WHERE room=? AND root=?", [txt(id), txt(root)]) }
+        else {
+            e.h.db.run("INSERT INTO compositions VALUES(?,?,?) ON CONFLICT(room,root) DO UPDATE SET data=excluded.data WHERE data<>excluded.data",
+                [txt(id), txt(root), txt(data.raw())])
+        }
+    if changed < 1 { return }
+    if root.is_empty() {
+        let m = e.meta(id)
+        let preview = if files.len() > 1 {
+            "${files.len()} attachments"
+        } else if files.len() == 1 {
+            or(files.vals[0].s("name"), "Attachment")
+        } else if data.has("reply") {
+            "Reply"
+        } else {
+            ""
+        }
+        if preview.is_empty() { let _ = m.drop("draftSummary") } else { m.sets("draftSummary", preview) }
+        m.seti("draftAt", if preview.is_empty() && m.s("draft").is_empty() { 0 } else { now() })
+        e.set_room(id, m)
+    }
+    e.chat("compositionChanged", [txt(id), txt(root)])
+}
+pub fn Eng.discard_draft(mut e: Eng, id: str, expected: i64) needs { All } {
+    if !e.known(id) || !e.h.is_open() { return }
+    if e.mi(id, "draftAt") != expected { e.notice("The draft changed. Check it before discarding it."); return }
+    let files = e.composition(id).list("attachments")
+    for f in files { if f.b("uploading") { e.notice("Wait for the upload to finish before discarding this draft."); return } }
+    e.save_composition(id, "", obj())
+    if !e.composition(id).list("attachments").is_empty() { e.notice("Couldn’t remove the attachment draft."); return }
+    e.draft(id, "")
+    for f in files { e.discard_recording(f.s("file")) }
+    e.typing(id, false)
+    e.chat("draftDiscarded", [txt(id)])
+}
+/// Tells the window how handing an attachment over for sending went.
+priv fn Eng.attached(mut e: Eng, owner: str, root: str, id: str, text: str, why: str) needs { All } {
+    e.chat("attachmentSubmitted", [txt(owner), txt(root), txt(id), txt(text), txt(why)])
+}
+pub fn Eng.submit_attachment(mut e: Eng, room: str, data: V) needs { All } {
+    let owner = or(data.s("owner"), room)
+    let id = data.s("id")
+    let root = data.s("root")
+    let text = data.s("text")
+    if id.is_empty() || e.s.uploading.contains(id) { return }
+    let context = e.composition(owner, root)
+    let part = obj()
+    for f in context.list("attachments") { if f.s("id") == id { part = f.clone() } }
+    let route = context.s("to")
+    if route.is_empty() { route = e.send_destination(owner) }
+    if !among(e.sources(owner), room) || part.is_empty() || !unchanged(part) || route != room {
+        let why = "The attachment or destination changed. Review the draft before sending."
+        e.attached(owner, root, id, text, why)
+        e.error(why)
+        return
+    }
+    for k in ["caption", "reply", "thread", "broadcast", "mentions"] { if data.has(k) { part.set(k, data.get(k)) } }
+    e.s.uploading.insert(id.clone(), true)
+    e.chat("compositionChanged", [txt(owner), txt(root)])
+    e.send_file(room, part, job("drafts.uploaded").ks("owner", owner).ks("room", room).ks("id", id).ks("root", root).ks("text", text)
+        .kb("first", data.b("first")))
+}
+pub fn Eng.draft_text(mut e: Eng, owner: str, root: str) -> str needs { All } {
+    if root.is_empty() { e.ms(owner, "draft") } else { e.saved_thread_draft(owner, root) }
+}
+pub fn Eng.write_draft(mut e: Eng, owner: str, root: str, text: str) needs { All } {
+    if root.is_empty() { e.draft(owner, text) } else { e.thread_draft(owner, root, text) }
+}
+
+// Scheduled messages.
+
+// Removes a file kept for a scheduled message, and its folder.
+priv fn Eng.release(mut e: Eng, path: str) needs { All } {
+    let dir = folder_of(path)
+    if !dir.starts_with("${e.media_folder()}/outgoing/scheduled-") { return }
+    e.discard_recording(path)
+    let name = cstr(dir)
+    let _ = Sys.rmdir(name.view_of())
+}
+pub fn Eng.add_schedule(mut e: Eng, room: str, data: V) needs { All } {
+    let owner = or(data.s("owner"), room)
+    let root = data.s("root")
+    let files = data.strs("attachments")
+    let index = "$owner\n$root"
+    if e.s.staging.contains(index) { e.error("The attachments are still being saved."); return }
+    if !among(e.sources(owner), room) || !e.known(room) || data.i("due") <= now() || data.s("body").trim().is_empty() && files.is_empty() {
+        e.error("Choose a future time and check the message and attachments.")
+        return
+    }
+    if !e.policy(room).writable { e.error("You can’t send messages in this chat."); return }
+    // A message held back for Undo Send takes the same way.
+    if !data.b("undo") && !e.can_schedule() { e.error(NO_SCHEDULE); return }
+    if files.is_empty() { e.store_schedule(room, data, []); return }
+    let draft = e.composition(owner, root)
+    let parts = draft.list("attachments")
+    if draft.b("routeMissing") || parts.len() != files.len() || or(draft.s("to"), owner) != room {
+        e.error("The draft has changed. Check the recipients and attachments.")
+        return
+    }
+    for i in 0..parts.len() {
+        if parts[i].b("unavailable") || parts[i].b("uploading") || parts[i].s("id") != files[i] {
+            e.error("A file changed or is still uploading. Check the draft before scheduling.")
+            return
+        }
+    }
+    let dir = "${e.media_folder()}/outgoing/scheduled-${left(uuid(), 8)}"
+    if !private_folder(dir) { e.error("Bleeper couldn’t save the attachments."); return }
+    e.s.staging.insert(index.clone(), true)
+    // Keep the reviewed bytes in the account's private profile: the file may
+    // be replaced or deleted before delivery.
+    e.work(obj().ks("task", "stage").ks("dir", dir).kv("files", list_of(parts)),
+        job("drafts.staged").ks("index", index).ks("room", room).ks("dir", dir).kv("data", data.clone()))
+}
+priv fn Eng.store_schedule(mut e: Eng, room: str, data: V, files: Vec<V>, edit: bool = false) -> bool needs { All } {
+    let body = data.s("body")
+    let due = data.i("due")
+    if body.len() > 60000 || body.trim().is_empty() && files.is_empty() || due <= now() || !e.known(room) {
+        e.error("Choose a future time and enter your message.")
+        return false
+    }
+    let key = if edit { data.s("id") } else { transaction() }
+    let owner = or(data.s("owner"), room)
+    let root = data.s("root")
+    let item = obj().ks("body", body).ks("reply", data.s("reply")).ks("thread", data.s("thread")).kb("broadcast", data.b("broadcast")).ki("created", now())
+        .kv("mentions", list_of(data.list("mentions")))
+    if data.b("ifQuiet") && !data.b("undo") { item.setb("ifQuiet", true) }
+    if !files.is_empty() { item.set("files", list_of(files.clone())) }
+    let undo = data.b("undo") && !edit
+    if undo { for k in ["undo", "archive", "owner", "root", "draftText", "content"] { item.set(k, data.get(k)) }; item.sets("owner", owner) }
+    e.h.db.failed = false
+    e.h.schedule(key, room, due, item)
+    if e.h.db.failed { e.error("The message could not be scheduled."); return false }
+    if !edit && !undo { e.count_schedule() }
+    e.update_queue()
+    if !edit && !data.s("owner").is_empty() && e.known(owner) {
+        let parts = e.composition(owner, root)
+        let gone = data.strs("attachments")
+        let keep = arr()
+        for f in parts.list("attachments") { if among(gone, f.s("id")) { e.discard_recording(f.s("file")) } else { keep.add(f.clone()) } }
+        let text = data.s("draftText")
+        let same = e.draft_text(owner, root) == text
+        if same { e.write_draft(owner, root, "") }
+        if keep.len() == 0 && same { parts = obj() } else { parts.set("attachments", move keep) }
+        e.save_composition(owner, root, parts)
+        if same { e.chat("draftScheduled", [txt(owner), txt(root), txt(text)]) }
+    }
+    if undo { e.after(due - now() + 15, job("drafts.due")); return true }
+    e.notice("Scheduled for ${long_time(due, e.prefs.s("clock") == "24-hour")}")
+    true
+}
+/// Like "Fri, Dec 25 · 4:05 PM".
+pub fn long_time(ms: i64, full: bool = false) -> str needs { All } {
+    let t = local_time(ms)
+    let (_, month, day) = lean.date_of(t.day)
+    let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let hour = t.minute / 60
+    let min = t.minute % 60
+    "${days[t.weekday.to_u64()]}, ${months[(month - 1).to_u64()]} $day · ${if full { two(hour) } else if hour % 12 == 0 { "12" } else { "${hour % 12}" }}:${if min < 10 { "0" } else { "" }}$min${if full { "" } else if hour < 12 { " AM" } else { " PM" }}"
+}
+/// Year, month and day of a day counted from 1970.
+pub fn Eng.finish_schedule(mut e: Eng, key: str, sent: bool) needs { All } {
+    e.s.in_flight.remove(key)
+    if !sent { e.update_queue(); return }
+    let r = match e.h.db.row("SELECT data,room,due FROM queue WHERE id=?", [txt(key)]) { .Some(r) => r, .None => return }
+    let item = parse(r[0].str())
+    let room = r[1].str()
+    let files = item.list("files")
+    let done = ""
+    if !files.is_empty() { done = files[0].s("file"); files = [files[k].clone() for k in 1..files.len()] }
+    let parts = item.list("textParts")
+    if !parts.is_empty() { parts = [parts[k].clone() for k in 1..parts.len()] }
+    let more = !parts.is_empty() || !files.is_empty()
+    e.h.db.failed = false
+    if !parts.is_empty() {
+        item.sets("body", std.text.join([message_body(x) for x in parts], "\n"))
+        item.set("textParts", list_of(move parts))
+        item.seti("part", item.i("part") + 1)
+        e.h.schedule(key, room, r[2].int(), item)
+    } else if !files.is_empty() {
+        item.sets("body", "")
+        item.set("files", list_of(move files))
+        item.drop("failed"); item.drop("mentions")
+        e.h.schedule(key, room, r[2].int(), item)
+    } else {
+        e.h.unschedule(key)
+        if item.b("archive") { e.room_action("archive", item.s("owner"), obj().kb("value", true)) }
+    }
+    if !done.is_empty() && !e.h.db.failed { e.release(done) }
+    e.update_queue()
+    if more { e.after(0, job("drafts.next").ks("id", key)) }
+}
+pub fn Eng.schedule_action(mut e: Eng, op: str, args: V) needs { All } {
+    if !e.h.is_open() { return }
+    let key = args.s("id")
+    if key.is_empty() || e.s.in_flight.contains(key) { return }
+    let item = nil()
+    for x in e.s.scheduled.vals { if x.s("id") == key { item = x.clone() } }
+    if item.kind == 'z' { return }
+    let room = item.s("room")
+    let files = item.list("files")
+    if op == "cancel" {
+        e.h.db.failed = false
+        e.h.unschedule(key)
+        if !e.h.db.failed { for f in files { e.release(f.s("file")) } }
+        e.update_queue()
+        return
+    }
+    if op == "edit" { e.store_schedule(room, item.ks("body", args.s("body")).ki("due", args.i("due")).kb("ifQuiet", args.b("ifQuiet")), files, true); return }
+    if op != "send" { return }
+    if !e.s.connected || !e.known(room) { e.error("Reconnect to send this scheduled message."); return }
+    // After a restart between sending and its receipt, the user retries. Each
+    // attempt uses the same transaction.
+    let kept = item.clone().kb("failed", true)
+    let due = item.i("due")
+    e.h.db.failed = false
+    e.h.schedule(key, room, due, kept)
+    if e.h.db.failed { e.error("Could not save this scheduled message."); return }
+    if !e.policy(room).writable { e.update_queue(); e.error("Couldn’t send the scheduled message. Check the chat and retry."); return }
+    let body = item.s("body")
+    e.s.in_flight.insert(key.clone(), true)
+    if !files.is_empty() {
+        let f = files[0].clone()
+        if !unchanged(f) { e.finish_schedule(key, false); e.error("The scheduled attachment is no longer available."); return }
+        for k in ["reply", "thread", "broadcast", "mentions"] { f.set(k, kept.get(k)) }
+        let credit = f.s("credit")
+        f.sets("caption", "$body${if !body.is_empty() && !credit.is_empty() { "\n" } else { "" }}$credit")
+        e.send_file(room, f, job("drafts.sent").ks("key", key), obj().ks("schedule", key).ks("txn", "$key-${f.s("id")}"))
+        return
+    }
+    let content = parse(kept.s("content"))
+    if content.kind != 'o' || content.is_empty() {
+        content = obj().ks("msgtype", "m.text").ks("body", body)
+        if !kept.list("mentions").is_empty() { content.set("m.mentions", obj().kv("user_ids", kept.get("mentions"))) }
+        add_reply(mut content, kept)
+    }
+    let parts = kept.list("textParts")
+    if parts.is_empty() {
+        parts = e.text_parts(room, content)
+        if parts.is_empty() { e.finish_schedule(key, false); e.error("Shorten the scheduled message before retrying."); return }
+        if parts.len() > 1 {
+            kept.set("textParts", list_of(parts.clone()))
+            e.h.schedule(key, room, due, kept)
+            if e.h.db.failed { e.finish_schedule(key, false); e.error("Couldn’t save the message parts."); return }
+        }
+    }
+    let part = kept.i("part")
+    let txn = if part != 0 { "$key-part-$part" } else { key.clone() }
+    if e.send_part(room, parts[0], false, obj().ks("schedule", key).ks("txn", txn)).is_empty() { e.finish_schedule(key, false) }
+}
+/// Takes back a message held for undo and restores its composer.
+pub fn Eng.undo_send(mut e: Eng, key: str) needs { All } {
+    if e.s.in_flight.contains(key) { return }
+    for x in e.s.scheduled.items() {
+        if x.s("id") != key || !x.b("undo") || x.b("failed") { continue }
+        let room = x.s("room")
+        let owner = x.s("owner")
+        let root = x.s("root")
+        if !e.known(owner) { return }
+        let files = x.list("files")
+        for f in e.composition(owner, root).list("attachments") { files.push(f.clone()) }
+        let text = x.s("draftText")
+        let current = e.draft_text(owner, root)
+        if !current.is_empty() { text = "$text${if text.is_empty() { "" } else { "\n" }}$current" }
+        e.h.db.failed = false
+        e.h.unschedule(key)
+        if e.h.db.failed { e.error("Couldn’t undo this send."); return }
+        e.write_draft(owner, root, text)
+        let names = e.mention_names(room, x.strs("mentions"))
+        e.save_composition(owner, root,
+            obj().ks("to", room).ks("reply", x.s("reply")).ks("thread", x.s("thread")).kv("attachments", list_of(files)).kv("mentions", names))
+        e.update_queue()
+        e.chat("draftRestored", [txt(owner), txt(root), txt(text)])
+        return
+    }
+}
+pub fn Eng.drafts_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "due" => e.expired_timers()
+        "next" => e.schedule_action("send", j)
+        "sent" => if !why.is_empty() { e.finish_schedule(j.s("key"), false); e.error(why) }
+        "staged" => {
+            e.s.staging.remove(j.s("index"))
+            let room = j.s("room")
+            let data = j.get("data")
+            let files = v.items()
+            let kept = false
+            if !e.known(room) {}
+            else if files.is_empty() { e.error("The attachment changed or couldn’t be saved. Check the file and available disk space.") }
+            else if data.i("due") <= now() { e.error("The scheduled time has passed. Choose another time.") }
+            else { kept = e.store_schedule(room, data, files) }
+            if !kept { let gone: Option<()> = try std.sys.Fs.remove_tree(j.s("dir")); let _ = gone }
+        }
+        "uploaded" => {
+            let owner = j.s("owner")
+            let root = j.s("root")
+            let id = j.s("id")
+            let text = j.s("text")
+            e.s.uploading.remove(id)
+            if !e.known(owner) { return }
+            if !why.is_empty() {
+                e.chat("compositionChanged", [txt(owner), txt(root)])
+                e.attached(owner, root, id, text, why)
+                e.error(why)
+                return
+            }
+            let context = e.composition(owner, root)
+            let files = context.list("attachments")
+            let rest: Vec<V> = [f.clone() for f in files if f.s("id") != id]
+            let first = j.b("first")
+            if rest.len() < files.len() {
+                if first && !text.is_empty() && e.draft_text(owner, root) == text { e.write_draft(owner, root, "") }
+                if rest.is_empty() { context = obj() } else { context.set("attachments", list_of(move rest)) }
+                e.save_composition(owner, root, context)
+            }
+            e.attached(owner, root, id, if first { text } else { "" }, "")
+            e.submitted(j.s("room"), "", root)
+        }
+        _ => {}
+    }
+}
+test "dates" {
+}

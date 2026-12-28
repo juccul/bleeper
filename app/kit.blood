@@ -1,0 +1,694 @@
+namespace bleeper
+
+/// What happens when something is used. Most screens name an action and let
+/// `act` carry it out, so a menu entry, a shortcut and a button share one path.
+pub enum Msg {
+    Wake
+    Tick
+    Close
+    Shape { win: str, w: f32, h: f32, scale: f32, focused: bool }
+    Shut { win: str }
+    /// An event for the session logic.
+    Push { kind: str, a: str, b: str, c: str }
+    /// An engine method, without waiting.
+    Tell { target: str, name: str, args: str }
+    Pref { key: str, value: str }
+    Set { key: str, value: str }
+    Act { op: str, a: str, b: str }
+    /// An action that needs to know where its button is.
+    At { op: str, a: str, x: f32, y: f32, w: f32, h: f32 }
+    Many { list: Vec<Msg> }
+    Edit { id: str, op: EditOp }
+    Scroll { id: str, dy: f32, precise: bool = false }
+    Pick { depth: u64, ix: u64 }
+    Hover { depth: u64, ix: u64, y: f32 }
+}
+priv fn act(op: str, a: str = "", b: str = "") -> Msg { .Act { op: op.clone(), a: a.clone(), b: b.clone() } }
+priv fn push(kind: str, a: str = "", b: str = "", c: str = "") -> Msg { .Push { kind: kind.clone(), a: a.clone(), b: b.clone(), c: c.clone() } }
+priv fn tell(name: str, args: str = "") -> Msg { .Tell { target: "chat", name: name.clone(), args: args.clone() } }
+priv fn set(key: str, value: str) -> Msg { .Set { key: key.clone(), value: value.clone() } }
+priv fn pref(key: str, value: str) -> Msg { .Pref { key: key.clone(), value: value.clone() } }
+/// Opens something where the pointer is, or against the box it is over.
+priv fn at_pointer(op: str, a: str, e: ui.InputEvent) -> Msg { .At { op: op.clone(), a: a.clone(), x: e.rect.x + e.x, y: e.rect.y + e.y, w: 0.0, h: 0.0 } }
+priv fn at_box(op: str, a: str, e: ui.InputEvent) -> Msg { .At { op: op.clone(), a: a.clone(), x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h } }
+
+/// Something a frame needed and did not have.
+@derive(Eq)
+pub enum Want {
+    File { url: str }
+    /// An engine method's answer.
+    Ask { key: str, name: str, args: str }
+    Picture { key: str, request: str }
+    /// A message's file or its preview.
+    Media { room: str, id: str, key: str, thumb: bool }
+    /// A GIF offered by the search service.
+    Preview { url: str }
+    /// The picture of a link card.
+    Card { room: str, id: str, key: str }
+    /// Markup to read.
+    Rich { key: str, text: str, html: str, shown: str }
+    /// Markup the engine has already read, to be kept.
+    Kept { key: str, raw: str }
+}
+/// What drawing needs besides the state, kept between frames.
+pub struct Pen {
+    /// Translated texts, and the language they are in.
+    heard: Map<str, str> = Map.new()
+    tongue: str = ""
+    /// The current search is still waiting for its first results.
+    search_wait: bool = false
+    /// The end of the album is in view, so more of it is wanted.
+    album_end: bool = false
+    /// Names, messages and pictures are drawn as bars, for sharing the screen.
+    redact: bool = false
+    /// The window being drawn: its prefix and size.
+    win: str = ""
+    w: f32 = 0.0
+    h: f32 = 0.0
+    order: Vec<str> = []
+    /// Input probes visit only part of the window and cannot change its active layer.
+    probing: bool = false
+    /// Which ids each window drew.
+    marks: Vec<(Win, u64, u64)> = []
+    cursor: ui.PointerCursor = .Default
+    /// Whether controls ask for the hand.
+    hands: bool = false
+    /// An answer is due for renewal shortly.
+    later: bool = false
+    /// Only the inbox has enough rows to keep its measurement tree between draws.
+    inbox: Option<((u64, u64, u64, f32), ui.VList)> = .None
+    /// The chat under the pointer.
+    hot: str = ""
+    look: Look
+    scripts: Vec<Script> = []
+    wants: Vec<Want> = []
+    seen: Vec<str> = []
+    /// Warm up images outside the viewport without advancing their animations.
+    prefetching: bool = false
+    ids: Vec<(str, ui.Id)> = []
+    blocks: Map<str, Laid> = Map.new()
+    /// How many turns drew something.
+    turns: u64 = 0
+    scale: f32 = 1.0
+    /// The node under the pointer that has a hint, and since when.
+    hint: ui.Id = ui.NO_KEY
+    hint_since: i64 = 0
+    hint_seen: bool = false
+    /// The react button drawn last, and whose it is.
+    smile: ui.Id = ui.NO_KEY
+    smile_of: str = ""
+    /// Text was measured for the first time, so another frame must follow.
+    unsettled: bool = false
+    /// Frames until a new window's text measurements can be trusted.
+    young: i64 = 8
+    known: Vec<str> = []
+    /// Row heights worked out while drawing: list, index, row, height.
+    tall: Vec<(str, u64, str, f32)> = []
+    /// How tall growing fields and cards were when last drawn.
+    tops: Map<str, f32> = Map.new()
+    /// An animated picture was drawn, so frames must keep coming.
+    moving: bool = false
+    /// The list being drawn that the app scrolls itself, if any.
+    roll: str = ""
+    /// How far gliding lists have come: list, distance, whether they stopped.
+    slides: Vec<(str, f32, bool)> = []
+    /// The message whose text is being selected, by chat view.
+    picked: Vec<(str, str)> = []
+    /// Where long lists are scrolled to.
+    places: Map<str, Spot> = Map.new()
+    /// What the command bar lists: headings, and what choosing a row does.
+    hits: Vec<(bool, Msg)> = []
+    hits_for: str = ""
+    drop: str = ""
+    grid: Vec<GridRow> = []
+    grid_key: str = ""
+    /// Whether the photo that opens once is ready to be seen.
+    once: str = ""
+    board: Board = Board {}
+    /// Animated pictures whose frame changed on screen: key and frame index to swap in.
+    swaps: Vec<(str, u64)> = []
+    /// Parsed rich-text paragraphs cached by tag, avoiding per-frame JSON scans while scrolling.
+    rich_parsed: Map<str, Vec<RichPara>> = Map.new()
+    /// The topmost layer of each window. Keys go there when no field has them.
+    layers: Map<str, str> = Map.new()
+}
+
+/// Shared motion curves for crisp, tactile desktop transitions.
+priv const M_FAST: ui.motion.Spring = ui.motion.Spring { duration: 0.13, bounce: 0.0 }
+priv const M_QUICK: ui.motion.Spring = ui.motion.Spring { duration: 0.17, bounce: 0.0 }
+priv const M_SMOOTH: ui.motion.Spring = ui.motion.Spring { duration: 0.24, bounce: 0.0 }
+priv const M_POP: ui.motion.Spring = ui.motion.Spring { duration: 0.22, bounce: 0.11 }
+priv const M_PILL: ui.motion.Spring = ui.motion.Spring { duration: 0.22, bounce: 0.05 }
+priv const T_SLIDE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.25, bounce: 0.0 },
+    exit: ui.motion.Spring { duration: 0.21, bounce: 0.0 } }
+priv const T_VIEW: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.22, bounce: 0.0 },
+    exit: ui.motion.Spring { duration: 0.22, bounce: 0.0 } }
+
+/// A text layout, what it was made from and the last turn that drew it.
+pub struct Laid { mark: u64, turn: u64, block: Block }
+@overflow(wrap)
+priv fn mixed(a: u64, b: u64) -> u64 { let x = (a ^ b) * 0x9e3779b97f4a7c15; x ^ (x >> 29) }
+/// A cached layout: message text is measured again only when it changes.
+pub fn Pen.block<Msg>(mut p: Pen, mut v: ui.View<Msg>, name: str, spans: Vec<Span>, size: f32, width: f32, most: u64 = 0, carets: bool = false) -> Block {
+    let key = "${p.win}$name"
+    let mark = mixed(mixed((size * 64.0).to_u64() * 2 + (if carets { 1 } else { 0 }), (width * 64.0).to_i64().to_u64()), most)
+    for s in spans { mark = mixed(mixed(mixed(mark, s.face.to_u64() * 2 + (if s.image.is_empty() && !s.arrow { 0 } else { 1 })), s.text.len()), s.text.hash()) }
+    // Text measured for the first time gets an estimate, so a layout is kept
+    // only once laying it out again changes nothing.
+    let turn = p.turns
+    let same = false
+    let w: f32 = 0.0
+    let rows: u64 = 0
+    if p.blocks.get_view(key) is .Some(l) {
+        if l.mark == mark { same = true; w = l.block.w; rows = l.block.rows.len(); if l.block.settled && l.turn == turn { return l.block.clone() } }
+    }
+    if same {
+        let kept: Option<Block> = .None
+        p.blocks.modify(key) { mut l => if l.block.settled { l.turn = turn; kept = .Some(l.block.clone()) } }
+        if move kept is .Some(block) { return block }
+    }
+    let block = lay(mut v, p.scripts, spans, size, width, most, carets)
+    if !p.known.contains(p.win) { p.known.push(p.win.clone()); p.young = 8 }
+    block.settled = p.young == 0 && same && w == block.w && rows == block.rows.len()
+    if !block.settled && !v.is_probe { p.unsettled = true }
+    p.blocks.insert(move key, Laid { mark, turn, block: block.clone() })
+    block
+}
+/// Layouts nobody drew for a while are dropped.
+pub fn Pen.turn(mut p: Pen) {
+    if p.young > 0 { p.young -= 1 }
+    if p.marks.is_empty() { return }
+    p.turns += 1
+    if p.turns % 256 == 0 { let low = p.turns - 256; p.blocks.retain() { _, l => l.turn >= low } }
+}
+
+priv fn fixed(w: f32, h: f32) -> ui.Box { ui.Box { w: .Fixed(w), h: .Fixed(h) } }
+/// A box whose content sits at a point, for stacks.
+priv fn corner(x: f32, y: f32, w: f32, h: f32) -> ui.Box { ui.Box { w: .Fixed(x + w), h: .Fixed(y + h), pad: ui.Insets { left: x, top: y } } }
+/// As large as what is around it, with its content in the middle.
+priv fn amid() -> ui.Box { ui.Box { h: .Fill, align: .Center, justify: .Center } }
+/// The same as `fixed` with its content in the middle.
+priv fn centred(w: f32, h: f32) -> ui.Box { ui.Box { align: .Center, justify: .Center, ..fixed(w, h) } }
+priv fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(color) } }
+
+/// Puts `body` at a point of an enclosing stack.
+@inline
+priv fn place(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, corner(x, y, w, h)) { mut v =>
+        v.stack("in", fixed(w, h)) { mut v => body(mut v) }
+    }
+}
+/// Puts `body` at a point of an enclosing stack with a motion or paint style on the outer slot.
+@inline
+priv fn place_styled(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.StyleId, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { style, ..corner(x, y, w, h) }) { mut v =>
+        v.stack("in", fixed(w, h)) { mut v => body(mut v) }
+    }
+}
+priv fn fill(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.Style) {
+    let id = v.style(style)
+    v.col(key, corner(x, y, w, h)) { mut v => v.rect("r", ui.Box { style: id, ..fixed(w, h) }) }
+}
+
+priv fn glyph(mut v: ui.View<Msg>, key: str, name: str, size: f32, color: ui.Color) {
+    let st = v.style(ink(size, ICONS, color))
+    v.text_box(key, icon_char(name), .Fixed(size), .Fixed(size), st)
+}
+
+/// What an engine method answers. Empty until the first answer is here.
+priv fn ask(s: State, mut p: Pen, name: str, args: str) -> J {
+    let key = "$name $args"
+    match s.answers.get_view(key) {
+        .Some(a) => {
+            if a.tide != s.tide {
+                if s.now - a.at > 250 { p.wants.push(.Ask { key: key.clone(), name: name.clone(), args: args.clone() }) } else { p.later = true }
+            }
+            a.value.clone()
+        }
+        .None => { p.wants.push(.Ask { key: key.clone(), name: name.clone(), args: args.clone() }); J {} }
+    }
+}
+/// The same without holding up the frame: none while the first answer is on its way.
+priv fn ask_later(s: State, mut p: Pen, name: str, args: str) -> Option<J> {
+    let key = "$name $args"
+    if s.answers.get_view(key) is .Some(a) { if a.wait { p.search_wait = true; return .None }; return .Some(ask(s, mut p, name, args)) }
+    p.wants.push(.Ask { key, name: "~$name", args: args.clone() })
+    .None
+}
+/// The picture, unless there is no file yet.
+priv fn picture_if(s: State, mut p: Pen, none: bool, name: str, request: str) -> Option<(ui.ImageId, f32, f32)> {
+    if none { return .None }
+    picture(s, mut p, name, request)
+}
+/// Even the main window (empty prefix) owns a distinct set of GPU slots.
+priv fn picture_key(win: str, name: str) -> str { "$win\u{1}$name" }
+priv fn picture(s: State, mut p: Pen, name: str, request: str) -> Option<(ui.ImageId, f32, f32)> {
+    let key = picture_key(p.win, name)
+    if s.pics.get_view(key) is .Some(pic) {
+        p.seen.push(key.clone())
+        if !pic.id.is_none() {
+            // Nobody watches a window that was left alone for a minute.
+            if !p.prefetching && pic.frame_count > 1 && pic.total > 0 && s.now - s.active < 60000 {
+                p.moving = true
+                let ix: u64 = 0
+                let left = s.now % pic.total
+                while ix + 1 < pic.frame_count && left >= pic.delays[ix] { left -= pic.delays[ix]; ix += 1 }
+                if ix != pic.shown_ix { p.swaps.push((key.clone(), ix)) }
+            }
+            return .Some((pic.id, pic.w, pic.h))
+        }
+        return .None
+    }
+    p.wants.push(.Picture { key: key.clone(), request: request.clone() })
+    .None
+}
+/// Returns an already-uploaded picture without requesting a new decode.
+priv fn picture_cached(s: State, mut p: Pen, name: str) -> Option<(ui.ImageId, f32, f32)> {
+    let key = picture_key(p.win, name)
+    if s.pics.get_view(key) is .Some(pic) {
+        if !pic.id.is_none() { p.seen.push(key.clone()); return .Some((pic.id, pic.w, pic.h)) }
+    }
+    .None
+}
+priv fn px(s: State, pt: f32) -> i64 { std.f32.ceil(pt * s.scale).to_i64() }
+
+/// Draws a layout. Links send `link`.
+priv fn paint(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, b: Block, spans: Vec<Span>, align: ui.Align = .Start, width: f32 = 0.0) {
+    let whole = ui.Box { w: if width > 0.0 { .Fixed(width) } else { .Fixed(std.f32.ceil(b.w)) }, h: .Hug, align }
+    v.col(key, whole) { mut v =>
+        for r in 0..b.rows.len() {
+            let row = b.rows[r]
+            // A trailing space counts, or the last word would be cut short.
+            let whole = if row.runs.is_empty() { row.w } else { row.runs[row.runs.len() - 1].x + row.runs[row.runs.len() - 1].w }
+            v.row_ix(r, ui.Box { w: .Fixed(std.f32.ceil(whole) + 1.0), h: .Fixed(b.line), align: .Center }) { mut v =>
+                for k in 0..row.runs.len() {
+                    let run = row.runs[k]
+                    let span = spans[run.span]
+                    if p.redact {
+                        let bar = v.style(ui.Style { bg: .Some(span.color), radius: min(4.0, b.size * 0.25) })
+                        v.row_ix(k, ui.Box { w: .Fixed(run.w), h: .Fixed(b.line), align: .Center }) { mut v =>
+                            if !run.text.trim().is_empty() {
+                                v.rect("b", ui.Box { style: bar, ..fixed(max(3.0, run.w - b.size * 0.25), std.f32.round(b.size * 0.72)) })
+                            }
+                        }
+                        continue
+                    }
+                    if run.emoji {
+                        let side = if span.image.is_empty() { std.f32.round(b.size * 1.25) } else { std.f32.round(b.size * 1.4) }
+                        let n = px(s, side)
+                        let name = if span.image.is_empty() { "e|$n|${run.text}" } else { "i|$n|${span.image}" }
+                        let ask = if span.image.is_empty() {
+                            "\"emoji\":${q(run.text)},\"w\":$n,\"h\":$n"
+                        } else {
+                            "\"file\":${q(span.image)},\"w\":$n,\"h\":$n"
+                        }
+                        v.col_ix(k, ui.Box { w: .Fixed(run.w), h: .Fixed(side), align: .Center }) { mut v =>
+                            if picture(s, mut p, name, ask) is .Some(im) { v.image("p", ui.Size { w: side, h: side }, im.0) }
+                        }
+                        continue
+                    }
+                    let base = ink(b.size, run.face, if span.arrow { wash(span.color, 0.75) } else { span.color })
+                    if span.back.a > 0.0 { base.bg = .Some(span.back); base.radius = 3.0 }
+                    let st = v.style(base)
+                    if !span.under && !span.strike && span.link.is_empty() {
+                        // The box keeps the spaces a run ends with.
+                        if row.runs.len() == 1 {
+                            v.item_styled(k, run.text, st)
+                        } else {
+                            v.row_ix(k, ui.Box { w: .Fixed(run.w), h: .Fixed(b.line), align: .Center }) { mut v => v.text("t", run.text, st) }
+                        }
+                        continue
+                    }
+                    v.stack_ix(k, ui.Box { w: .Fixed(run.w), h: .Fixed(b.line) }) { mut v =>
+                        v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v => v.text("t", run.text, st) }
+                        if span.under { fill(mut v, "u", 0.0, b.line / 2.0 + b.size * 0.48, run.w, 1.0, ui.Style { bg: .Some(span.color) }) }
+                        if span.strike { fill(mut v, "s", 0.0, b.line / 2.0, run.w, 1.0, ui.Style { bg: .Some(span.color) }) }
+                    }
+                    if !span.link.is_empty() { v.on_click(act("link", span.link)) }
+                }
+            }
+        }
+    }
+}
+/// An interface text in the chosen language.
+pub fn State.t(s: State, text: str) -> str { s.tongue.say(text) }
+/// The same, for texts drawn over and over.
+priv fn tr(s: State, mut p: Pen, text: str) -> str {
+    if s.tongue.name.is_empty() { return text.clone() }
+    if p.tongue != s.tongue.name || p.heard.len() > 3000 { p.heard.clear(); p.tongue = s.tongue.name.clone() }
+    if p.heard.get_view(text) is .Some(t) { return t.to_owned() }
+    let out = s.tongue.say(text)
+    p.heard.insert(text.clone(), out.clone())
+    out
+}
+/// How wide a line is, with the fonts its scripts are drawn in.
+priv fn span_of(mut v: ui.View<Msg>, p: Pen, text: str, size: f32, face: u8) -> f32 {
+    let b: [u8] = text
+    if !b.any({ c => c >= 128 }) { return v.measure_text(text, font(size, face)) }
+    let w: f32 = 0.0
+    for e in pieces(text, face, p.scripts) { w += if e.emoji { std.f32.round(size * 1.3) } else { v.measure_text(e.text, font(size, e.face)) } }
+    w
+}
+/// The same for an interface text, in the chosen language.
+priv fn words_w(s: State, mut v: ui.View<Msg>, mut p: Pen, text: str, size: f32, face: u8) -> f32 {
+    let words = tr(s, mut p, text)
+    span_of(mut v, p, words, size, face)
+}
+/// The width a button needs, at least `least`: other languages run longer.
+priv fn button_w(s: State, mut v: ui.View<Msg>, mut p: Pen, text: str, least: f32) -> f32 {
+    max(least, std.f32.ceil(words_w(s, mut v, mut p, text, 13.0, MEDIUM)) + 26.0)
+}
+/// What stands where a name is expected but is worded by Bleeper.
+priv fn named(s: State, text: str) -> str {
+    if !s.tongue.name.is_empty() && (text == "You" || text == "Note to self" || text == "Chat unavailable") { s.t(text) } else { text.clone() }
+}
+/// One line of the interface, as wide as its text or cut to `width`.
+priv fn say(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32 = 9999.0) {
+    let words = tr(s, mut p, text)
+    say_own(s, mut v, mut p, key, words, size, face, color, width)
+}
+/// One line somebody wrote: a name, a title or a message. Never translated.
+priv fn say_own(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32 = 9999.0) {
+    let _ = line_w(s, mut v, mut p, key, text, size, face, color, width)
+}
+/// The same, returning how wide the line is.
+priv fn line_w(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32 = 9999.0) -> f32 {
+    let plain = named(s, text).replace("\n", " ")
+    let id = v.id_at(key, 0)
+    let spans: Vec<Span> = [Span { text: plain, face, color }]
+    let b = p.block(mut v, "${id.bits}", spans, size, width, 1)
+    if !p.redact && b.rows.len() == 1 && b.rows[0].runs.len() == 1 && !b.rows[0].runs[0].emoji {
+        let st = v.style(ink(size, b.rows[0].runs[0].face, color))
+        v.text_box(key, b.rows[0].runs[0].text, .Fixed(std.f32.ceil(b.w) + 1.0), .Hug, st)
+    } else { paint(s, mut v, mut p, key, b, spans) }
+    std.f32.ceil(b.w)
+}
+/// Wrapped text of the interface.
+priv fn para(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32, most: u64 = 0,
+        align: ui.Align = .Start, lead: f32 = 1.0) {
+    let words = tr(s, mut p, text)
+    para_own(s, mut v, mut p, key, words, size, face, color, width, most, align, lead)
+}
+/// Wrapped text somebody wrote.
+priv fn para_own(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32, most: u64 = 0,
+        align: ui.Align = .Start, lead: f32 = 1.0) {
+    let _ = para_h(s, mut v, mut p, key, text, size, face, color, width, most, align, lead)
+}
+/// The same, returning how tall it is.
+priv fn para_h(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32, most: u64 = 0,
+        align: ui.Align = .Start, lead: f32 = 1.0) -> f32 {
+    let id = v.id_at(key, 0)
+    let spans: Vec<Span> = [Span { text: named(s, text), face, color }]
+    let b = p.block(mut v, "${id.bits}", spans, size, width, most)
+    b.line = b.line * lead
+    paint(s, mut v, mut p, key, b, spans, align, if align == .Start { 0.0 } else { width })
+    b.h()
+}
+/// An explanation at the start of a window or a page.
+priv fn note(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, w: f32) {
+    para(s, mut v, mut p, key, text, 13.0, REGULAR, p.look.sub, w, 0, .Start, 1.26)
+}
+/// Stands where a list has nothing to show.
+priv fn nothing(s: State, mut v: ui.View<Msg>, mut p: Pen, h: f32, text: str) {
+    v.row("none", ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v => say(s, mut v, mut p, "t", text, 13.0, REGULAR, p.look.hint) }
+}
+/// The sheet a chat lies on.
+priv fn page_style(l: Look) -> ui.Style {
+    ui.Style { bg: .Some(l.canvas), radius: 10.0, clip_children: true, shadow_blur: 18.0, shadow_alpha: if l.dark { 0.4 } else { 0.13 } }
+}
+/// Choices side by side, `w` wide each. A pill slides to the one that is on.
+priv fn tabs(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, names: [(str, str)], on: str, w: f32, wide: ui.Sizing, choose: |str| -> Msg) {
+    let l = p.look
+    let track = v.style(ui.Style { radius: 10.0, bg: .Some(l.input), pad: ui.Insets.all(2.0) })
+    let pill = v.style(ui.Style { radius: 8.0, bg: .Some(l.blue), transition: .Curve(M_PILL) })
+    v.row(key, ui.Box { w: wide, h: .Fixed(31.0), style: track, align: .Center }) { mut v =>
+        for (id, name) in names {
+            let here = on == id
+            let hit = v.style(ui.Style { radius: 8.0, hover_bg: if here { .None } else { .Some(l.hover) } })
+            v.stack(id, ui.Box { style: hit, ..fixed(w, 27.0) }) { mut v =>
+                v.on_click(choose(id))
+                if here { v.rect("p", ui.Box { style: pill, ..fixed(w, 27.0) }); v.shared("pill:$key") }
+                v.row("c", amid()) { mut v => say(s, mut v, mut p, "t", name, 12.0, MEDIUM, if here { WHITE } else { l.ink }) }
+            }
+        }
+    }
+}
+/// The round mark of something that can be selected.
+priv fn pick_mark(mut v: ui.View<Msg>, l: Look, on: bool, side: f32) {
+    fill(mut v, "b", 0.0, 0.0, side, side,
+        ui.Style { radius: side / 2.0, bg: .Some(if on { l.blue } else { l.paper }), border_w: 1.0, border: .Some(if on { l.blue } else { l.dim }) })
+    if on { place(mut v, "g", 3.0, 3.0, side - 6.0, side - 6.0) { mut v => glyph(mut v, "g", "check", side - 6.0, WHITE) } }
+}
+/// A thin line across.
+priv fn rule(mut v: ui.View<Msg>, l: Look, key: str) { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.rule) }) }) }
+
+/// A label that appears after the pointer rests on what was just drawn.
+priv fn hint(s: State, mut v: ui.View<Msg>, mut p: Pen, text: str, id: ui.Id, h: f32) {
+    if text.is_empty() || !v.hover_within(id) || !s.menus.is_empty() { return }
+    p.hint_seen = true
+    if p.hint != id { p.hint = id; p.hint_since = s.now; return }
+    if s.now - p.hint_since < 620 || s.now - p.hint_since > 5200 { return }
+    let dark = p.look.dark
+    let wrap = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, enter_dy: 4.0, transition: .Curve(M_QUICK) })
+    let box = v.style(ui.Style {
+        bg: .Some(if dark { hex(0xeeeeef) } else { hex(0x29292d) }), radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), overlay: true, blocks_input: false
+        shadow_blur: 10.0, shadow_alpha: 0.2, shadow_dy: 2.0
+    })
+    v.col("hint", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), pad: ui.Insets { top: h + 5.0 }, style: wrap }) { mut v =>
+        v.row("box", ui.Box { w: .Hug, h: .Hug, style: box }) { mut v =>
+            say(s, mut v, mut p, "t", text, 12.0, REGULAR, if dark { hex(0x222222) } else { WHITE })
+        }
+    }
+}
+
+pub struct IconLook { size: f32 = 32.0, h: f32 = 0.0, icon: f32 = 18.0, ink: ui.Color = CLEAR, fill: ui.Color = CLEAR, round: f32 = 8.0, on: bool = false,
+    off: bool = false, hint: str = "", turn: f32 = 0.0 }
+priv fn icon_style(p: Pen, o: IconLook) -> ui.Style {
+    let l = p.look
+    let base = if o.on { tint(o.fill, l.selected) } else { o.fill }
+    ui.Style {
+        radius: o.round, opacity: faint(p.look, o.off, 0.42), bg: .Some(base)
+        hover_bg: if o.off { .None } else { .Some(tint(o.fill, l.hover)) }, pressed_bg: if o.off { .None } else { .Some(tint(o.fill, l.selected)) }
+        transition: .Curve(M_QUICK)
+    }
+}
+priv fn hand(mut v: ui.View<Msg>, mut p: Pen, key: str) { if p.hands && v.hover_within(v.scope_id().child(key)) { p.cursor = .Pointer } }
+priv fn icon_button(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, name: str, o: IconLook, move msg: Msg) {
+    let h = if o.h > 0.0 { o.h } else { o.size }
+    if !o.off { hand(mut v, mut p, key) }
+    let st = v.style(icon_style(p, o))
+    let color = if o.ink.a > 0.0 { o.ink } else { p.look.ink }
+    let rot = if o.turn != 0.0 { v.style(ui.Style { rotation: o.turn }) } else { ui.StyleId.none() }
+    v.stack(key, ui.Box { style: st, ..fixed(o.size, h) }) { mut v =>
+        if !o.off { v.on_click(move msg) }
+        v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center, style: rot }) { mut v => glyph(mut v, "g", name, o.icon, color) }
+        let id = v.scope_id()
+        hint(s, mut v, mut p, o.hint, id, h)
+    }
+}
+/// The same, sending the button's place along so a menu can open beside it.
+priv fn menu_button(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, name: str, o: IconLook, op: str, a: str = "") {
+    icon_button(s, mut v, mut p, key, name, o, act(op, a))
+    opens(mut v, p.roll, op, a)
+}
+/// Handlers inside a list the app scrolls itself hand the wheel on to it.
+priv fn rolled(roll: str, kind: ui.InputKind) -> ui.Reply<Msg> {
+    if roll.is_empty() { return .Pass }
+    match kind { .Wheel { dx: _, dy, precise } => .Send(.Scroll { id: roll.clone(), dy, precise }), _ => .Pass }
+}
+/// Makes what was just drawn open a menu on press.
+priv fn opens(mut v: ui.View<Msg>, roll: str, op: str, a: str, any: bool = false) {
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks: _ } => if button is .Left || any && button is .Right { .Send(at_box(op, a, e)) } else { .Pass }
+        _ => rolled(roll, e.kind)
+    } }
+}
+/// Opens a menu at the pointer on a secondary click.
+priv fn context(mut v: ui.View<Msg>, roll: str, op: str, a: str) {
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks: _ } => if button is .Right { .Send(at_pointer(op, a, e)) } else { .Pass }
+        _ => rolled(roll, e.kind)
+    } }
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Plain, Subtle, Primary, Danger, PrimaryDanger, Gradient }
+pub struct ButtonLook { own: bool = false, kind: Kind = .Plain, glyph: str = "", h: f32 = 30.0, pad: f32 = 13.0, size: f32 = 13.0, w: f32 = 0.0,
+    fill: ui.Color = CLEAR, ink: ui.Color = CLEAR, off: bool = false, round: f32 = -1.0, icon: f32 = 16.0, face: u8 = MEDIUM }
+priv fn button(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, o: ButtonLook, move msg: Msg) {
+    let l = p.look
+    let color = if o.ink.a > 0.0 {
+        o.ink
+    } else {
+        match o.kind { .Primary => WHITE, .PrimaryDanger => WHITE, .Gradient => WHITE, .Danger => l.danger, .Subtle => l.blue, .Plain => l.ink }
+    }
+    let back = if o.fill.a > 0.0 {
+        o.fill
+    } else {
+        match o.kind { .Primary => l.blue, .Gradient => l.blue, .PrimaryDanger => l.danger, .Subtle => CLEAR, .Danger => l.soft, .Plain => l.soft }
+    }
+    let st = v.style(ui.Style {
+        radius: if o.round >= 0.0 { o.round } else { o.h / 2.0 }, bg: .Some(back), hover_bg: if o.off { .None } else { .Some(tint(back, l.hover)) }
+        opacity: faint(p.look, o.off, 0.4), pressed_opacity: if o.off { .None } else { .Some(0.75) }
+        gradient: if o.kind == .Gradient { .Some(ui.Gradient { from: hex(0x234dff), to: hex(0x534dff) }) } else { .None }
+        transition: .Curve(M_QUICK)
+    })
+    if !o.off { hand(mut v, mut p, key) }
+    v.row(key, ui.Box { style: st, w: if o.w > 0.0 { .Fixed(o.w) } else { .Hug }, h: .Fixed(o.h), pad: ui.Insets.xy(o.pad, 0.0), gap: 7.0, align: .Center,
+            justify: .Center }) { mut v =>
+        if !o.off { v.on_click(move msg) }
+        if !o.glyph.is_empty() { glyph(mut v, "g", o.glyph, o.icon, color) }
+        if !text.is_empty() {
+            let words = if o.own { text.clone() } else { tr(s, mut p, text) }
+            say_own(s, mut v, mut p, "t", words, o.size, o.face, color,
+                if o.w > 0.0 { max(8.0, o.w - o.pad * 2.0 - (if o.glyph.is_empty() { 0.0 } else { o.icon + 7.0 })) } else { 9999.0 })
+        }
+    }
+}
+priv fn toggle(mut v: ui.View<Msg>, p: Pen, key: str, on: bool, move msg: Msg) {
+    let l = p.look
+    let offset = v.spring("switch:$key", if on { 14.0 } else { 0.0 }, ui.motion.Token { enter: M_QUICK, exit: M_QUICK })
+    let track = v.style(ui.Style { radius: 9.0, bg: .Some(if on { l.accent } else if l.dark { hex(0x545861) } else { hex(0xb9bec8) }),
+        transition: .Curve(M_QUICK) })
+    let knob = v.style(ui.Style { radius: 6.5, bg: .Some(WHITE), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.18 })
+    v.row(key, ui.Box { style: track, align: .Center, pad: ui.Insets { left: 2.5 + offset }, ..fixed(32.0, 18.0) }) { mut v =>
+        v.on_click(move msg)
+        v.rect("k", ui.Box { style: knob, ..fixed(13.0, 13.0) })
+    }
+}
+priv fn badge_width(s: State, mut v: ui.View<Msg>, count: i64, marked: bool) -> f32 {
+    if count <= 0 && !marked { return 0.0 }
+    if count <= 0 || !s.pref().b("unreadCount") { return 10.0 }
+    max(18.0, std.f32.ceil(v.measure_text(if count > 999 { "999+" } else { "$count" }, font(11.0, SEMIBOLD))) + 10.0)
+}
+priv fn badge(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, count: i64, marked: bool, muted: bool) {
+    if count <= 0 && !marked { return }
+    let dot = marked && count <= 0 || !s.pref().b("unreadCount")
+    let color = if muted { p.look.dim } else { p.look.accent }
+    let side = if dot { 10.0 } else { 18.0 }
+    let text = if count > 999 { "999+" } else { "$count" }
+    let w = badge_width(s, mut v, count, marked)
+    let st = v.style(ui.Style { radius: side / 2.0, bg: .Some(color), fade_enter: true, transition: .Curve(M_POP) })
+    v.row(key, ui.Box { style: st, ..centred(w, side) }) { mut v => if !dot { say(s, mut v, mut p, "n", text, 11.0, SEMIBOLD, WHITE) } }
+}
+
+pub struct Face { label: str = "", url: str = "", group: bool = false, member: str = "", member_url: str = "", size: f32 = 38.0, back: ui.Color = CLEAR,
+    service: str = "", blank: bool = false }
+/// The local file for a remote image, asking for it when it is not here yet.
+priv fn file_of(s: State, mut p: Pen, url: str) -> str {
+    if url.is_empty() { return "" }
+    if s.files.lookup(url) is .Some(f) { return f }
+    p.wants.push(.File { url: url.clone() })
+    ""
+}
+priv fn portrait(s: State, mut p: Pen, url: str, side: f32) -> Option<ui.ImageId> {
+    let file = file_of(s, mut p, url)
+    if file.is_empty() { return .None }
+    let n = px(s, side)
+    let moves = s.pref().b("animateAvatars") && side >= 30.0
+    if picture(s, mut p, "a|$n|$moves|$file", "\"file\":${q(file)},\"w\":$n,\"h\":$n,\"cover\":true,\"radius\":${n / 2 + 1},\"animate\":$moves") is .Some(im) {
+        .Some(im.0)
+    } else {
+        .None
+    }
+}
+priv fn shade(name: str) -> ui.Gradient {
+    let c = avatar_color(name)
+    ui.Gradient { from: ui.Color.over_srgb(c, WHITE, 0.337), to: ui.Color.over_srgb(c, hex(0), 0.107), vertical: true }
+}
+priv fn initial(s: State, mut v: ui.View<Msg>, mut p: Pen, name: str, side: f32, group: bool = false) {
+    let st = v.style(ui.Style { radius: if group { std.f32.round(side * 0.34) } else { side / 2.0 }, bg: .Some(avatar_color(name)),
+        gradient: .Some(shade(name)) })
+    let text = initials(name)
+    let n = std.text.char_count(text)
+    v.row("i", ui.Box { style: st, ..centred(side, side) }) { mut v =>
+        say(s, mut v, mut p, "t", text, std.f32.round(side * (if n > 1 { 0.37 } else { 0.5 })), BOLD, WHITE)
+    }
+}
+/// A picture that belongs to someone: black while names and pictures are hidden.
+priv fn shot(mut v: ui.View<Msg>, p: Pen, key: str, size: ui.Size, id: ui.ImageId, round: f32 = 0.0) {
+    if !p.redact { v.image(key, size, id); return }
+    let st = v.style(ui.Style { bg: .Some(hex(0)), radius: round })
+    v.rect(key, ui.Box { style: st, ..fixed(size.w, size.h) })
+}
+priv fn avatar(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, f: Face) {
+    let size = f.size
+    let side = ui.Size { w: size, h: size }
+    let back = if f.back.a > 0.0 { f.back } else { p.look.sidebar }
+    v.stack(key, fixed(size, size)) { mut v =>
+        let mine = portrait(s, mut p, f.url, size)
+        if mine is .Some(im) {
+            let fs = v.style(ui.Style { fade_enter: true, transition: .Curve(M_QUICK) })
+            v.col("pf", ui.Box { style: fs, ..fixed(size, size) }) { mut v => shot(mut v, p, "p", side, im, size / 2.0) }
+        } else if f.group && !f.label.is_empty() && !f.blank {
+            initial(s, mut v, mut p, f.label, size, true)
+            if !f.member_url.is_empty() && size >= 32.0 {
+                let small = std.f32.round(size * 0.48)
+                if portrait(s, mut p, f.member_url, small) is .Some(im) {
+                    fill(mut v, "ring", 0.0, size - small - 3.0, small + 3.0, small + 3.0, ui.Style { radius: (small + 3.0) / 2.0, bg: .Some(back) })
+                    place(mut v, "m", 1.5, size - small - 1.5, small, small) { mut v => shot(mut v, p, "p", ui.Size { w: small, h: small }, im, small / 2.0) }
+                }
+            }
+        } else if f.group || f.blank || f.label.is_empty() {
+            let st = v.style(ui.Style { radius: size / 2.0,
+                bg: .Some(ui.Color.over_srgb(back, if p.look.dark { WHITE } else { hex(0) }, if p.look.dark { 0.15 } else { 0.094 })) })
+            v.rect("b", ui.Box { style: st, ..fixed(size, size) })
+            if f.group && !f.member.is_empty() {
+                let at = std.f32.round(size * 0.13)
+                let small = std.f32.round(size * 0.47)
+                place(mut v, "m", at, at, small, small) { mut v =>
+                    if portrait(s, mut p, f.member_url, small) is .Some(im) {
+                        shot(mut v, p, "p", ui.Size { w: small, h: small }, im, small / 2.0)
+                    } else {
+                        initial(s, mut v, mut p, f.member, small)
+                    }
+                }
+            } else {
+                let w = std.f32.round(size * 0.306)
+                let h = std.f32.round(size * 0.414)
+                let gap = max(1.0, size * 0.046)
+                let eye = v.style(ui.Style { radius: w * 0.44, bg: .Some(WHITE) })
+                let pupil = v.style(ui.Style { radius: w * 0.2, bg: .Some(hex(0xadadb2)) })
+                v.row("e", ui.Box { h: .Fill, align: .Center, justify: .Center, gap }) { mut v =>
+                    for i in 0..2u64 {
+                        v.col_ix(i, ui.Box { style: eye, align: .End, justify: .End, pad: ui.Insets.all(1.0), ..fixed(w, h) }) { mut v =>
+                            v.rect("p", ui.Box { style: pupil, ..fixed(w * 0.4, w * 0.4) })
+                        }
+                    }
+                }
+            }
+        } else { initial(s, mut v, mut p, f.label, size) }
+        if !f.service.is_empty() && s.pref().b("networkIcons") {
+            let n = max(14.0, std.f32.round(size * 0.35))
+            place(mut v, "n", size - n + 2.0 - 2.0, size - n - 2.0, n + 4.0, n + 4.0) { mut v =>
+                fill(mut v, "h", 0.0, 0.0, n + 4.0, n + 4.0, ui.Style { radius: n * 0.32 + 1.0, bg: .Some(back) })
+                place(mut v, "i", 2.0, 2.0, n, n) { mut v => network(s, mut v, mut p, "n", f.service, n) }
+            }
+        }
+    }
+}
+priv fn network(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, id: str, size: f32) {
+    let mono = !s.pref().b("colorNetworks")
+    let st = v.style(ui.Style {
+        radius: std.f32.round(size * 0.32), bg: .Some(if mono { hex(0x71717b) } else { network_color(id) })
+    })
+    v.row(key, ui.Box { style: st, ..centred(size, size) }) { mut v =>
+        glyph(mut v, "g", if id == "googlevoice" { "phone" } else if id != "beeper" && known_network(id) { "net-$id" } else { "message-circle" },
+            std.f32.round(size * 0.68), WHITE)
+    }
+}
+priv fn shadowed(l: Look, extent: f32 = 14.0) -> ui.Style { ui.Style { shadow_blur: extent, shadow_dy: 2.0, shadow_alpha: if l.dark { 0.5 } else { 0.22 } } }
+
+/// Something is on its way.
+priv fn spinner(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, size: f32, color: ui.Color) {
+    p.moving = true
+    let st = v.style(ui.Style { rotation: (s.now % 1000).to_f32() * 0.36 })
+    v.stack(key, ui.Box { style: st, ..fixed(size, size) }) { mut v => glyph(mut v, "g", "loader-circle", size, color) }
+}
+
+/// Notes that the container being drawn is its window's topmost layer.
+priv fn layer(mut p: Pen, key: str, id: ui.Id) {
+    if p.probing { return }
+    p.ids.push(("root:${p.win}", id))
+    p.layers.insert(p.win.clone(), key.clone())
+}

@@ -1,0 +1,9 @@
+[Flatpak Ref]
+Name=io.github.juccul.bleeper
+Branch=stable
+Title=Bleeper
+IsRuntime=false
+Url=https://juccul.github.io/bleeper/repo
+SuggestRemoteName=bleeper
+RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+GPGKey=mDMEazK+uxYJKwYBBAHaRw8BAQdAp6TMcI0BgKSNo+0AxHEsWn+/ElnaLHw+f5VgdPQvk6O0EEJsZWVwZXIgcmVsZWFzZXOIkwQTFgoAOxYhBJkRfW46+48Aeybl0Ln6sE9YYhTtBQJrMr67AhsDBQsJCAcCAiICBhUKCQgLAgQWAgMBAh4HAheAAAoJELn6sE9YYhTt+bIA/1jE+jo+Nje+o5XiHdnLE1oRE77ZXpSsWrcNCMvLvoMSAP9y4WRf3DUV50E/DReqdRLA6SWr9jdp6y9xpJHeUNpkDQ==

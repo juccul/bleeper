@@ -1,0 +1,140 @@
+namespace signin
+
+// What a sign-in asks for and the rules it stays within, on every system.
+
+extern service Words {
+    fn free(at: u64) = "g_free"
+    fn length(at: u64) -> u64 = "strlen"
+    fn read(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn split(@ptr uri: [u8], flags: i32, @ptr mut scheme: [u64], @ptr mut user: [u64], @ptr mut host: [u64], @ptr mut port: [i32], path: u64, query: u64,
+        fragment: u64, error: u64) -> i32 = "g_uri_split"
+    fn pattern(@ptr text: [u8], options: i32, how: i32, error: u64) -> u64 = "g_regex_new"
+    fn fits(pattern: u64, @ptr text: [u8], options: i32, info: u64) -> i32 = "g_regex_match"
+}
+
+pub fn cstr(s: str) -> Vec<u8> { let b = std.bytes.of_str(s); b.push(0); b }
+pub fn text_at(at: u64) -> str needs { Words } {
+    if at == 0 || Words.length(at) > 65536 { return "" }
+    long_text(at)
+}
+pub fn long_text(at: u64) -> str needs { Words } {
+    let n = Words.length(at)
+    if n == 0 { return "" }
+    let b = std.bytes.Bytes.zeroed(n)
+    Words.read(mut b.slice_mut(0, n), at, n)
+    let t: Option<str> = try std.text.from_utf8_slice(b.view_of())
+    t ?? ""
+}
+pub fn taken(at: u64) -> str needs { Words } { let t = text_at(at); if at != 0 { Words.free(at) }; t }
+
+/// The host of an address that is plain HTTPS; empty for any other.
+pub fn safe_host(address: str) -> str needs { Words } {
+    if address.is_empty() || address.len() > 32768 || address.contains("\0") { return "" }
+    let uri = cstr(address)
+    let scheme: Vec<u64> = [0]
+    let host: Vec<u64> = [0]
+    let user: Vec<u64> = [0]
+    let port: Vec<i32> = [0]
+    // Encoded and lenient: pages use characters the strict form refuses.
+    let flags: i32 = 2 + 1
+    if Words.split(uri.view_of(), flags, mut scheme.slice_mut(0, 1), mut user.slice_mut(0, 1), mut host.slice_mut(0, 1), mut port.slice_mut(0, 1), 0, 0,
+            0, 0) == 0 {
+        return ""
+    }
+    let how = std.text.lower(taken(scheme[0]))
+    let name = std.text.lower(taken(host[0]))
+    let who = user[0] != 0
+    if who { Words.free(user[0]) }
+    if how != "https" || who || port[0] != -1 && port[0] != 443 { "" } else { name }
+}
+pub fn within(host: str, domain: str) -> bool { !domain.is_empty() && (host == domain || host.ends_with(".$domain")) }
+/// The provider's sites, with the sister site some hand over to while signing in.
+pub fn sites_of(domain: str) -> Vec<str> {
+    if domain == "threads.com" { return [domain.clone(), "instagram.com"] }
+    if domain == "messenger.com" || domain == "instagram.com" { return [domain.clone(), "facebook.com"] }
+    [domain.clone()]
+}
+pub fn lines_of(all: Vec<str>) -> str { let t = ""; for x in all { t = "$t$x\n" }; t }
+pub fn allowed(host: str, domain: str) -> bool { for d in sites_of(domain) { if within(host, d) { return true } }; false }
+
+pub struct Field { pub id: str, pub name: str, pub domain: str, pub required: bool, pub value: str = "" }
+pub struct Ask { pub service: str = "", pub domain: str = "", pub url: str = "", pub pattern: str = "", pub local: bool = false, pub dark: bool = false, pub fields: Vec<Field> = [] }
+
+pub fn piece(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } { match (try c.field(key)) { .Ok(x) => .Some(x), .Err(_) => .None } }
+pub fn word(c: std.json.Cursor, key: str) -> str { let s: Option<str> = try c.str_or(key, ""); s ?? "" }
+pub fn truth(c: std.json.Cursor, key: str, other: bool) -> bool {
+    let .Some(x) = piece(c, key) else { return other }
+    let b: Option<bool> = try x.as_bool()
+    b ?? other
+}
+/// What the request asks for. None when this window cannot provide it.
+pub fn read_ask(line: str) -> Option<Ask> needs { Words } {
+    let all = std.json.Cursor.new(line)
+    let .Some(schema) = piece(all, "schema") else { return .None }
+    let ask = Ask { service: word(all, "service"), domain: word(all, "domain"), url: word(schema, "url"), pattern: word(schema, "wait_for_url_pattern"),
+        local: truth(all, "local", false), dark: truth(all, "dark", false) }
+    if ask.pattern.len() > 1024 || !within(safe_host(ask.url), ask.domain) { return .None }
+    let .Some(list) = piece(schema, "fields") else { return .None }
+    let needed = false
+    loop {
+        let next = try list.next_elem()
+        let .Ok(.Some(f)) = next else { break }
+        let id = word(f, "id")
+        let required = truth(f, "required", true)
+        let known = false
+        if piece(f, "sources") is .Some(from_list) {
+            let sources = from_list
+            loop {
+                let one = try sources.next_elem()
+                let .Ok(.Some(from)) = one else { break }
+                let domain = plain(word(from, "cookie_domain"))
+                let name = word(from, "name")
+                if word(from, "type") != "cookie" || id.is_empty() || name.is_empty() || !domain.is_empty() && !within(domain, ask.domain) { continue }
+                ask.fields.push(Field { id: id.clone(), name, domain, required })
+                known = true
+                if required { needed = true }
+            }
+        }
+        if !known && required { return .None }
+    }
+    if needed { .Some(ask) } else { .None }
+}
+pub fn plain(domain: str) -> str { std.text.lower(if domain.starts_with(".") { domain[1..domain.len()].clone() } else { domain.clone() }) }
+pub fn found(fields: Vec<Field>, id: str) -> str { for f in fields { if f.id == id && !f.value.is_empty() { return f.value.clone() } }; "" }
+pub fn answered(fields: Vec<Field>) -> bool { for f in fields { if f.required && found(fields, f.id).is_empty() { return false } }; true }
+
+pub fn session(fields: Vec<Field>) -> str {
+    let done: Vec<str> = []
+    let out = ""
+    for f in fields {
+        let value = found(fields, f.id)
+        if value.is_empty() || done.contains(f.id) { continue }
+        done.push(f.id.clone())
+        out = "$out${if out.is_empty() { "" } else { "," }}${std.json.encode(f.id)}:${std.json.encode(value)}"
+    }
+    "{\"session\":{$out}}"
+}
+
+/// What the window says at the bottom.
+pub fn hint_for(state: str, ask: Ask) -> str {
+    match state {
+        "ready" => if ask.local {
+            "Connect this signed-in account on this device. The private window will close."
+        } else {
+            "Connect this signed-in account to Beeper Cloud. The private window will close."
+        }
+        "loading" => "Loading…", "waiting" => "Sign in on ${ask.domain} to enable Connect.", _ => "Couldn’t open the sign-in page. Check your connection and reload."
+    }
+}
+
+test "a sign-in stays with its provider and answers only what was asked" {
+    assert allowed("m.facebook.com", "messenger.com") && allowed("www.x.com", "x.com")
+    assert !allowed("evilx.com", "x.com") && !allowed("facebook.com", "x.com") && !allowed("", "x.com")
+    assert plain(".Example.COM") == "example.com"
+    let fields: Vec<Field> = [Field { id: "a", name: "sid", domain: "", required: true, value: "x\"y" },
+        Field { id: "b", name: "z", domain: "", required: false }]
+    assert answered(fields)
+    assert session(fields) == "{\"session\":{\"a\":\"x\\\"y\"}}"
+    fields[0].value = ""
+    assert !answered(fields)
+}

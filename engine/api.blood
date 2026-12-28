@@ -1,0 +1,628 @@
+namespace engine
+
+// The local API for other programs. A Node process listens and checks who is
+// asking; every request crosses a second boundary here.
+
+pub struct Api {
+    pipe: Pipe = Pipe {}
+    config: V = V { kind: 'o' }
+    session: V = V { kind: 'o' }
+    request: V = V { kind: 'o' }
+    waiting: V = V {}
+    failure: str = ""
+    ready: bool = false
+    epoch: i64 = 0
+    watching: bool = false
+    revoked: Set<str> = Set.new()
+    updates: Map<str, Vec<str>> = Map.new()
+    uploads: Map<str, V> = Map.new()
+    pairings: Map<str, V> = Map.new()
+    spool: str = ""
+}
+priv const API_PORT: i64 = 23373
+
+pub fn Eng.api_touch(mut e: Eng) { for n in ["port", "enabled", "running", "error", "connections", "accountAccess"] { e.touch("integrations.$n") } }
+pub fn Eng.api_property(e: Eng, name: str) -> V {
+    match name {
+        "enabled" => yes(e.api.config.b("enabled"))
+        "running" => yes(e.api.ready)
+        "accountAccess" => yes(e.api.config.b("accountAccess"))
+        "port" => num(e.api.config.ior("port", API_PORT))
+        "error" => txt(e.api.failure)
+        "approval" => e.api.request.clone()
+        "connections" => {
+            let list = e.api.config.list("connections")
+            let out = arr()
+            for i in 0..list.len() { let x = list[list.len() - 1 - i].clone(); x.drop("hash"); x.drop("clientID"); out.add(move x) }
+            out
+        }
+        _ => nil()
+    }
+}
+pub fn Eng.api_state(mut e: Eng, state: V) {
+    let verified = state.b("verified")
+    let sync = state.b("first_sync_done")
+    let e2ee = obj().kb("verified", verified).kb("firstSyncDone", sync).kb("crossSigning", state.b("cross_signing")).kb("initialized", state.b("initialized"))
+        .kb("secretStorage", state.b("secret_storage"))
+        .kb("keyBackup", state.b("key_backup")).kb("hasBackedUpRecoveryKey", state.b("has_backed_up_code")).kv("secrets",
+            if state.is("keyAvailability", 'o') { state.get("keyAvailability") } else { obj() })
+    let matrix = obj().ks("userID", e.h.me).ks("deviceID", e.s.device).ks("homeserver", state.s("homeserver"))
+    e.api.session = obj().kv("matrix", move matrix).kv("e2ee", move e2ee)
+        .ks("state", if !verified { "needs-verification" } else if sync { "ready" } else { "needs-first-sync" })
+}
+pub fn Eng.api_grant(e: Eng, id: str) -> V { for x in e.api.config.list("connections") { if x.s("id") == id { return x.clone() } }; obj() }
+pub fn Eng.api_save(mut e: Eng) needs { All } { if e.h.is_open() { let c = e.api.config.clone(); e.h.put("integrations", c) }; e.api_touch() }
+pub fn Eng.api_post(mut e: Eng, m: V) needs { All } { if e.api.pipe.live() { e.api.pipe.line(m.raw()) } }
+/// The account's settings are loaded.
+pub fn Eng.api_ready(mut e: Eng) needs { All } {
+    e.api.config = e.h.value("integrations")
+    if e.api.config.kind != 'o' { e.api.config = obj() }
+    e.api_start()
+    e.api_touch()
+}
+pub fn Eng.api_end(mut e: Eng) needs { All } { e.api_stop(); e.api.session = obj(); e.api.config = obj(); e.api_touch() }
+pub fn Eng.api_configure(mut e: Eng, on: bool, port: i64) needs { All } {
+    if !e.h.is_open() || port < 1024 || port > 65535 || on == e.api.config.b("enabled") && port == e.api.config.ior("port", API_PORT) && e.api.ready { return }
+    e.api_stop()
+    e.api.config.setb("enabled", on)
+    e.api.config.seti("port", port)
+    if on { e.api_start() }
+    e.api_save()
+}
+pub fn Eng.api_start(mut e: Eng) needs { All } {
+    if e.api.pipe.fd >= 0 || !e.api.config.b("enabled") || !e.h.is_open() { return }
+    let node = program("node")
+    let script = asset("integrations.cjs")
+    let here = app_folder()
+    let ws = ""
+    for p in ["$here/.build/ws", "$here/../libexec/bleeper/ws", "$here/bleeper/ws"] {
+        if ws.is_empty() && file_info("$p/index.js").regular { ws = real_path(p) }
+    }
+    if node.is_empty() || script.is_empty() || ws.is_empty() { e.api.failure = "The Desktop API needs Node.js and the installed WebSocket module."; return }
+    let media = e.media_folder()
+    let spool = "$media/.api-${left(uuid(), 8)}"
+    if !private_folder(media) || !private_folder(spool) { e.api.failure = "The media folder is unavailable."; return }
+    let env = environment(["NODE_OPTIONS", "NODE_PATH", "NODE_DEBUG", "ELECTRON_RUN_AS_NODE", "NODE_V8_COVERAGE", "NODE_REDIRECT_WARNINGS"])
+    env.push("WS_NO_BUFFER_UTIL=1"); env.push("WS_NO_UTF_8_VALIDATE=1")
+    e.api.spool = spool.clone()
+    e.api.pipe = start([node, "--title=bleeper-api", script, ws], env)
+    let me = e.me()
+    let init = e.api.config.clone().ks("type", "init").ks("user", me).ki("port", e.api.config.ior("port", API_PORT)).ks("version", VERSION).ks("spool", spool)
+    for k in ["connections", "clients"] { if !init.is(k, 'a') { init.set(k, arr()) } }
+    e.api_post(init)
+}
+pub fn Eng.api_stop(mut e: Eng) needs { All } {
+    e.api.epoch += 1
+    e.api.revoked.clear()
+    e.api.watching = false
+    e.api.updates.clear()
+    e.cancel("api.expire")
+    e.api.ready = false
+    e.api.failure = ""
+    for id in e.api.pairings.keys() { e.close_pairing(id) }
+    e.api.uploads.clear()
+    e.api.waiting = nil()
+    let pid = e.api.pipe.pid
+    if e.api.pipe.fd >= 0 { e.api.pipe.shut(); if pid > 0 { Sys.kill(pid, 15); e.bury(pid) } }
+    if !e.api.spool.is_empty() {
+        if std.os.target() is .Windows { let gone: Option<()> = try std.sys.Fs.remove_tree(e.api.spool); let _ = gone } else { let _ = e.run(["rm", "-rf", "--", e.api.spool.clone()], quiet()) }
+        e.api.spool = ""
+    }
+    if !e.api.request.is_empty() { e.api.request = obj(); e.touch("integrations.approval") }
+}
+pub fn Eng.api_work(mut e: Eng) needs { All } {
+    if e.api.pipe.fd < 0 { return }
+    e.api.pipe.fill()
+    let epoch = e.api.epoch
+    for l in e.api.pipe.lines() { e.api_receive(parse_bytes(l.view_of())); if e.api.epoch != epoch { return } }
+    if e.api.pipe.ended {
+        let why = or(e.api.failure, "The Desktop API stopped. Check Node.js and retry.")
+        e.api_stop()
+        e.api.failure = why
+        e.api_touch()
+    }
+}
+pub fn Eng.api_receive(mut e: Eng, m: V) needs { All } {
+    let kind = m.s("type")
+    if kind == "ready" { e.api.ready = true; e.api_touch(); return }
+    if kind == "error" { e.api.failure = m.s("message"); e.api.ready = false; e.api_touch(); return }
+    if !e.api.ready { return }
+    match kind {
+        "persist" => {
+            // A snapshot may have left the helper before a local revocation.
+            let grants = [x.clone() for x in m.list("connections") if !e.api.revoked.contains(x.s("id"))]
+            e.api.config.set("connections", list_of(grants))
+            e.api.config.set("clients", m.get("clients"))
+            e.api_save()
+        }
+        "approval" => {
+            if e.api.waiting.some() { let w = e.api.waiting.clone(); e.api.waiting = nil(); e.api_fail(w, 409, "Another approval request arrived.") }
+            e.api.request = if m.is("request", 'o') { m.get("request") } else { obj() }
+            if !e.api.request.is_empty() { e.show() }
+            e.touch("integrations.approval")
+        }
+        "created" => e.signal("integrations", "issued", [m.get("token")])
+        "watch" => { e.api.watching = m.b("active"); if !e.api.watching { e.api.updates.clear() } }
+        "call" => {
+            let r = obj().ki("id", m.i("id")).ki("epoch", e.api.epoch).ks("op", m.s("method")).ks("connection", m.s("connection"))
+                .kv("params", if m.is("params", 'o') { m.get("params") } else { obj() })
+            e.api_call(r)
+        }
+        _ => {}
+    }
+}
+pub fn Eng.api_token(mut e: Eng, name: str, write: bool) needs { All } {
+    if e.api.ready && !name.trim().is_empty() { e.api_post(obj().ks("type", "issue").ks("name", name).kb("write", write)) }
+}
+pub fn Eng.api_revoke(mut e: Eng, id: str) needs { All } {
+    if e.api_grant(id).is_empty() { return }
+    e.api.config.set("connections", list_of([x.clone() for x in e.api.config.list("connections") if x.s("id") != id]))
+    e.api_save()
+    e.api.revoked.insert(id.clone())
+    e.api_post(obj().ks("type", "revoke").ks("id", id))
+    for k in e.api.pairings.keys() { if (e.api.pairings.get_cloned(k) ?? obj()).s("owner") == id { e.close_pairing(k) } }
+    if e.api.waiting.s("connection") == id { e.api.waiting = nil(); e.api.request = obj(); e.touch("integrations.approval") }
+}
+pub fn Eng.api_account_access(mut e: Eng, on: bool) needs { All } {
+    if !e.h.is_open() { return }
+    e.api.config.setb("accountAccess", on)
+    if !on { for k in e.api.pairings.keys() { e.close_pairing(k) } }
+    e.api_save()
+}
+pub fn Eng.api_approve(mut e: Eng, id: str, approved: bool, write: bool) needs { All } {
+    if !e.api.ready || id.is_empty() || e.api.request.s("id") != id { return }
+    if e.api.waiting.some() {
+        let r = e.api.waiting.clone()
+        e.api.waiting = nil(); e.api.request = obj(); e.touch("integrations.approval")
+        if !e.api_current(r) { return }
+        if approved { e.finish_focus(r, true) } else { e.api_fail(r, 403, "The attachment request was declined.") }
+        return
+    }
+    e.api_post(obj().ks("type", "approve").ks("id", id).kb("approved", approved).kb("write", write && e.api.request.b("wantsWrite")))
+}
+pub fn Eng.api_current(e: Eng, r: V) -> bool { e.api.ready && r.i("epoch") == e.api.epoch && e.h.is_open() && !e.api_grant(r.s("connection")).is_empty() }
+pub fn Eng.api_result(mut e: Eng, r: V, move value: V = V {}) needs { All } {
+    if e.api_current(r) { e.api_post(obj().ks("type", "result").kv("id", r.get("id")).kv("value", move value)) }
+}
+pub fn Eng.api_fail(mut e: Eng, r: V, status: i64, why: str, code: str = "") needs { All } {
+    if r.i("epoch") != e.api.epoch { return }
+    e.api_post(obj().ks("type", "result").kv("id", r.get("id")).ki("status", status).ks("error", why)
+        .ks("code", or(code, match status { 404 => "not_found", 403 => "forbidden", 400 => "invalid_request", _ => "request_failed" })))
+}
+
+// Changes, for connections that listen.
+
+pub fn Eng.api_changed(mut e: Eng, room: str, event: str) needs { All } {
+    if !e.api.watching { return }
+    if !event.is_empty() {
+        let l = e.api.updates.remove(room) ?? []
+        insert_text(mut l, event)
+        e.api.updates.insert(room.clone(), move l)
+    } else {
+        e.api_publish(room)
+    }
+}
+pub fn Eng.api_event(mut e: Eng, kind: str, id: str, ids: Vec<str>, rows: Vec<V>) needs { All } {
+    let body = obj().ks("type", kind).ks("chatID", id).kv("ids", texts(ids))
+    if !rows.is_empty() { body.set("entries", list_of(rows.clone())) }
+    let m = obj().ks("type", "event").kv("value", move body)
+    if kind.starts_with("message.") { m.sets("parent", e.parent_chat(id)) }
+    e.api_post(m)
+}
+pub fn Eng.api_publish(mut e: Eng, id: str) needs { All } {
+    let events = e.api.updates.remove(id) ?? []
+    if !e.s.all.has(id) { e.api_event("chat.deleted", id, one(id), []); return }
+    let row = e.room(id)
+    let c = e.api_chat(row, 10, true)
+    e.api_event("chat.upserted", id, one(id), [move c])
+    let changes: Vec<V> = []
+    let ids: Vec<str> = []
+    let removed: Vec<str> = []
+    for event in events {
+        let m = e.h.find(id, event)
+        if m.id.is_empty() || m.redacted {
+            removed.push(event.clone())
+        } else {
+            let d = e.h.display(m)
+            changes.push(e.api_message(d))
+            ids.push(event.clone())
+        }
+        if changes.len() >= 50 { e.api_event("message.upserted", id, ids, changes); changes = []; ids = [] }
+    }
+    if !changes.is_empty() { e.api_event("message.upserted", id, ids, changes) }
+    if !removed.is_empty() { e.api_event("message.deleted", id, removed, []) }
+}
+
+// Requests.
+
+const API_READS: str = " getAccounts getAccount searchContacts contacts bridges bridge capabilities flows logins login labels listChats searchChats getChat getMessage listMessages searchMessages search download serve setup "
+pub fn Eng.api_call(mut e: Eng, r: V) needs { All } {
+    let op = r.s("op")
+    let p = r.get("params")
+    if !e.api_current(r) { e.api_fail(r, 401, "Connection revoked."); return }
+    let grant = e.api_grant(r.s("connection"))
+    if !API_READS.contains(" $op ") && !grant.b("write") { e.api_fail(r, 403, "This connection is read-only."); return }
+    if op == "setup" {
+        let s = e.api.session.clone()
+        if s.is_empty() { e.api_fail(r, 409, "Sign in to Bleeper first.") } else { e.api_result(r, move s) }
+        return
+    }
+    let id = p.s("chatID")
+    let event = p.s("messageID")
+    if p.has("chatID") && !e.s.all.has(id) { e.api_fail(r, 404, "Chat not found."); return }
+    let place = if id.is_empty() { "" } else { e.send_destination(id, event) }
+    if !event.is_empty() && (id.is_empty() || !e.h.has(place, event)) { e.api_fail(r, 404, "Message not found in this chat."); return }
+    match op {
+        "getAccounts" => e.api_result(r, list_of([e.api_account(a) for a in e.s.accounts.items()]))
+        "getAccount" => {
+            for a in e.s.accounts.items() { if a.s("id") == p.s("accountID") { let x = e.api_account(a); e.api_result(r, move x); return } }
+            e.api_fail(r, 404, "Account not found.")
+        }
+        "labels" => e.api_result(r, list_of([obj().ks("id", l.s("id")).ks("name", l.s("name")) for l in e.s.labels.items()]))
+        "contacts" | "searchContacts" => e.api_contacts(r)
+        "getChat" => { let row = e.room(id); let c = e.api_chat(row, p.ior("maxParticipantCount", 100), false); e.api_result(r, move c) }
+        "listChats" | "searchChats" => { let c = e.api_chats(p, 0); e.api_result(r, move c) }
+        "listMessages" | "searchMessages" => { let c = e.api_messages(p, op == "searchMessages"); e.api_result(r, move c) }
+        "getMessage" => { let m = e.h.find(place, event); let d = e.h.display(m); let c = e.api_message(d); e.api_result(r, move c) }
+        "search" => {
+            let q = p.clone().ki("limit", 15)
+            let rooms = e.api_chats(q, 0)
+            let groups = e.api_chats(q, 1)
+            let found = e.api_messages(q, true)
+            e.api_result(r, obj().kv("results", obj().kv("chats", move rooms).kv("in_groups", move groups).kv("messages", move found)))
+        }
+        "download" | "serve" => e.api_media(r)
+        "upload" | "uploadBase64" => e.api_upload(r)
+        "focus" => {
+            if id.is_empty() && (p.has("draftText") || p.has("draftAttachmentPath")) { e.api_fail(r, 400, "Choose a chat for the draft."); return }
+            if !p.has("draftAttachmentPath") { e.finish_focus(r, false); return }
+            let path = p.s("draftAttachmentPath")
+            if !rooted(path) || path.len() > 4096 || path.contains("\n") { e.api_fail(r, 400, "Choose an absolute path for the draft image."); return }
+            if !e.api.request.is_empty() { e.api_fail(r, 409, "Another approval is pending."); return }
+            let key = uuid()
+            e.api.waiting = r.clone()
+            e.api.request = obj().ks("id", key).ks("name", grant.s("name")).ks("path", path).ks("chat", e.room(id).s("title"))
+            e.show()
+            e.touch("integrations.approval")
+            e.after(50000, job("api.declined").ks("key", key))
+        }
+        "bridges" | "bridge" | "capabilities" | "flows" | "logins" | "login" | "removeLogin" | "createSession" | "loginSession" | "cancelSession" | "loginStep" => e.api_bridge(r)
+        _ => {
+            if !e.s.connected { e.api_fail(r, 503, "Bleeper is offline."); return }
+            if op == "startChat" || op == "createChat" { e.api_create(r); return }
+            if id.is_empty() { e.api_fail(r, 400, "A chat is required."); return }
+            match op {
+                "send" | "edit" | "delete" | "addReaction" | "removeReaction" => e.api_write_message(r)
+                "updateChat" | "archiveChat" | "markRead" | "markUnread" | "notifyAnyway" | "remind" | "clearReminder" => e.api_write_chat(r)
+                _ => e.api_fail(r, 404, "Unrecognized operation.")
+            }
+        }
+    }
+}
+/// What this connection uploaded under an id, while it is still there.
+priv fn Eng.api_file(e: Eng, r: V, id: str) -> V needs { Os } {
+    let up = e.api.uploads.get_cloned(id) ?? obj()
+    if up.s("connection") != r.s("connection") || up.i("expires") < now() { obj() } else { up }
+}
+pub fn Eng.api_upload(mut e: Eng, r: V) needs { All } {
+    let p = r.get("params")
+    let id = p.s("id")
+    if e.api.spool.is_empty() || !is_uuid(id) { e.api_fail(r, 400, "Invalid upload."); return }
+    let name = simplified(left(file_name(p.s("fileName")), 200))
+    if name.is_empty() || name == ".." || name == "." || name.contains("\\") { name = "attachment" }
+    let src = "${e.api.spool}/$id"
+    let at = file_info(src)
+    if !at.regular || at.size <= 0 || at.size > 33554432 { e.api_fail(r, 400, "Select a file of at most 32 MB."); return }
+    let size = at.size
+    for k in e.api.uploads.keys() { size += file_info((e.api.uploads.get_cloned(k) ?? obj()).s("path")).size }
+    if size > 268435456 || e.api.uploads.len() >= 128 { e.api_fail(r, 413, "Too many pending uploads."); return }
+    let dest = "$src.files/$name"
+    if !private_folder("$src.files") || !move_file(src, dest) { e.api_fail(r, 500, "Could not save this upload."); return }
+    let mime = mime_of(dest)
+    e.api.uploads.insert(id.clone(), obj().ks("connection", r.s("connection")).ks("path", dest).ks("mime", mime).ki("expires", now() + 3600000))
+    e.api_expiry()
+    let data = obj().ks("uploadID", id).ks("fileName", name).ki("fileSize", at.size).ks("mimeType", mime)
+    if mime.starts_with("image/") { let (w, h) = image_size(dest); if w > 0 { data.seti("width", w); data.seti("height", h) } }
+    e.api_result(r, move data)
+}
+pub fn Eng.api_expiry(mut e: Eng) needs { All } { if !e.waits("api.expire") { e.after(60000, job("api.expire"), "api.expire") } }
+pub fn Eng.api_media(mut e: Eng, r: V) needs { All } {
+    let src = r.get("params").s("url")
+    let place = after(src, "://")
+    if !pack_media(src) || before(place, "/").is_empty() || after(place, "/").is_empty() || place.contains("..") || place.contains("@") || src.len() > 4096 {
+        e.api_fail(r, 400, "Use a media URL from a message.")
+        return
+    }
+    // File paths, foreign keys and arbitrary addresses are never accepted.
+    let file = obj()
+    match e.h.db.row("SELECT content FROM events WHERE redacted=0 AND hidden=0 AND kind<>'limited' AND (json_extract(content,'$.url')=? OR json_extract(content,'$.file.url')=? OR json_extract(content,'$.info.thumbnail_url')=? OR json_extract(content,'$.info.thumbnail_file.url')=?) LIMIT 1", [txt(src), txt(src), txt(src), txt(src)]) {
+        .Some(x) => { let c = parse(x[0].str()); file = if media_url(c) == src { c.get("file") } else { c.get2("info", "thumbnail_file") } }
+        .None => {
+            let known = e.h.db.any("SELECT 1 FROM members WHERE avatar=? LIMIT 1", [txt(src)])
+            if !known { for id in e.s.all.ids { if e.rs(id, "avatar") == src { known = true; break } } }
+            if !known { e.api_fail(r, 404, "Media not found in this profile."); return }
+        }
+    }
+    if file.kind != 'o' { file = obj() }
+    if !file.is_empty() && !sealed(file, src) { e.api_fail(r, 422, "This attachment is missing encryption details."); return }
+    let j = job("api.media").kv("r", r.clone())
+    let got = e.fetch(src, file, true, j.clone())
+    if got.is_empty() && !e.s.transfers.contains(src) {
+        if e.s.connected { e.api_fail(r, 502, "Could not download this attachment.") } else { e.api_fail(r, 503, "Reconnect to download media.") }
+    }
+}
+pub fn Eng.api_write_message(mut e: Eng, r: V) needs { All } {
+    let p = r.get("params")
+    let op = r.s("op")
+    let owner = p.s("chatID")
+    let text = p.s("text")
+    let event = p.s("messageID")
+    let id = e.send_destination(owner, if op == "send" { p.s("replyToMessageID") } else { event })
+    if id.is_empty() { e.api_fail(r, 404, "Choose a chat available in this conversation."); return }
+    let policy = e.policy(id)
+    if !policy.writable && op != "delete" { e.api_fail(r, 403, "This chat is read-only."); return }
+    if text.len() > 50000 { e.api_fail(r, 400, "Message too long."); return }
+    if op == "send" {
+        let reply = p.s("replyToMessageID")
+        if !reply.is_empty() && !e.h.has(id, reply) { e.api_fail(r, 404, "Message to reply to not found."); return }
+        let done = job("api.sent").kv("r", r.clone()).ks("room", id)
+        if p.is("attachment", 'o') {
+            let a = p.get("attachment")
+            let up = e.api_file(r, a.s("uploadID"))
+            if up.is_empty() { e.api_fail(r, 404, "Upload expired or unavailable."); return }
+            e.send_file(id, obj().ks("file", up.s("path")).ks("filename", a.s("fileName")).ks("caption", text).ks("reply", reply)
+                .ki("duration", (clamp(a.r("duration"), 0.0, 86400.0) * 1000.0).to_i64()).kb("voice", a.s("type") == "voice-note")
+                .kb("sticker", a.s("type") == "sticker"), done)
+            return
+        }
+        if text.trim().is_empty() { e.api_fail(r, 400, "Provide text or an uploaded attachment."); return }
+        let content = obj().ks("msgtype", "m.text").ks("body", text)
+        if !reply.is_empty() { content.set("m.relates_to", obj().kv("m.in_reply_to", obj().ks("event_id", reply))) }
+        let sent = e.send_text(id, content)
+        e.resume(done, txt(sent), "")
+        return
+    }
+    let m = e.h.find(id, event)
+    if m.id.is_empty() || m.redacted { e.api_fail(r, 404, "Message unavailable."); return }
+    if event.starts_with("~") { e.api_fail(r, 409, "Wait for the final message ID."); return }
+    let me = e.me()
+    if op == "edit" {
+        if text.trim().is_empty() { e.api_fail(r, 400, "Enter the new text."); return }
+        if m.sender != me { e.api_fail(r, 403, "You can edit only your own messages."); return }
+        if !among(["text", "emote", "notice"], m.kind()) && media_url(m.content).is_empty() { e.api_fail(r, 409, "This message cannot be edited."); return }
+        let content = obj().ks("msgtype", "m.text").ks("body", "* $text").kv("m.relates_to", obj().ks("rel_type", "m.replace").ks("event_id", event))
+            .kv("m.new_content", obj().ks("msgtype", m.content.s("msgtype")).ks("body", text))
+        if e.send_text(id, content).is_empty() { e.api_fail(r, 422, "Could not edit message."); return }
+        let d = e.h.display(m)
+        let x = e.api_message(d)
+        e.api_result(r, x.kb("success", true).ks("text", text).ks("messageID", event))
+        return
+    }
+    if op == "delete" {
+        if p.bor("forEveryone", true) {
+            if m.sender != me { e.api_fail(r, 403, "You can delete only your own messages for everyone."); return }
+            let why = policy.timed("delete", m)
+            if !why.is_empty() { e.api_fail(r, 422, why); return }
+            e.remove_message(id, event)
+        } else { e.remove_for_me(id, event) }
+        e.api_result(r)
+        return
+    }
+    let key = p.s("reactionKey").trim()
+    if key.is_empty() || key.len() > 1024 { e.api_fail(r, 400, "Enter a reaction."); return }
+    let old = e.h.my_reaction(id, event, key)
+    let out = obj().kb("success", true).ks("chatID", id).ks("messageID", event).ks("reactionKey", key)
+    if op == "removeReaction" { if !old.is_empty() { e.remove_message(id, old) } }
+    else {
+        let txn = p.s("transactionID")
+        if txn.len() > 180 || txn.contains("/") || txn.contains("\\") { e.api_fail(r, 400, "Invalid transaction ID."); return }
+        if old.is_empty() {
+            let rel = obj().ks("rel_type", "m.annotation").ks("event_id", event).ks("key", key)
+            let made = e.send(id, "m.reaction", obj().kv("m.relates_to", move rel), if txn.is_empty() { obj() } else { obj().ks("txn", "~api-$txn") })
+            if made.is_empty() { e.api_fail(r, 422, "Could not add reaction."); return }
+            out.sets("transactionID", made)
+        } else { out.sets("transactionID", old) }
+    }
+    e.api_result(r, move out)
+}
+priv fn chat_property(key: str) -> str { match key { "title" => "name", "description" => "topic", _ => "avatar" } }
+pub fn Eng.api_write_chat(mut e: Eng, r: V) needs { All } {
+    let op = r.s("op")
+    let p = r.get("params")
+    let id = p.s("chatID")
+    let event = p.s("messageID")
+    if op == "notifyAnyway" { e.api_fail(r, 409, "Notify Anyway requires iMessage on macOS.", "unsupported"); return }
+    if op == "remind" || op == "clearReminder" {
+        let x = p.get("reminder")
+        let due = x.i("remindAtMs")
+        if due == 0 { due = millis(x.get("remindAt")) }
+        if op == "remind" && due <= now() { e.api_fail(r, 400, "Use a future date for the reminder."); return }
+        if op == "remind" && e.mi(id, "reminder") == 0 && !e.can_remind() { e.api_fail(r, 403, NO_REMINDER); return }
+        e.room_action("remind", id, obj().ki("value", if op == "remind" { due } else { 0 }).kb("dismiss", x.bor("dismissOnIncomingMessage", true)))
+        e.flush(); e.api_result(r); return
+    }
+    if op == "archiveChat" { e.room_action("archive", id, obj().kb("value", p.bor("archived", true))); e.flush(); e.api_result(r); return }
+    if op == "markRead" {
+        if event.is_empty() || e.room(id).s("event") == event { e.read_room(id, true) }
+        else {
+            let source = e.send_destination(id, event)
+            let m = e.h.find(source, event)
+            e.read_room(source, true, obj().ks("id", event).ki("order", m.order).kb("requested", true))
+        }
+    } else if op == "markUnread" {
+        e.room_action("unread", id, obj())
+        if !event.is_empty() {
+            let source = e.send_destination(id, event)
+            let m = e.meta(source)
+            m.seti("unread", 1 + e.h.unread_since(source, event))
+            e.set_room(source, m)
+        }
+    } else {
+        let draft = p.get("draft")
+        if draft.kind != 'z' && !draft.is("text", 's') { e.api_fail(r, 400, "Draft text is required."); return }
+        if !p.s("imgURL").is_empty() && !p.s("imgURL").starts_with("mxc://") { e.api_fail(r, 400, "Choose an uploaded Matrix avatar."); return }
+        let policy = e.policy(id)
+        for key in ["title", "description", "imgURL"] {
+            if p.has(key) && !policy.state("m.room.${chat_property(key)}") { e.api_fail(r, 403, "You can’t change this chat’s ${chat_property(key)}."); return }
+        }
+        let timer = obj()
+        if p.has("messageExpirySeconds") {
+            let seconds = p.i("messageExpirySeconds")
+            if seconds < 0 || seconds > 315360000 { e.api_fail(r, 400, "Invalid disappearing message timer."); return }
+            let why = policy.expiry(seconds * 1000, mut timer)
+            if !why.is_empty() { e.api_fail(r, if policy.state("com.beeper.disappearing_timer") { 400 } else { 403 }, why); return }
+        }
+        if p.has("draft") && !e.api_draft(r, id, draft) { return }
+        for (key, action) in [("isPinned", "pin"), ("isLowPriority", "low"), ("isMuted", "mute"), ("isArchived", "archive")] {
+            if p.has(key) { e.room_action(action, id, obj().kv("value", p.get(key))) }
+        }
+        let old = e.meta(id)
+        let m = old.clone()
+        for key in ["title", "description", "imgURL"] {
+            if !p.has(key) { continue }
+            let what = chat_property(key)
+            let mine = if what == "name" { "title" } else { what.clone() }
+            e.set_state(id, "m.room.$what", "", obj().ks(if what == "avatar" { "url" } else { what }, p.s(key)),
+                job("api.state").ks("id", id).ks("prop", mine).ks("value", p.s(key)).kv("old", old.get(mine)))
+            m.sets(mine, p.s(key))
+        }
+        if !m.same(old) { e.set_room(id, m) }
+        if p.has("messageExpirySeconds") { e.room_action("expiry", id, obj().ki("value", timer.i("timer"))) }
+    }
+    e.flush()
+    let row = e.room(id)
+    let c = e.api_chat(row, 100, false)
+    e.api_result(r, move c)
+}
+pub fn Eng.finish_focus(mut e: Eng, r: V, attach: bool) needs { All } {
+    if !e.api_current(r) || !e.api_grant(r.s("connection")).b("write") { e.api_fail(r, 403, "Connection revoked."); return }
+    let p = r.get("params")
+    let id = p.s("chatID")
+    if !id.is_empty() && !e.s.all.has(id) { e.api_fail(r, 404, "Chat unavailable."); return }
+    if attach {
+        let image = draft_attachment(p.s("draftAttachmentPath"))
+        if image.s("kind") != "image" || !image.has("width") { e.api_fail(r, 400, "Choose a readable image."); return }
+        let c = e.composition(id)
+        let items = c.get("attachments")
+        items.add(move image)
+        c.set("attachments", move items)
+        e.save_composition(id, "", c)
+    }
+    if p.has("draftText") { e.draft(id, p.s("draftText")) }
+    e.flush()
+    e.activate(id, p.s("messageID"))
+    e.api_result(r)
+}
+pub fn Eng.api_draft(mut e: Eng, r: V, id: str, draft: V) -> bool needs { All } {
+    let old = e.composition(id).list("attachments")
+    let folder = "${e.media_folder()}/outgoing"
+    let parts: Vec<V> = []
+    let why = if draft.has("attachments") && !draft.is("attachments", 'o') { "Draft attachments must be keyed by ID." } else { "" }
+    for v in old { if v.b("uploading") { why = "Wait for the current upload." } }
+    let files = draft.get("attachments")
+    let ids: Vec<str> = []
+    for k in files.keys {
+        if !why.is_empty() { break }
+        let x = files.get(k)
+        let key = or(x.s("id"), k)
+        if key.is_empty() || key.len() > 120 || key.starts_with("__") || key == "prototype" || key == "constructor" || among(ids, key) {
+            why = "Choose a unique draft attachment ID."
+            break
+        }
+        ids.push(key.clone())
+        let up = e.api_file(r, x.s("uploadID"))
+        if up.is_empty() { why = "Upload unavailable or expired."; break }
+        let name = left(file_name(or(x.s("fileName"), up.s("path"))), 200)
+        if name.is_empty() || name == ".." || name == "." || name.contains("\\") { why = "Invalid filename."; break }
+        let dest = "$folder/${uuid()}"
+        if !private_folder(folder) || !copy_private(up.s("path"), dest) { why = "Can’t keep the uploaded attachment."; break }
+        let part = draft_attachment(dest)
+        if part.is_empty() { delete_file(dest); why = "Can’t open the attachment."; break }
+        parts.push(part.ks("attachmentID", key).ks("name", name).ks("filename", name).kb("voice", x.s("type") == "voice-note")
+            .kb("sticker", x.s("type") == "sticker").ki("duration", (clamp(x.r("duration"), 0.0, 86400.0) * 1000.0).to_i64()))
+    }
+    if !why.is_empty() { for v in parts { e.discard_recording(v.s("file")) }; e.api_fail(r, 400, why); return false }
+    e.draft(id, draft.s("text"))
+    let to = e.send_destination(id)
+    e.save_composition(id, "", obj().kv("attachments", list_of(move parts)).ks("to", to))
+    for v in old { e.discard_recording(v.s("file")) }
+    true
+}
+
+pub fn Eng.api_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let r = j.get("r")
+    match after(j.s("do"), ".") {
+        "declined" => if e.api.waiting.some() { e.api_approve(j.s("key"), false, false) }
+        "expire" => {
+            let time = now()
+            for k in e.api.uploads.keys() {
+                let u = e.api.uploads.get_cloned(k) ?? obj()
+                if u.i("expires") < time || e.api_grant(u.s("connection")).is_empty() {
+                    delete_file(u.s("path"))
+                    let name = cstr(folder_of(u.s("path")))
+                    Sys.rmdir(name.view_of())
+                    let _ = e.api.uploads.remove(k)
+                }
+            }
+            for k in e.api.pairings.keys() {
+                let x = e.api.pairings.get_cloned(k) ?? obj()
+                if x.i("expires") < time || e.api_grant(x.s("owner")).is_empty() { e.close_pairing(k) }
+            }
+            if !e.api.uploads.is_empty() || !e.api.pairings.is_empty() { e.api_expiry() }
+        }
+        "media" => {
+            let path = v.str()
+            if path.is_empty() {
+                e.api_fail(r, 502, "Could not download this attachment.")
+            } else {
+                e.api_result(r, obj().ks("path", path).ks("mimeType", mime_of(path)))
+            }
+        }
+        "sent" => if !why.is_empty() || v.str().is_empty() {
+            e.api_fail(r, 422, or(why, "The message could not be queued."))
+        } else {
+            e.api_result(r, obj().ks("chatID", j.s("room")).ks("pendingMessageID", v.str()))
+        }
+        "state" => {
+            let id = j.s("id")
+            if why.is_empty() || !e.known(id) { return }
+            let m = e.meta(id)
+            if m.s(j.s("prop")) == j.s("value") { m.set(j.s("prop"), j.get("old")); e.set_room(id, m) }
+            e.error(why)
+        }
+        "people" => e.api_people(j, v, why)
+        "resolved" => {
+            if !e.api_current(r) { return }
+            let id = or(v.s("user_id"), or(v.s("id"), or(v.s("mxid"), v.s("identifier"))))
+            if id.is_empty() || !why.is_empty() { e.api_fail(r, 404, "Couldn’t resolve this recipient."); return }
+            let old = v.s("dm_room_mxid")
+            let done = job("api.opened").kv("r", r.clone())
+            if !old.is_empty() && e.s.all.has(old) { e.resume(done, obj().ks("id", old).kb("existing", true), ""); return }
+            e.new_chat(j.get("chat").kv("participants", texts(one(id))), done)
+        }
+        "opened" => {
+            if !e.api_current(r) { return }
+            let id = v.s("id")
+            if !why.is_empty() || id.is_empty() { e.api_fail(r, 422, or(why, "Could not start chat.")); return }
+            let text = r.get("params").s("messageText")
+            if !text.is_empty() && e.send_text(id, obj().ks("msgtype", "m.text").ks("body", text)).is_empty() {
+                e.api_fail(r, 422, "Chat opened, but the first message could not be sent.")
+                return
+            }
+            let row = e.room(id)
+            let c = e.api_chat(row, 100, false)
+            e.api_result(r, c.ks("status", if v.b("existing") { "existing" } else { "created" }).ks("chatID", id))
+        }
+        "removed" => {
+            if !why.is_empty() { e.api_fail(r, 422, why); return }
+            e.refresh_accounts()
+            let p = r.get("params")
+            let id = p.s("bridgeID")
+            let login = p.s("loginID")
+            e.api_result(r, obj().ks("status", "removed").ks("bridgeID", id).ks("loginID", login).ks("scope", p.s("scope"))
+                .kv("affectedAccountIDs", texts(one(desktop_id(id, login, "")))))
+        }
+        "bridge" | "caps" | "flows" | "begun" | "stepped" => e.api_pairing(j, v, why)
+        _ => {}
+    }
+}

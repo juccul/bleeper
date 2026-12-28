@@ -1,0 +1,14 @@
+#!/bin/sh
+# Clang for Windows on Linux: Microsoft's SDK and lld, fetched by the Makefile.
+win=$(dirname "$(readlink -f "$0")")/../../.build/win
+win=$(readlink -f "$win")
+sdk=$win/sdk
+export PATH="$win/lld/usr/bin:$PATH" LD_LIBRARY_PATH="$win/lld/usr/lib64"
+# Programs open no console and carry the icon. The compiler's runtime goes inside the programs; the C library is part of Windows.
+case " $* " in *" -c "*|*" -E "*) link= ;; *) link="$win/icon.res -Wl,/SUBSYSTEM:WINDOWS,/ENTRY:mainCRTStartup -llibcmt -llibvcruntime -lucrt -Wl,/NODEFAULTLIB:msvcrt,/NODEFAULTLIB:vcruntime,/NODEFAULTLIB:libucrt"
+	for a; do shift; case $a in -lmsvcrt|-lvcruntime|-Wl,/NODEFAULTLIB:libcmt) ;; *) set -- "$@" "$a" ;; esac; done ;;
+esac
+exec "${BLEEPER_CLANG:-$HOME/.blood/host/bin/clang}" -Wno-unused-command-line-argument -Wno-ignored-attributes \
+	-isystem "$sdk/crt/include" -isystem "$sdk/sdk/include/ucrt" -isystem "$sdk/sdk/include/um" -isystem "$sdk/sdk/include/shared" \
+	-isystem "$sdk/sdk/include/winrt" -I"$win/webview2/include" -L"$sdk/crt/lib/x86_64" -L"$sdk/sdk/lib/um/x86_64" -L"$sdk/sdk/lib/ucrt/x86_64" \
+	-L"$win/webview2/lib" -L"$win/implib" "$@" $link

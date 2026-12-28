@@ -1,0 +1,158 @@
+namespace bleeper
+
+// What keeps playing after its chat was left: a bar for voice messages, and a
+// small window for a video. `playing` is the message heard last; the video's
+// form is `pip`.
+
+priv fn stop_voice(mut s: State, id: str) needs { Wire } {
+    for key in ["play:$id", "playing", "playOwner", "playKey", "playWhenReady"] { s.set(key, "") }
+    s.link.tell("media", "stop", q(id))
+}
+/// The voice message or song that goes on while its chat is out of sight.
+priv fn heard_afar(s: State) -> J {
+    let m = s.json("playing")
+    if !m.has("id") || !s.on("play:${m.s("id")}") { return J {} }
+    for k in s.talks.keys_view() { let r = room_in(s, k); if r.s("id") == m.s("room") || r.strs("sources").contains(m.s("room")) { return J {} } }
+    m
+}
+priv fn sound_bar(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let m = heard_afar(s)
+    if !m.has("id") { return }
+    let l = p.look
+    let id = m.s("id")
+    let e = s.json("play:$id")
+    let long = max(1, e.i("dur"))
+    let wrap = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 14.0, transition: .Curve(M_POP) })
+    let st = v.style(ui.Style { bg: .Some(l.card), radius: 24.0, ..shadowed(l) })
+    v.col("sound", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 7.0, right: 12.0, bottom: if s.on("selecting") { 52.0 } else { 9.0 + update_h(s) } },
+            style: wrap }) { mut v =>
+        v.row("b", ui.Box { h: .Fixed(44.0), style: st, align: .Center, gap: 4.0, pad: ui.Insets.xy(7.0, 0.0) }) { mut v =>
+            play_button(s, mut v, mut p, "go", e, id, IconLook { size: 30.0, round: 15.0 })
+            let name = if m.b("mine") { "You" } else { m.s("name") }
+            let inner = w - 19.0 - 14.0 - 30.0 - 38.0 - 26.0 - 16.0
+            v.col("m", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                v.row("t", ui.Box { h: .Fixed(15.0), align: .Center }) { mut v =>
+                    v.on_click(act("open", m.s("room"), id))
+                    say_own(s, mut v, mut p, "n", name, 12.0, SEMIBOLD, l.ink, inner - 40.0)
+                    v.space()
+                    say(s, mut v, mut p, "s", duration(max(0, e.i("dur") - e.i("pos"))), 11.0, REGULAR, l.hint)
+                }
+                slider(mut v, "s", inner, 17.0, e.i("pos").to_f32() / long.to_f32(), l.ink, "seek", "$id $long")
+            }
+            let rate = e.f("rate")
+            button(s, mut v, mut p, "r", "${rate_text(rate)}×", ButtonLook { size: 11.0, pad: 5.0, w: 38.0, h: 24.0 }, act("speed", id, "${next_rate(rate)}"))
+            icon_button(s, mut v, mut p, "x", "x", IconLook { size: 26.0, round: 13.0, icon: 15.0, hint: "Stop" }, act("hush", id))
+        }
+    }
+}
+/// The size the small window opens with.
+priv fn pip_size(m: J) -> (f32, f32) {
+    let r = if m.i("width") > 0 && m.i("height") > 0 { m.f("width").to_f32() / m.f("height").to_f32() } else { 16.0 / 9.0 }
+    if r >= 1.0 { (400.0, std.f32.round(400.0 / r)) } else { (max(200.0, std.f32.round(400.0 * r)), 400.0) }
+}
+/// Hands the video that is playing to another window. Its next picture appears there.
+priv fn film_to(mut s: State, win: str) needs { Wire } {
+    if s.film.win == win { return }
+    s.film.old = s.film.id
+    s.film.old_win = s.film.win.clone()
+    s.film.id = ui.ImageId.none()
+    s.film.win = win.clone()
+    if !s.json("play:$FILM").b("playing") { s.link.tell("media", "toggle", q(FILM)) }
+}
+priv fn pip_close(mut s: State) { s.set("pip", ""); form_clear(mut s, "pip"); film_stop(mut s) }
+priv fn float_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "hush" => stop_voice(mut s, a)
+        "speed" => {
+            let r = decimal(b, 1.0)
+            if a != FILM { s.set("speed", b) }
+            if s.on("play:$a") { s.link.tell("media", "rate", "${q(a)},$r") }
+        }
+        "pip" => {
+            let m = gal_msg(s)
+            if m.s("kind") != "video" || !s.on("play:$FILM") { return true }
+            let url = s.var("gal:url")
+            film_to(mut s, "pip")
+            s.set("pip", m.raw)
+            s.set("pip:url", url)
+            gal_close(mut s)
+        }
+        "pipBack" => {
+            let m = s.json("pip")
+            let url = s.var("pip:url")
+            if !m.has("id") { return true }
+            s.set("pip", "")
+            form_clear(mut s, "pip")
+            s.closing.push("pip")
+            s.here = ""
+            s.raise = true
+            open_chat(mut s, m.s("room"), m.s("id"))
+            s.set("gal:k", "main"); s.set("gal:win", "main"); s.pop_win = ""
+            s.set("gallery", "${m.s("room")} ${m.s("id")}")
+            s.set("gal:msg", m.raw)
+            s.set("gal:url", url)
+            gal_near(mut s)
+            film_to(mut s, "")
+            s.want_focus = "root:"
+        }
+        "pipClose" => shut(mut s, "pip")
+        _ => return false
+    }
+    true
+}
+priv fn float_menu(mut s: State, op: str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if op != "filmSpeed" { return false }
+    let now = s.json("play:$FILM").f("rate")
+    let list = speeds(FILM, now)
+    show_menu(mut s, move list, x + w - 110.0, y + h, 110.0, y)
+    true
+}
+priv fn pip_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let e = s.json("play:$FILM")
+    let long = max(1, e.i("dur"))
+    let w = p.w
+    let h = p.h
+    let node = v.scope_id().child("film")
+    v.stack("film", ui.Box { style: v.style(ui.Style { bg: .Some(hex(0)) }), ..fixed(w, h) }) { mut v =>
+        v.stack("hit", fixed(w, h)) { mut v =>
+            v.on_click(.Tell { target: "media", name: "toggle", args: q(FILM) })
+            film_picture(s, mut v, "pip", w, h)
+        }
+        if v.hover_within(node) || !e.b("playing") {
+            let shade = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(M_FAST),
+                gradient: .Some(ui.Gradient { from: hex(0, 0.0), to: hex(0, 0.7), vertical: true }) })
+            place(mut v, "low", 0.0, h - 52.0, w, 52.0) { mut v =>
+                v.row("c", ui.Box { style: shade, align: .Center, gap: 4.0, pad: ui.Insets { left: 6.0, right: 6.0, top: 12.0 }, ..fixed(w, 52.0) }) { mut v =>
+                    play_button(s, mut v, mut p, "go", e, FILM, IconLook { ink: WHITE })
+                    let left = duration(max(0, e.i("dur") - e.i("pos")))
+                    let tw = std.f32.ceil(v.measure_text(left, font(12.0, REGULAR)))
+                    slider(mut v, "s", max(30.0, w - 88.0 - tw), 24.0, e.i("pos").to_f32() / long.to_f32(), WHITE, "seek", "$FILM $long")
+                    say(s, mut v, mut p, "t", left, 12.0, REGULAR, WHITE)
+                    mute_button(s, mut v, mut p, e)
+                }
+            }
+            place(mut v, "back", 6.0, 6.0, 32.0, 32.0) { mut v =>
+                icon_button(s, mut v, mut p, "b", "maximize-2", IconLook { ink: WHITE, fill: hex(0, 0.45), icon: 16.0, hint: "Back to Chat" }, act("pipBack"))
+            }
+            place(mut v, "x", w - 38.0, 6.0, 32.0, 32.0) { mut v =>
+                icon_button(s, mut v, mut p, "b", "x", IconLook { ink: WHITE, fill: hex(0, 0.45), hint: "Close" }, act("pipClose"))
+            }
+        }
+    }
+    root_keys(mut v, "pip")
+}
+/// Plays or pauses what `e` tells about, and turns its sound on or off.
+priv fn play_button(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, e: J, id: str, o: IconLook) {
+    icon_button(s, mut v, mut p, key, if e.b("playing") { "pause" } else { "play" }, o, .Tell { target: "media", name: "toggle", args: q(id) })
+}
+priv fn mute_button(s: State, mut v: ui.View<Msg>, mut p: Pen, e: J) {
+    icon_button(s, mut v, mut p, "mute", if e.b("muted") { "volume-x" } else { "volume-2" }, IconLook { ink: WHITE },
+        .Tell { target: "media", name: "mute", args: "${q(FILM)},${!e.b("muted")}" })
+}
+/// The film's picture, when it plays in this window.
+priv fn film_picture(s: State, mut v: ui.View<Msg>, win: str, w: f32, h: f32) {
+    if s.film.win == win && !s.film.id.is_none() { fitted(mut v, "f", w, h, s.film.id, s.film.w.to_f32(), s.film.h.to_f32()) }
+}
+/// The speed after this one.
+priv fn next_rate(rate: f64) -> f64 { if rate >= 2.0 || rate < 1.0 { 1.0 } else if rate < 1.5 { 1.5 } else { 2.0 } }
+priv const PIP_TITLE: str = "Picture in Picture"

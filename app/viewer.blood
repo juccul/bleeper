@@ -1,0 +1,603 @@
+namespace bleeper
+
+// Photos, videos and PDFs over the chat, and attachments that open once.
+// The state's `gallery` is "room event"; its form is `gal`. `limited` uses `lim`.
+
+/// The video frame on screen. One texture per video, replaced as it plays.
+pub struct Film { path: str = "", w: u64 = 0, h: u64 = 0, id: ui.ImageId = ui.ImageId.none(), win: str = "", stop: bool = false,
+    old: ui.ImageId = ui.ImageId.none(), old_win: str = "" }
+
+priv const FILM: str = "film"
+priv fn gal_msg(s: State) -> J { s.json("gal:msg") }
+priv fn number_of(t: str) -> f32 { decimal(t).to_f32() }
+/// The message a layer is about, whether or not the chat has it loaded.
+priv fn any_message(s: State, k: str, id: str) -> J {
+    let m = message_of(s, k, id)
+    if m.has("id") { m.to_owned() } else if gal_msg(s).s("id") == id { gal_msg(s) } else { J {} }
+}
+priv fn gal_near(mut s: State) needs { Wire } {
+    let m = gal_msg(s)
+    if s.var("gal:k") == "album" {
+        // Here the neighbours are those in the window's list.
+        let list = s.album.items.view_of()
+        for i in 0..list.len() {
+            if list[i].s("id") != m.s("id") || list[i].s("room") != m.s("room") { continue }
+            let near: Vec<J> = []
+            if i > 0 { near.push(list[i - 1].clone()) }
+            if i + 1 < list.len() { near.push(list[i + 1].clone()) }
+            let raw = "{\"previous\":${q(if i > 0 { list[i - 1].s("id") } else { "" })},\"next\":${q(if i + 1 < list.len() { list[i + 1].s("id") } else { "" })},\"rows\":${raw_list(near)}}"
+            s.set("gal:near", raw)
+            return
+        }
+        s.set("gal:near", "{}")
+        return
+    }
+    if m.has("id") { s.set("gal:near", s.link.chat("adjacentMedia", "${q(m.s("room"))},${q(m.s("id"))},${q(talk_of(s, s.var("gal:k")).root)}").raw) }
+}
+priv fn gal_show(mut s: State, m: J) needs { Wire } {
+    if !previewable(m) { return }
+    film_stop(mut s)
+    for k in ["url", "failed", "part", "zoom", "x", "y", "turn", "page", "pages"] { s.set("gal:$k", "") }
+    s.set("gallery", "${m.s("room")} ${m.s("id")}")
+    s.set("gal:msg", m.raw)
+    gal_near(mut s)
+    let url = s.link.chat("download", "${q(m.s("room"))},${q(m.s("id"))},false").text()
+    if !url.is_empty() { gal_ready(mut s, url) }
+}
+priv fn gal_ready(mut s: State, url: str) needs { Wire } {
+    s.set("gal:failed", "")
+    s.set("gal:url", url)
+    let m = gal_msg(s)
+    if m.s("kind") == "video" { film_play(mut s, "play", url) }
+    if is_pdf(m) {
+        let n = s.link.ask("nativeApp", "documentPages", q(url)).number()
+        if n < 1.0 { s.set("gal:failed", "1") } else { s.set("gal:pages", "${n.to_i64()}") }
+    }
+}
+priv fn gal_step(mut s: State, side: str) needs { Wire } {
+    // More may have loaded since the neighbours were looked up.
+    if s.var("gal:k") == "album" { gal_near(mut s) }
+    let id = s.json("gal:near").s(side)
+    if id.is_empty() { return }
+    let room = gal_msg(s).s("room")
+    if s.var("gal:k") == "album" { for x in (s.json("gal:near")).list("rows") { if x.s("id") == id { room = x.s("room") } } }
+    let m = s.link.chat("message", "${q(room)},${q(id)}")
+    if previewable(m) { gal_show(mut s, m) } else { gal_near(mut s) }
+}
+priv fn gal_page(mut s: State, by: i64) {
+    let n = s.num("gal:pages")
+    let at = (s.num("gal:page")) + by
+    if at < 0 || at >= n { return }
+    s.set("gal:page", "$at")
+    s.set("gal:y", "")
+}
+/// The part of a window the picture gets.
+priv fn gal_room(s: State, win: str) -> (f32, f32) {
+    let size = s.shape(win)
+    let m = gal_msg(s)
+    let foot: f32 = 0.0
+    if s.on("gal:pages") { foot += 38.0 }
+    if s.var("gal:k") == "album" { foot += STRIP_H - 6.0 }
+    if !m.s("caption").is_empty() { foot += 24.0 }
+    if !m.list("reactions").is_empty() { foot += 34.0 }
+    (max(40.0, size.w - 24.0), max(40.0, size.h - 70.0 - foot))
+}
+priv fn gal_zoom(mut s: State, by: f32, px_: f32, py_: f32) {
+    if gal_msg(s).s("kind") == "video" || !s.on("gal:url") || s.on("gal:failed") { return }
+    let (w, h) = gal_room(s, s.here)
+    let old = max(1.0, number_of(s.var("gal:zoom")))
+    let z = clamp(old * by, 1.0, 8.0)
+    let x = if px_ < 0.0 { w / 2.0 } else { px_ }
+    let y = if py_ < 0.0 { h / 2.0 } else { py_ }
+    s.set("gal:zoom", "$z")
+    s.set("gal:x", "${clamp((number_of(s.var("gal:x")) + x) * z / old - x, 0.0, w * (z - 1.0))}")
+    s.set("gal:y", "${clamp((number_of(s.var("gal:y")) + y) * z / old - y, 0.0, h * (z - 1.0))}")
+}
+priv fn gal_close(mut s: State) {
+    if s.on("gal:full") { s.set("fullDue", "1") }
+    film_stop(mut s)
+    let k = s.var("gal:k")
+    s.set("gallery", "")
+    form_clear(mut s, "gal")
+    s.want_focus = if k == "album" { "root:album" } else { field_of(k) }
+}
+priv fn film_stop(mut s: State) {
+    // It goes on in its own window.
+    if s.on("pip") { return }
+    if s.on("play:$FILM") { s.set("play:$FILM", ""); s.set("filmStop", "1") }
+    s.film.path = ""
+    s.film.stop = true
+}
+priv fn film_play(mut s: State, how: str, url: str) needs { Wire } {
+    if s.on("pip") { shut(mut s, "pip") }
+    let size = s.shape(s.here)
+    if s.on("filmStop") { s.set("filmStop", ""); s.link.tell("media", "stop", q(FILM)) }
+    s.film.win = s.here.clone()
+    if how == "play" { let voice = s.json("playing").s("id"); quiet(mut s, voice) }
+    s.set("play:$FILM", "{\"id\":\"film\",\"playing\":${how == "play"},\"pos\":0,\"dur\":0,\"rate\":1}")
+    s.link.tell("media", how, "${q(FILM)},${q(url)},${px(s, size.w)},${px(s, size.h)}")
+}
+/// A picture as large as fits, in the middle of `w` by `h`.
+priv fn fitted(mut v: ui.View<Msg>, key: str, w: f32, h: f32, id: ui.ImageId, iw: f32, ih: f32, most: f32 = 100.0) {
+    let k = min(most, min(w / max(1.0, iw), h / max(1.0, ih)))
+    v.col(key, centred(w, h)) { mut v => v.image("i", ui.Size { w: iw * k, h: ih * k }, id) }
+}
+priv fn bar_line(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(hex(0xffffff, 0.22)) })
+    v.rect(key, ui.Box { style: st, ..fixed(1.0, 19.0) })
+}
+
+priv fn view_side(m: J) -> i64 { min(3200, if m.i("width") > 0 { max(m.i("width"), m.i("height")) } else { 1920 }) }
+priv fn view_pic(s: State, mut p: Pen, m: J, url: str) -> Option<(ui.ImageId, f32, f32)> {
+    let side = view_side(m)
+    picture(s, mut p, "v|$side|0|0|$url", "\"file\":${q(url)},\"w\":$side,\"h\":$side,\"turn\":0,\"animate\":${s.pref().b("animate")}")
+}
+priv fn viewer(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("gallery") || s.var("gal:win") != or(p.win, "main") { return }
+    let kept = p.look
+    p.look = look(true, s.pref().s("accent"), "")
+    let m = gal_msg(s)
+    let k = s.var("gal:k")
+    let video = m.s("kind") == "video"
+    let pdf = is_pdf(m)
+    let url = s.var("gal:url")
+    let zoom = max(1.0, number_of(s.var("gal:zoom")))
+    let turn = s.num("gal:turn")
+    let page = s.num("gal:page")
+    let pages = s.num("gal:pages")
+    let (w, h) = gal_room(s, p.win)
+    let failed = s.on("gal:failed")
+    // The picture itself, prepared before anything is laid out.
+    let shown: Option<(ui.ImageId, f32, f32)> = .None
+    let bad = failed
+    if !video && !url.is_empty() && !failed {
+        let side: i64 = if pdf {
+            let step: f32 = if zoom > 2.0 { 4.0 } else if zoom > 1.0 { 2.0 } else { 1.0 }
+            min(3200, px(s, max(w, h) * step))
+        } else {
+            view_side(m)
+        }
+        let more = if pdf { ",\"page\":$page" } else { "" }
+        let name = "v|$side|$turn|$page|$url"
+        shown = picture(s, mut p, name, "\"file\":${q(url)},\"w\":$side,\"h\":$side,\"turn\":$turn,\"animate\":${s.pref().b("animate")}$more")
+        if picture_bad(s, p, name) { bad = true }
+    }
+    // Until it is here, the small one stands in.
+    if !video && !pdf && !bad && shown is .None {
+        let small = media_file(s, mut p, m, true, false)
+        if !small.is_empty() { shown = view_pic(s, mut p, m, small) }
+    }
+    // The pictures on either side are decoded once this one is up.
+    if !url.is_empty() && !bad { for x in (s.json("gal:near")).list("rows") {
+        if !among(x.s("kind"), "image sticker") { continue }
+        let file = s.files.lookup("m:${x.s("src")}") ?? ""
+        if !file.is_empty() { let _ = view_pic(s, mut p, x, file) }
+    } }
+    let ready = !url.is_empty() && !bad
+    let near = s.json("gal:near")
+    let real = m.has("id") && !m.s("id").starts_with("~")
+    let r = room_in(s, k)
+    let can_react = real && available(s, r, m, "reaction")
+    let can_reply = real && available(s, r, m, "reply") && can_post(r)
+    let album = k == "album"
+    let gone = album && album_can_delete(s, m)
+    let narrow = p.w < 580.0
+    let side: f32 = if narrow { 29.0 } else { 34.0 }
+    let gap: f32 = if narrow { 1.0 } else { 4.0 }
+    let bar = IconLook { size: side, icon: 17.0, ink: WHITE }
+    let z = v.spring("gal-zoom", zoom, T_VIEW)
+    veil_lift(mut v, mut p, "gallery", hex(0x141517, 0.985), 0.0, .Tick) { mut v, mut p =>
+        v.stack("all", fixed(p.w, p.h)) { mut v =>
+            place(mut v, "pan", 12.0, 54.0, w, h) { mut v =>
+                if video && ready { film(s, mut v, mut p, w, h) }
+                if !video && !bad && shown is .Some(im) {
+                    let ax = if zoom > 1.0 { clamp(number_of(s.var("gal:x")) / (w * (zoom - 1.0)), 0.0, 1.0) } else { 0.5 }
+                    let ay = if zoom > 1.0 { clamp(number_of(s.var("gal:y")) / (h * (zoom - 1.0)), 0.0, 1.0) } else { 0.5 }
+                    let clip = v.style(ui.Style { clip_children: true })
+                    let fade = v.style(ui.Style { fade_enter: true, transition: .Curve(M_FAST) })
+                    let big = v.style(ui.Style { scale: z, anchor_x: ax, anchor_y: ay })
+                    v.stack("clip", ui.Box { style: clip, ..fixed(w, h) }) { mut v =>
+                        v.stack("pic:${m.s("id")}:$page", ui.Box { style: fade, ..fixed(w, h) }) { mut v =>
+                            v.stack("big", ui.Box { style: big, ..fixed(w, h) }) { mut v => fitted(mut v, "f", w, h, im.0, im.1, im.2) }
+                        }
+                    }
+                    v.on_input() { move e => match e.kind {
+                        .Wheel { dx: _, dy, precise: _ } => .Send(act("galAt", "${if dy < 0.0 { 1.12f32 } else { 0.9f32 }} ${e.x} ${e.y}"))
+                        .Down { button, clicks } => if button is .Left && clicks == 2 { .Send(act("galDouble")) } else { .Pass }
+                        _ => .Pass
+                    } }
+                    v.on_drag() { e => match e.kind { .Start => .Some(act("galGrab")), .Move => .Some(act("galDrag", "${e.dx} ${e.dy}")), _ => .None } }
+                }
+                if bad || shown is .None && (!ready || !video) {
+                    let part = number_of(s.var("gal:part"))
+                    v.col("wait", ui.Box { align: .Center, justify: .Center, gap: 10.0, ..fixed(w, h) }) { mut v =>
+                        say(s, mut v, mut p, "t", if bad
+                            && pdf { "Unable to load PDF. Download the file to view." } else if bad { "Couldn’t open this attachment." } else if url.is_empty()
+                            && part > 0.0 { "Downloading ${std.f32.round(part * 100.0).to_i64()}%" } else { "Loading…" }, 13.0, REGULAR, WHITE)
+                        if bad {
+                            button(s, mut v, mut p, "b", if pdf { "Download" } else { "Try Again" }, ButtonLook {},
+                                if pdf { act("saveMedia", s.var("gallery")) } else { act("galRetry") })
+                        }
+                    }
+                }
+            }
+            let left: f32 = if narrow { 7.0 } else { 13.0 }
+            v.row("bar", ui.Box { w: .Fixed(p.w), h: .Fixed(54.0), gap, pad: ui.Insets { left, right: 10.0, top: 10.0 } }) { mut v =>
+                if album { icon_button(s, mut v, mut p, "back", "layout-grid", IconLook { hint: "Back to gallery", ..bar }, act("galClose")) }
+                icon_button(s, mut v, mut p, "a", "chevron-left", IconLook { hint: "Previous Attachment (←)", off: near.s("previous").is_empty(), ..bar },
+                    act("galStep", "previous"))
+                icon_button(s, mut v, mut p, "b", "chevron-right", IconLook { hint: "Next Attachment (→)", off: near.s("next").is_empty(), ..bar },
+                    act("galStep", "next"))
+                let n: f32 = 6.0 + (if can_react { 1.0 } else { 0.0 }) + (if can_reply { 1.0 } else { 0.0 }) + (if video
+                    || narrow { 0.0 } else { 2.0 }) + (if !video && !pdf && ready
+                    && !narrow { 1.0 } else { 0.0 }) + (if album { 2.0 } else { 0.0 }) + (if gone { 1.0 } else { 0.0 })
+                let room = p.w - left - 10.0 - 2.0 * (side + 4.0) - n * (side + gap) - 2.0 * (1.0 + gap) - 22.0
+                v.col("who", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets { left: 6.0 } }) { mut v => if room >= 50.0 {
+                    say_own(s, mut v, mut p, "a", if album && r.b("group") { "${m.s("name")} · ${r.s("title")}" } else { m.s("name") }, 13.0, SEMIBOLD,
+                        WHITE, room)
+                    say_own(s, mut v, mut p, "b", "${s.clock().when(m.i("time"))}   ${m.s("fileName")}", 11.0, REGULAR, hex(0xbcbcbd), room)
+                } }
+                if !video && !narrow {
+                    icon_button(s, mut v, mut p, "c", "minus", IconLook { hint: "Zoom Out", off: zoom <= 1.0, ..bar }, act("galZoom", "0.8"))
+                    icon_button(s, mut v, mut p, "d", "plus", IconLook { hint: "Zoom In", off: zoom >= 8.0, ..bar }, act("galZoom", "1.25"))
+                    if !pdf && ready { icon_button(s, mut v, mut p, "e", "copy", IconLook { hint: "Copy Image", ..bar }, act("galCopy")) }
+                }
+                if video {
+                    icon_button(s, mut v, mut p, "f", if s.on("gal:full") { "minimize" } else { "maximize" }, IconLook { hint: "Fullscreen (F)", ..bar },
+                        act("galFull"))
+                }
+                else { icon_button(s, mut v, mut p, "g", "rotate-ccw", IconLook { hint: "Rotate (R)", ..bar }, act("galTurn")) }
+                icon_button(s, mut v, mut p, "h", "download", IconLook { hint: "Download (D)", ..bar }, act("saveMedia", s.var("gallery")))
+                v.row("l1", ui.Box { w: .Fixed(1.0), h: .Fixed(side), align: .Center }) { mut v => bar_line(mut v, "r") }
+                if can_react { menu_button(s, mut v, mut p, "i", "smile-plus", IconLook { hint: "React", ..bar }, "galReact") }
+                if can_reply { icon_button(s, mut v, mut p, "j", "reply", IconLook { hint: "Reply", ..bar }, act("galReply")) }
+                if album { icon_button(s, mut v, mut p, "go", "message-square", IconLook { hint: "Go to Message", ..bar }, act("galView")) }
+                icon_button(s, mut v, mut p, "k", "forward", IconLook { hint: "Forward", ..bar }, act("galForward"))
+                if gone { icon_button(s, mut v, mut p, "del", "trash", IconLook { hint: "Delete", ..bar }, act("albumDeleteOne", m.raw)) }
+                menu_button(s, mut v, mut p, "m", "ellipsis", IconLook { hint: "More", ..bar }, "galMenu")
+                v.row("l2", ui.Box { w: .Fixed(1.0), h: .Fixed(side), align: .Center }) { mut v => bar_line(mut v, "r") }
+                icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Close", ..bar }, act("galClose"))
+            }
+            v.col("foot", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), justify: .End, align: .Center, gap: 6.0, pad: ui.Insets { bottom: 9.0 } }) { mut v =>
+                if pages > 0 && !bad { v.row("pages", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 7.0, align: .Center }) { mut v =>
+                    icon_button(s, mut v, mut p, "a", "chevron-left", IconLook { hint: "Previous Page (↑)", off: page <= 0, ..bar }, act("galPage", "-1"))
+                    say(s, mut v, mut p, "t", "${page + 1} / $pages", 13.0, REGULAR, WHITE)
+                    icon_button(s, mut v, mut p, "b", "chevron-right", IconLook { hint: "Next Page (↓)", off: page + 1 >= pages, ..bar }, act("galPage", "1"))
+                } }
+                if !m.s("caption").is_empty() { say_own(s, mut v, mut p, "c", flat(m.s("caption")), 13.0, REGULAR, WHITE, p.w - 24.0) }
+                let marks = m.list("reactions")
+                if !marks.is_empty() {
+                    v.row("marks", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 5.0 }) { mut v => for i in 0..min(marks.len(), ((p.w - 24.0) / 60.0).to_u64()) {
+                        let e = marks[i]
+                        let st = v.style(ui.Style { radius: 14.0, bg: .Some(if e.b("mine") { p.look.blue } else { hex(0x414247) }),
+                            transition: .Curve(M_QUICK) })
+                        v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), style: st, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                            if can_react { v.on_click(act("galMark", e.s("emoji"))) }
+                            if e.s("emoji").starts_with("mxc:") {
+                                emoji_image(s, mut v, mut p, "i", e.s("emoji"), 17.0)
+                            } else {
+                                say_own(s, mut v, mut p, "t", e.s("emoji"), 13.0, REGULAR, WHITE)
+                            }
+                            if e.i("count") > 1 { say(s, mut v, mut p, "n", "${e.i("count")}", 13.0, REGULAR, WHITE) }
+                        }
+                    } }
+                }
+                if album { film_strip(s, mut v, mut p, p.w) }
+            }
+        }
+        context(mut v, p.roll, "galMenu", "")
+    }
+    p.look = kept
+}
+/// A video with its controls.
+priv fn film(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, h: f32) {
+    let e = s.json("play:$FILM")
+    let long = max(1, e.i("dur"))
+    v.stack("film", fixed(w, h - 48.0)) { mut v =>
+        v.on_click(.Tell { target: "media", name: "toggle", args: q(FILM) })
+        film_picture(s, mut v, p.win, w, h - 48.0)
+    }
+    place(mut v, "ctl", 0.0, h - 44.0, w, 44.0) { mut v =>
+        let st = v.style(ui.Style { radius: 14.0, bg: .Some(hex(0, 0.145)) })
+        v.row("c", ui.Box { style: st, align: .Center, gap: 6.0, ..fixed(w, 44.0) }) { mut v =>
+            play_button(s, mut v, mut p, "go", e, FILM, IconLook { ink: WHITE })
+            let used = line_w(s, mut v, mut p, "t", "${duration(e.i("pos"))} / ${duration(e.i("dur"))}", 13.0, REGULAR, WHITE)
+            v.space()
+            slider(mut v, "s", max(30.0, w - 32.0 - used - 32.0 - 40.0 - 40.0 - (if s.on("gallery") { 38.0 } else { 0.0 })), 24.0,
+                e.i("pos").to_f32() / long.to_f32(), WHITE, "seek", "$FILM $long")
+            v.space()
+            mute_button(s, mut v, mut p, e)
+            button(s, mut v, mut p, "rate", "${rate_text(e.f("rate"))}×",
+                ButtonLook { size: 12.0, pad: 4.0, w: 38.0, h: 28.0, ink: WHITE, fill: hex(0xffffff, 0.1) }, .Tick)
+            opens(mut v, p.roll, "filmSpeed", "")
+            if s.on("gallery") { icon_button(s, mut v, mut p, "pip", "picture-in-picture-2", IconLook { ink: WHITE, hint: "Open in PiP" }, act("pip")) }
+        }
+    }
+}
+/// The key a picture is kept under in the window being drawn.
+priv fn picture_bad(s: State, p: Pen, name: str) -> bool {
+    let key = picture_key(p.win, name)
+    match s.pics.get_view(key) { .Some(pic) => pic.bad, .None => false }
+}
+
+// Attachments that can be opened once, or only a few times.
+
+priv fn limit_kind(s: State) -> str { let m = s.json("lim:msg"); m.get("limit").s("kind") }
+priv fn limited_open(mut s: State, a: str) needs { Wire } {
+    if s.on("limited") || s.on("lim:token") { return }
+    let (room, id) = split_two(a)
+    let m = s.link.chat("message", "${q(room)},${q(id)}")
+    if m.get("limit").s("kind") == "audio" && !s.link.ask("media", "hasOutput").yes() {
+        toast(mut s, "Connect an audio output before opening this voice message.")
+        return
+    }
+    let token = s.link.chat("openLimited", "${q(room)},${q(id)}").text()
+    if token.is_empty() { return }
+    s.set("limited", a)
+    s.set("lim:token", token)
+    s.set("lim:msg", m.raw)
+    s.set("lim:win", or(s.here, "main"))
+    s.pop_win = s.here.clone()
+    s.want_focus = "root:${s.here}"
+}
+priv fn limited_close(mut s: State, reason: str) needs { Wire } {
+    let token = s.var("lim:token")
+    if token.is_empty() { return }
+    film_stop(mut s)
+    s.set("limited", "")
+    s.trim_pics = true
+    form_clear(mut s, "lim")
+    s.link.tell("chat", "closeLimited", q(token))
+    if !reason.is_empty() { toast(mut s, reason) }
+    s.want_focus = field_of(active_talk(s))
+}
+priv fn limited_view(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("limited") || s.var("lim:win") != or(p.win, "main") { return }
+    let kept = p.look
+    p.look = look(true, s.pref().s("accent"), "")
+    let m = s.json("lim:msg")
+    let limit = m.get("limit")
+    let kind = limit.s("kind")
+    let photo = kind == "image"
+    let seen = s.on("lim:seen")
+    let uri = s.var("lim:uri")
+    let w = p.w - 28.0
+    let h = p.h - 108.0
+    let shown: Option<(ui.ImageId, f32, f32)> = .None
+    if photo && !uri.is_empty() {
+        let side = min(3200, max(1080, px(s, max(w, h))))
+        let name = "lim|${s.var("lim:token")}|$side|$uri"
+        shown = picture(s, mut p, name, "\"file\":${q(uri)},\"w\":$side,\"h\":$side")
+        p.once = if picture_bad(s, p, name) { "bad" } else if shown is .Some(_) { "ready" } else { "" }
+    }
+    veil_lift(mut v, mut p, "limited", hex(0x101114), 0.0, .Tick) { mut v, mut p =>
+        v.stack("all", fixed(p.w, p.h)) { mut v =>
+            v.row("who", ui.Box { w: .Fixed(p.w), h: .Fixed(47.0), gap: 10.0, pad: ui.Insets { left: 22.0, top: 15.0 } }) { mut v =>
+                avatar(s, mut v, mut p, "a", Face { label: m.s("name"), url: m.s("avatar"), size: 32.0 })
+                v.col("t", ui.Box { w: .Hug, gap: 1.0 }) { mut v =>
+                    say_own(s, mut v, mut p, "a", m.s("name"), 14.0, SEMIBOLD, WHITE, p.w - 140.0)
+                    say(s, mut v, mut p, "b", s.clock().when(m.i("time")), 12.0, REGULAR, hex(0xbec1c8))
+                }
+            }
+            place(mut v, "area", 14.0, 60.0, w, h) { mut v =>
+                v.stack("a", fixed(w, h)) { mut v =>
+                    if seen { v.on_click(act("limClose")) }
+                    if !seen { v.col("wait", centred(w, h)) { mut v => spinner(s, mut v, mut p, "s", 30.0, WHITE) } }
+                    else if photo { if shown is .Some(im) { fitted(mut v, "f", w, h, im.0, im.1, im.2) } }
+                    else if kind == "audio" {
+                        let e = s.json("play:$FILM")
+                        v.col("sound", ui.Box { align: .Center, justify: .Center, gap: 12.0, ..fixed(w, h) }) { mut v =>
+                            glyph(mut v, "g", "audio-lines", 52.0, WHITE)
+                            say(s, mut v, mut p, "t", "${duration(e.i("pos"))} / ${duration(e.i("dur"))}", 13.0, REGULAR, WHITE)
+                        }
+                    } else { film_picture(s, mut v, p.win, w, h) }
+                }
+            }
+            let ms = s.num("lim:long")
+            if seen && ms > 0 {
+                let since = s.num("lim:since", s.now)
+                let left = clamp(1.0 - (s.now - since).to_f32() / ms.to_f32(), 0.0, 1.0)
+                p.moving = true
+                fill(mut v, "b1", 18.0, p.h - 40.0, p.w - 36.0, 3.0, ui.Style { radius: 2.0, bg: .Some(hex(0xffffff, 0.21)) })
+                fill(mut v, "b2", 18.0, p.h - 40.0, (p.w - 36.0) * left, 3.0, ui.Style { radius: 2.0, bg: .Some(WHITE) })
+            }
+            if seen {
+                v.col("foot", ui.Box { w: .Fixed(p.w), h: .Fixed(p.h), align: .Center, justify: .End, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+                    say(s, mut v, mut p, "t", if limit.i("remaining") > 1 { "Tap to close" } else { "This attachment can only be viewed once." }, 12.0, REGULAR,
+                        hex(0xc2c5cb))
+                }
+            }
+            place(mut v, "x", p.w - 47.0, 12.0, 32.0, 32.0) { mut v =>
+                icon_button(s, mut v, mut p, "x", "x", IconLook { ink: WHITE, hint: "Close" }, act("limClose"))
+            }
+        }
+    }
+    p.look = kept
+}
+/// The photo is on hand, so the view counts from now.
+priv fn limited_sync(mut s: State, once: str) needs { Wire } {
+    if once.is_empty() || !s.on("lim:token") || s.on("lim:told") { return }
+    if once == "bad" { limited_close(mut s, "This photo couldn’t be opened."); return }
+    s.set("lim:told", "1")
+    s.link.tell("chat", "presentLimited", q(s.var("lim:token")))
+}
+
+priv fn viewer_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "gallery" => {
+            let (room, id) = split_two(a)
+            s.set("gal:k", or(b, "main"))
+            s.set("gal:win", or(s.here, "main"))
+            s.pop_win = s.here.clone()
+            let m = s.link.chat("message", "${q(room)},${q(id)}")
+            gal_show(mut s, m)
+            if !s.on("gallery") { form_clear(mut s, "gal"); return true }
+            s.want_focus = "root:${s.here}"
+        }
+        "galClose" => gal_close(mut s)
+        "galStep" => gal_step(mut s, a)
+        "galPage" => gal_page(mut s, number(a, 1))
+        "galZoom" => gal_zoom(mut s, number_of(a), -1.0, -1.0)
+        "galAt" => { let (f, at) = split_two(a); let (x, y) = split_two(at); gal_zoom(mut s, number_of(f), number_of(x), number_of(y)) }
+        "galDouble" => { let z = max(1.0, number_of(s.var("gal:zoom"))); gal_zoom(mut s, if z == 1.0 { 2.0 } else { 1.0 / z }, -1.0, -1.0) }
+        "galGrab" => { s.set("gal:gx", s.var("gal:x")); s.set("gal:gy", s.var("gal:y")) }
+        "galDrag" => {
+            let (dx, dy) = split_two(a)
+            let (w, h) = gal_room(s, s.here)
+            let z = max(1.0, number_of(s.var("gal:zoom")))
+            s.set("gal:x", "${clamp(number_of(s.var("gal:gx")) - number_of(dx), 0.0, w * (z - 1.0))}")
+            s.set("gal:y", "${clamp(number_of(s.var("gal:gy")) - number_of(dy), 0.0, h * (z - 1.0))}")
+        }
+        "galTurn" => if gal_msg(s).s("kind") != "video" {
+            let t = s.num("gal:turn")
+            s.set("gal:turn", "${(t + 270) % 360}")
+            s.set("gal:zoom", "")
+            s.set("gal:x", "")
+            s.set("gal:y", "")
+        }
+        "galFull" => { s.set("gal:full", if s.on("gal:full") { "" } else { "1" }); s.set("fullDue", "1") }
+        "galRetry" => {
+            let m = gal_msg(s)
+            let bad: Vec<str> = [k.clone() for k in s.pics.keys_view() if spot(k, "v|") is .Some(_) && s.pics.get_view(k) is .Some(pic) && pic.bad]
+            for k in bad { let _ = s.pics.remove(k) }
+            gal_show(mut s, m)
+        }
+        "galCopy" => {
+            let m = gal_msg(s)
+            if !is_pdf(m) && m.s("kind") != "video" && s.on("gal:url") { s.link.tell("chat", "copyImage", "${q(m.s("room"))},${q(m.s("id"))}") }
+        }
+        "galReply" => {
+            let m = gal_msg(s)
+            let k = s.var("gal:k")
+            gal_close(mut s)
+            if k == "album" { open_chat(mut s, m.s("room")); k = "main" }
+            quote_message(mut s, k, m)
+        }
+        "galForward" => { let m = gal_msg(s); gal_close(mut s); show_dialog(mut s, "forward", "{\"messages\":[${m.raw}]}") }
+        "galReact" => { let k = s.var("gal:k"); let id = gal_msg(s).s("id"); perform(mut s, "picker", "$k react $id", "") }
+        "galMark" => { let m = gal_msg(s); let k = s.var("gal:k"); react(mut s, k, m, a) }
+        "galView" => { let m = gal_msg(s); gal_close(mut s); perform(mut s, "open", m.s("room"), m.s("id")) }
+        "limited" => limited_open(mut s, a)
+        "limClose" => limited_close(mut s, "")
+        "unrooted" => if s.var("rooted") == a { s.set("rooted", "") }
+        _ => return false
+    }
+    true
+}
+priv fn viewer_menu(mut s: State, op: str, x: f32, y: f32, w: f32, h: f32) -> bool needs { Wire } {
+    if op == "galReact" { s.set("pickerAt", "$x ${y + h}"); perform(mut s, "galReact", "", ""); return true }
+    if op != "galMenu" { return false }
+    let m = gal_msg(s)
+    let pdf = is_pdf(m)
+    let at = "${q(m.s("room"))},${q(m.s("id"))}"
+    let r = room_in(s, s.var("gal:k"))
+    let real = !m.s("id").starts_with("~")
+    let all: Vec<Entry> = [item("Download", act("saveMedia", s.var("gallery")), "D", "download")]
+    if !pdf && m.s("kind") != "video" && s.on("gal:url") { all.push(item("Copy Image", act("galCopy"), "Ctrl+C", "copy")) }
+    if pdf { all.push(item("Open in PDF Viewer", tell("openFile", at), "", "external-link")) }
+    all.push(line())
+    if real && available(s, r, m, "reply") && can_post(r) { all.push(item("Reply…", act("galReply"), "", "reply")) }
+    if real && available(s, r, m, "reaction") { all.push(item("React…", act("galReact"), "", "smile-plus")) }
+    all.push(item("Forward…", act("galForward"), "", "forward"))
+    all.push(item("View in Chat", act("galView"), "", "message-square"))
+    all.push(item("Copy Message Link", act("copy", chat_link(room_of(s, m.s("room")), m.s("id"))), "", "link"))
+    show_menu(mut s, move all, x, y + h, 232.0, y)
+    true
+}
+/// Keys while a picture or video fills the window.
+priv fn viewer_key(mut s: State, name: str) needs { Wire } {
+    if !s.on("gallery") || s.pop_win != s.here || s.on("picker") || s.on("palette") { return }
+    for d in s.dialogs { if d.win == s.here { return } }
+    match name {
+        "Left" => gal_step(mut s, "previous")
+        "Right" => gal_step(mut s, "next")
+        "Up" | "PgUp" => gal_page(mut s, -1)
+        "Down" | "PgDown" => gal_page(mut s, 1)
+        "+" | "=" => gal_zoom(mut s, 1.25, -1.0, -1.0)
+        "-" => gal_zoom(mut s, 0.8, -1.0, -1.0)
+        "0" => gal_zoom(mut s, 0.01, -1.0, -1.0)
+        "Ctrl+C" => perform(mut s, "galCopy", "", "")
+        "r" => perform(mut s, "galTurn", "", "")
+        "d" => { let at = s.var("gallery"); perform(mut s, "saveMedia", at, "") }
+        "f" => perform(mut s, "galFull", "", "")
+        "Space" | " " => viewer_toggle(mut s)
+        _ => {}
+    }
+}
+/// Pauses a player when another one starts.
+priv fn quiet(mut s: State, id: str) needs { Wire } { if !id.is_empty() && s.json("play:$id").b("playing") { s.link.tell("media", "toggle", q(id)) } }
+priv fn viewer_toggle(mut s: State) needs { Wire } { if s.on("play:$FILM") { s.link.tell("media", "toggle", q(FILM)) } }
+/// Follows downloads, playback and changes to what is open. True when nobody else needs it.
+priv fn viewer_heard(mut s: State, name: str, args: Vec<J>) -> bool needs { Wire } {
+    let a = arg(args, 0)
+    let b = arg(args, 1)
+    let player_lost = name == "failed" && a.is_empty() && s.on("play:$FILM")
+    if player_lost || a == FILM && among(name, "frame loaded ended failed playback") {
+        let lim = s.on("lim:token")
+        match name {
+            "frame" => if s.on("play:$FILM") {
+                s.film.path = b.clone()
+                s.film.w = args[2].number().to_u64()
+                s.film.h = args[3].number().to_u64()
+                s.film.stop = false
+            }
+            "loaded" => if lim && !s.on("lim:told") {
+                let sound = limit_kind(s) == "audio"
+                if sound && !args[1].yes() || !sound && (!args[2].yes() || args[3].number() <= 0.0) {
+                    limited_close(mut s, "This attachment has no playable ${if sound { "audio" } else { "video" }}.")
+                }
+                else { s.set("lim:told", "1"); s.link.tell("chat", "presentLimited", q(s.var("lim:token"))) }
+            }
+            "ended" => if lim {
+                limited_close(mut s, "")
+            } else if s.on("play:$FILM") {
+                let e = s.json("play:$FILM")
+                s.set("play:$FILM", "{\"id\":\"film\",\"playing\":false,\"pos\":${e.i("dur")},\"dur\":${e.i("dur")},\"rate\":1}")
+            }
+            "failed" => if lim {
+                limited_close(mut s, "This attachment couldn’t be played.")
+            } else if s.on("pip") {
+                shut(mut s, "pip")
+                toast(mut s, "This video couldn’t be played.", true)
+            } else if s.on("gallery") {
+                film_stop(mut s)
+                s.set("gal:failed", "1")
+            }
+            _ => return false
+        }
+        if player_lost { s.vars.retain() { key, _ => !key.starts_with("play:") } }
+        return true
+    }
+    if s.on("noteOpen") && (name == "roomChanged" || name == "messageRemoved") && a == note_msg(s).s("room") { note_fresh(mut s) }
+    if s.on("lim:token") {
+        if name == "limitedLoaded" && a == s.var("lim:token") {
+            s.set("lim:uri", b)
+            if limit_kind(s) != "image" { film_play(mut s, "prepare", b) }
+            return true
+        }
+        if name == "limitedViewed" && a == s.var("lim:token") {
+            s.set("lim:seen", "1")
+            s.set("lim:long", "${args[1].number().to_i64()}")
+            s.set("lim:since", "${s.now}")
+            viewer_toggle(mut s)
+            return true
+        }
+        if name == "limitedClosed" && a == s.var("lim:token") { limited_close(mut s, b); return true }
+        if name == "messageRemoved" && s.var("limited") == "$a $b" { limited_close(mut s, "") }
+    }
+    if !s.on("gallery") { return false }
+    let m = gal_msg(s)
+    if name == "mediaReady" && a == m.s("src") && !s.on("gal:url") { gal_ready(mut s, b) }
+    if name == "mediaError" && a == m.s("src") { s.set("gal:failed", "1") }
+    if name == "progress" && a == m.s("src") { let total = args[2].number(); if total > 0.0 { s.set("gal:part", "${args[1].number() / total}") } }
+    if a != m.s("room") { return false }
+    let near = s.json("gal:near")
+    if name == "messageRemoved" { if b == m.s("id") { gal_close(mut s) } else if near.s("previous") == b || near.s("next") == b { gal_near(mut s) } }
+    if name == "historyChanged" {
+        if b == m.s("id") {
+            let now = s.link.chat("message", "${q(a)},${q(b)}")
+            if !previewable(now) { gal_close(mut s) } else if now.s("src") != m.s("src") { gal_show(mut s, now) } else { s.set("gal:msg", now.raw) }
+        } else { gal_near(mut s) }
+    }
+    false
+}

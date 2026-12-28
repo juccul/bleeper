@@ -1,0 +1,339 @@
+namespace engine
+
+// Labels are private spaces on the account. Pinned chats have a shared order.
+
+const COLORS: [str; 10] = ["#0c4dff", "#007aba", "#6656eb", "#a439c9", "#ce286b", "#dc382e", "#c96206", "#00886f", "#177f43", "#36363a"]
+const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+priv fn child_of(id: str) -> V { obj().kv("via", texts([or(after(id, ":"), "beeper.com")])) }
+priv fn event_of(kind: str, content: V, key: str = "") -> V { state_event(kind, key, content) }
+
+priv fn outside_hours(hours: V, time: i64) -> bool needs { std.sys.Host } {
+    if hours.b("is_paused") || !hours.is("away_mute", 'b') { return false }
+    // The label's wall clock, so that daylight saving doesn't shift it.
+    let at = time_in(hours.s("timezone_id"), time) ?? return false
+    let today = WEEKDAYS[at.weekday.to_u64()]
+    let yesterday = WEEKDAYS[((at.weekday + 6) % 7).to_u64()]
+    let spans = hours.list("schedules")
+    if spans.is_empty() { return false }
+    for s in spans {
+        let from = s.ior("start_minute", -1)
+        let to = s.ior("end_minute", -1)
+        let days = s.get("days")
+        if from < 0 || from >= 1440 || to < 0 || to >= 1440 || days.is_empty() { return false }
+        if from < to { if days.holds(today) && at.minute >= from && at.minute < to { return false } }
+        else if days.holds(today) && at.minute >= from || days.holds(yesterday) && at.minute < to { return false }
+    }
+    true
+}
+pub fn Eng.update_labels(mut e: Eng) needs { All } {
+    e.s.labels_dirty = false
+    let time = now()
+    e.s.next_label = 0
+    let list: Vec<V> = []
+    let members: Map<str, Vec<str>> = Map.new()
+    // Labels from before they were synced stay private until they are moved.
+    for l in e.h.value("labels").list("items") { if l.s("id").starts_with("~") { list.push(l.clone()) } }
+    let ids = e.s.label_rooms.keys()
+    for id in ids {
+        let m = e.meta(id)
+        if !m.b("label") || !m.b("space") || m.b("invited") { continue }
+        let color = m.ior("colorIndex", -1)
+        list.push(obj().ks("id", id).ks("name", or(m.s("title"), "Label")).ks("icon", m.s("icon"))
+            .ks("color", COLORS[if color >= 0 && color < 10 { color.to_u64() } else { 0 }]).ki("colorIndex", color)
+            .kb("muted", m.b("labelMuted")).ks("visibility", or(m.s("labelVisibility"), "all"))
+                .kv("hours", if m.is("hours", 'o') { m.get("hours") } else { obj() }).ki("until", m.i("labelUntil")).kv("rooms", texts(m.strs("children"))))
+        for room in m.strs("children") { let of = members.get_cloned(room) ?? []; of.push(id.clone()); members.insert(room.clone(), move of) }
+    }
+    for i in 0..list.len() {
+        let l = list[i].clone()
+        let hours = l.get("hours")
+        let snoozed = l.i("until") > time
+        if snoozed { e.next_label(l.i("until")) }
+        if !hours.b("is_paused") && !hours.list("schedules").is_empty() { e.next_label((time / 60000 + 1) * 60000) }
+        let away = outside_hours(hours, time)
+        let shown = or(l.s("visibility"), if l.b("exclude") { "none" } else { "all" })
+        l.sets("visibility", shown); l.setb("away", away); l.setb("snoozed", snoozed)
+        l.setb("effectiveMute", snoozed || if away { hours.b("away_mute") } else { l.b("muted") })
+        l.sets("effectiveVisibility", if snoozed { "none" } else if away { hours.s("away_inbox_visibility") } else { shown })
+        list[i] = move l
+    }
+    list.sort_by() { a, b => let c = low(a.s("name")).cmp(low(b.s("name"))); if c is .Equal { a.s("id").cmp(b.s("id")) } else { c } }
+    let next = list_of(move list)
+    let moved = members.len() != e.s.label_of.len()
+    if !moved { for k in members.keys() { if (e.s.label_of.get_cloned(k) ?? []) != (members.get_cloned(k) ?? []) { moved = true } } }
+    if next.same(e.s.labels) && !moved { return }
+    for k in e.s.label_of.keys() { e.dirty(k) }
+    for k in members.keys() { e.dirty(k) }
+    for id in e.s.rooms.keys() { if !e.mv(id, "labels").is_empty() { e.dirty(id) } }
+    e.s.label_of = move members
+    e.s.labels = move next
+    e.spaces_changed()
+}
+priv fn Eng.next_label(mut e: Eng, due: i64) { if e.s.next_label == 0 || due < e.s.next_label { e.s.next_label = due } }
+
+pub fn Eng.label_action(mut e: Eng, op: str, room: str, data: V) needs { All } {
+    let id = data.s("id")
+    let name = data.s("name").trim().clone()
+    let hours = data.get("hours")
+    let timed = !hours.list("schedules").is_empty()
+    if timed && !valid_zone(hours.s("timezone_id")) { e.error("Choose a valid time zone."); return }
+    if id.starts_with("~") && op != "create" {
+        let kept: Vec<V> = []
+        for l in e.h.value("labels").list("items") {
+            if l.s("id") != id { kept.push(l.clone()); continue }
+            match op {
+                "edit" => kept.push(data.clone())
+                "snooze" => kept.push(l.clone().kv("until", data.get("until")))
+                "remove" => {}
+                "assign" => kept.push(l.clone())
+                _ => return
+            }
+        }
+        if op == "remove" || op == "assign" {
+            for r in e.s.rooms.keys() {
+                if op == "assign" && r != room { continue }
+                let had = e.mv(r, "labels").texts()
+                let next: Vec<str> = [x.clone() for x in had if x != id]
+                if next.len() == had.len() { if op != "assign" { continue }; next.push(id.clone()) }
+                e.mark(r, "labels", texts(next))
+            }
+        }
+        e.h.put("labels", obj().kv("items", list_of(move kept)))
+        e.update_labels()
+        return
+    }
+    if !e.s.connected { e.error("Reconnect to update labels."); return }
+    if op != "create" && !e.s.label_rooms.contains(id) { e.error("This label is no longer available."); return }
+    match op {
+        "assign" => {
+            if !e.known(room) || e.mb(room, "space") { return }
+            let gone = e.mv(id, "children").holds(room)
+            e.write_label(id, event_of("m.space.child", if gone { obj() } else { child_of(room) }, room))
+            return
+        }
+        "remove" => { e.call("leaveRoom", [txt(id)], job("labels.left").ks("id", id)); return }
+        "snooze" => {
+            let until = data.i("until")
+            e.write_label(id, event_of("com.beeper.label.snoozed", if until > now() { obj().ki("snoozed_until_ms", until) } else { obj() }))
+            return
+        }
+        _ => {}
+    }
+    let create = op == "create"
+    if name.is_empty() || !create && op != "edit" { return }
+    let old = if create { obj() } else { e.meta(id) }
+    let changes: Vec<V> = []
+    let color: i64 = 0
+    for i in 0..10 { if COLORS[i] == data.s("color") { color = i.to_i64() } }
+    if create || name != old.s("title") { changes.push(event_of("m.room.name", obj().ks("name", name))) }
+    if create || old.s("icon") != data.s("icon") { changes.push(event_of("com.beeper.label.icon", obj().ks("icon", data.s("icon")))) }
+    if create || old.ior("colorIndex", -1) != color { changes.push(event_of("com.beeper.label.color", obj().ki("color_index", color))) }
+    if old.b("labelMuted") != data.b("muted") { changes.push(event_of("com.beeper.muted", obj().kb("muted", data.b("muted")))) }
+    if or(old.s("labelVisibility"), "all") != data.s("visibility") {
+        changes.push(event_of("com.beeper.label.inbox_visibility", obj().ks("visibility", data.s("visibility"))))
+    }
+    let next = if timed { hours.clone() } else { obj() }
+    if !(if old.is("hours", 'o') { old.get("hours") } else { obj() }).same(next) { changes.push(event_of("com.beeper.label.active_hours", next)) }
+    let rooms = data.strs("rooms")
+    if !create {
+        if data.b("manageRooms") {
+            let had = old.strs("children")
+            for r in had { if !among(rooms, r) && e.known(r) { changes.push(event_of("m.space.child", obj(), r)) } }
+            for r in rooms { if !among(had, r) && e.known(r) && !e.mb(r, "space") { changes.push(event_of("m.space.child", child_of(r), r)) } }
+        }
+        for c in changes { e.write_label(id, c) }
+        return
+    }
+    let done: Vec<str> = []
+    for r in rooms { if e.known(r) && !e.mb(r, "space") && !among(done, r) { done.push(r.clone()); changes.push(event_of("m.space.child", child_of(r), r)) } }
+    let first = list_of(move changes)
+    let request = obj().kv("creation_content", obj().ks("type", "m.space").kb("com.beeper.label", true)).kv("initial_state", first.clone())
+        .ks("preset", "private_chat").ks("visibility", "private")
+    e.call("createRoom", [txt(request.raw())], job("labels.created").kv("state", first))
+}
+priv fn Eng.write_label(mut e: Eng, id: str, event: V) needs { All } {
+    e.set_state(id, event.s("type"), event.s("state_key"), event.get("content"), job("labels.wrote").ks("id", id).kv("event", event.clone()))
+}
+priv fn Eng.apply_label(mut e: Eng, id: str, events: Vec<V>) needs { All } {
+    let m = e.meta(id)
+    m.setb("space", true)
+    m.setb("label", true)
+    for x in events { e.parse_state(id, mut m, x) }
+    e.set_room(id, m)
+}
+pub fn Eng.labels_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let id = j.s("id")
+    match after(j.s("do"), ".") {
+        "wrote" => if !why.is_empty() {
+            e.error("Couldn’t update this label. $why")
+        } else if e.s.label_rooms.contains(id) {
+            e.apply_label(id, [j.get("event")])
+        }
+        "left" => {
+            if !why.is_empty() { e.error(why); return }
+            if e.known(id) { e.forget(id) }
+            e.call("forgetRoom", [txt(id)], quiet())
+        }
+        "created" => {
+            let room = made_room(v)
+            if !why.is_empty() || !room.starts_with("!") { e.error(or(why, "Couldn’t create the label.")); return }
+            e.apply_label(room, j.list("state"))
+            e.notice("Label created")
+        }
+        "pins" => {
+            e.s.saving_pins = false
+            let sent = j.strs("order")
+            if why.is_empty() {
+                e.s.globals.set("pinOrder", texts(sent))
+                e.save_globals()
+            } else if e.s.pin_order == sent {
+                e.index_pins(e.s.globals.strs("pinOrder"))
+                e.error("Couldn’t save the order of pinned chats. $why")
+                return
+            }
+            if e.s.pin_order != sent { e.save_pins() }
+        }
+        _ => {}
+    }
+}
+pub fn Eng.save_globals(mut e: Eng) needs { All } { let g = e.s.globals.clone(); e.h.put("globals", g) }
+
+pub fn Eng.index_pins(mut e: Eng, order: Vec<str>) needs { All } {
+    if e.s.pin_order == order { return }
+    let old = std.mem.replace(mut e.s.pin_ranks, Map.new())
+    e.s.pin_order = []
+    for id in order {
+        if id.is_empty() || e.s.pin_ranks.contains(id) { continue }
+        let at = e.s.pin_order.len().to_i64()
+        e.s.pin_ranks.insert(id.clone(), at)
+        e.s.pin_order.push(id.clone())
+        if (old.get_cloned(id) ?? -1) != at && e.known(id) { e.dirty(id) }
+    }
+    for k in old.keys() { if !e.s.pin_ranks.contains(k) && e.known(k) { e.dirty(k) } }
+}
+pub fn Eng.all_pins(e: Eng) -> Vec<str> {
+    // Older clients can pin a chat without giving it a place.
+    let extra: Vec<Weighed> = []
+    for id in e.s.rooms.keys() {
+        if !e.mb(id, "pinned") || e.s.pin_ranks.contains(id) { continue }
+        let at = e.mi(id, "pinStamp")
+        if at == 0 { at = e.last_of(id).i("time") }
+        extra.push(Weighed { id: id.clone(), w: at })
+    }
+    extra.sort_by() { a, b => if a.w == b.w { b.id.cmp(a.id) } else { a.w.cmp(b.w) } }
+    let out = e.s.pin_order.clone()
+    for x in extra { out.push(x.id.clone()) }
+    out
+}
+pub fn Eng.move_pin(mut e: Eng, data: V) needs { All } {
+    let from = data.strs("original")
+    let to = data.strs("ordered")
+    if from.len() < 2 || from.len() != to.len() { return }
+    e.look()
+    let shown = if e.on("regularPins") { e.s.inbox.ids.clone() } else { e.s.pinned.ids.clone() }
+    let seen: Vec<str> = []
+    for id in shown { if !e.rb(id, "pinned") { break }; seen.push(id.clone()) }
+    if seen != from { e.error("Pinned chats changed. Drag the chat again."); return }
+    let distinct: Vec<str> = []
+    for id in to { if !among(from, id) { return }; insert_text(mut distinct, id) }
+    if distinct.len() != to.len() { return }
+    let order = e.all_pins()
+    let at: u64 = 0
+    for i in 0..order.len() { if among(from, order[i]) { order[i] = to[at].clone(); at += 1 } }
+    if at != from.len() { return }
+    e.index_pins(order)
+    e.save_pins()
+}
+pub fn Eng.save_pins(mut e: Eng) needs { All } {
+    if e.s.saving_pins || !e.h.is_open() { return }
+    let sent = texts(e.s.pin_order)
+    if e.s.globals.get("pinOrder").same(sent) { return }
+    e.s.saving_pins = true
+    e.account_data("", "com.beeper.favourites_order", obj().kv("Inbox", sent.clone()), job("labels.pins").kv("order", sent.clone()))
+}
+// Which chats the inbox leaves out, chosen per account or per server.
+
+/// A name inside a rule's key, the way Beeper writes it.
+priv fn rule_part(s: str) -> str { percent(s, "-~") }
+priv fn digits(s: str) -> bool { if s.is_empty() { return false }; for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }; true }
+/// Older keys name only the bridge, some with several spellings.
+priv fn old_rule_key(key: str) -> str {
+    let bridge = before(key, ".")
+    let rest = after(key, ".")
+    if rest.is_empty() || !key.contains(".") { return key.clone() }
+    if bridge == "discord" || bridge == "discordgo" { return if digits(rest) { "discordgo.*$rest" } else { "discordgo.$rest" } }
+    if bridge == "slackgo" { return "slackgo.${before(rest, "-")}" }
+    key.clone()
+}
+priv fn openness(rule: str) -> i64 { match rule { "none" => 0, "dmOnly" => 1, _ => 2 } }
+/// Gives every key one spelling. The most open rule wins when two meet.
+pub fn Eng.read_rules(mut e: Eng) { let all = e.s.globals.get("listRules"); e.s.list_rules = rules_in(all) }
+priv fn rules_in(all: V) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for k in all.keys {
+        let rule = all.s(k)
+        let key = if k.starts_with("v2:") { k.clone() } else { old_rule_key(k) }
+        if out.get_view(key) is .Some(had) { if openness(had) >= openness(rule) { continue } }
+        out.insert(move key, move rule)
+    }
+    out
+}
+/// Two people or a group without a server, which counts as a direct chat.
+pub fn group_dm(m: V) -> bool {
+    let b = m.get("bridge")
+    b.s("com.beeper.room_type.v2") == "group_dm" || b.s("com.beeper.room_type") == "group_dm"
+}
+/// The name of the bridge a chat belongs to. Older chats only tell its bot.
+pub fn bridge_name(b: V) -> str {
+    let name = or(b.s("com.beeper.bridge_name"), b.s("bridge_id"))
+    if !name.is_empty() { return name }
+    let bot = before(b.s("bridgebot"), ":")
+    if bot.starts_with("@") && bot.ends_with("bot") { chop(skip_start(bot, 1), 3) } else { "" }
+}
+/// "all", "dmOnly" or "none".
+pub fn list_rule(rules: Map<str, str>, m: V) -> str {
+    let b = m.get("bridge")
+    let bridge = bridge_name(b)
+    if bridge.is_empty() { return "all" }
+    let protocol = b.s2("protocol", "id")
+    let person = b.s2("channel", "fi.mau.receiver")
+    let server = b.s2("network", "id")
+    let slack = protocol == "slackgo"
+    let account = "v2:cloud:${rule_part(bridge)}:${rule_part(person)}"
+    if slack { account.push(":${rule_part(or(server, before(person, "-")))}") }
+    let old = if slack { old_rule_key("$bridge.$person") } else { bridge.clone() }
+    let rule = rules.get_cloned(account) ?? (rules.get_cloned(old) ?? (rules.get_cloned(bridge) ?? (if slack
+        || protocol == "discordgo" { "dmOnly" } else { "all" })))
+    if server.is_empty() || slack { return rule }
+    let place = if protocol == "discordgo" && digits(server) { "*$server" } else { server.clone() }
+    rules.get_cloned("$account:${rule_part(place)}") ?? (rules.get_cloned(old_rule_key("$bridge.$server")) ?? rule)
+}
+
+test "labels are quiet outside their hours" {
+    provide { std.sys.Host } {
+        let hours = obj().kb("away_mute", true).ks("timezone_id", "Europe/Brussels")
+            .kv("schedules", list_of([obj().ki("start_minute", 540).ki("end_minute", 1020).kv("days", texts(["wednesday"]))]))
+        // Wednesday 1 July 2026, 14:00 and 20:00 in Brussels.
+        assert !outside_hours(hours, 1782907200000) && outside_hours(hours, 1782928800000)
+    }
+}
+
+priv fn chat_on(bridge: str, protocol: str, server: str) -> V {
+    obj().kv("bridge", parse("{\"com.beeper.bridge_name\":\"$bridge\",\"protocol\":{\"id\":\"$protocol\"},\"channel\":{\"fi.mau.receiver\":\"7\"},\"network\":{\"id\":\"$server\"}}"))
+}
+test "account rules decide what the inbox shows" {
+    let rules = rules_in(parse("{\"whatsapp\":\"none\",\"discord.42\":\"none\",\"discordgo.*42\":\"all\",\"v2:cloud:telegram:7:-ab\":\"none\",\"v2:cloud:telegram:7:a%2Eb\":\"dmOnly\"}"))
+    assert list_rule(rules, chat_on("whatsapp", "whatsapp", "")) == "none"
+    assert list_rule(rules, chat_on("telegram", "telegram", "")) == "all"
+    assert list_rule(rules, chat_on("telegram", "telegram", "a.b")) == "dmOnly"
+    assert list_rule(rules, chat_on("discordgo", "discordgo", "42")) == "all"
+    assert list_rule(rules, chat_on("discordgo", "discordgo", "43")) == "dmOnly"
+    assert bridge_name(parse("{\"bridgebot\":\"@whatsappbot:beeper.local\"}")) == "whatsapp"
+}
+test "bridge bots are not people" {
+    for id in ["@whatsappbot:beeper.local", "@discordgobot:beeper.local", "@_bridgebot:local.localhost"] { assert is_bot(id) == true }
+    for id in ["@whatsapp_31bot:beeper.local", "@bot:beeper.local", "@abbot:beeper.com", "@ann:beeper.local"] { assert is_bot(id) == false }
+    assert names_of(["Ann Lee", "Ben", "Cleo", "Dan"], 7) == "Ann, Ben, Cleo & 4 others"
+    assert names_of(["Ann Lee", "Ben"], 2) == "Ann & Ben"
+    assert names_of(["Ann Lee"], 1) == "Ann Lee"
+}

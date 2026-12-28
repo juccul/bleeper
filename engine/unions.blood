@@ -1,0 +1,250 @@
+namespace engine
+
+// Merged chats: one row for a person's chats on several networks.
+
+priv fn state_event(kind: str, key: str, content: V) -> V { obj().ks("type", kind).ks("state_key", key).kv("content", content.clone()) }
+
+pub fn Eng.merge_limit(e: Eng) -> i64 {
+    let limit = e.s.person.get("maxMergeChats")
+    for k in ["*", "appType:desktop"] {
+        let f = e.s.globals.get("features").get2(k, "max-merge-chats")
+        if f.kind == 'i' || f.kind == 'f' || f.kind == 's' { limit = move f }
+    }
+    let n = if limit.kind == 's' { if is_int(limit.t) { to_int(limit.t) } else { return 1 } } else if limit.kind == 'z' { return 1 } else { limit.int() }
+    if n >= -1 { n } else { 1 }
+}
+pub fn Eng.restore_unions(mut e: Eng) {
+    e.s.union_rooms.clear()
+    for id in e.s.rooms.keys() { if e.ms(id, "roomType") == "com.beeper.union" { e.s.union_rooms.insert(id.clone(), true) } }
+    e.s.merges_dirty = true
+}
+pub fn Eng.reconcile_unions(mut e: Eng) needs { All } {
+    e.s.merges_dirty = false
+    let order: Vec<Weighed> = []
+    for id in e.s.union_rooms.keys() {
+        // Never let an invitation or another user's space hide existing chats.
+        if e.ms(id, "creator") != e.h.me || e.mb(id, "invited") || e.mb(id, "hidden") { continue }
+        let at = e.mi(id, "createdAt")
+        order.push(Weighed { id: id.clone(), w: if at != 0 { at } else { std.i64.MAX } })
+    }
+    order.sort_by() { a, b => if a.w == b.w { a.id.cmp(b.id) } else { a.w.cmp(b.w) } }
+    e.s.unions = [x.id.clone() for x in order]
+    let limit = e.merge_limit()
+    let parents: Map<str, str> = Map.new()
+    let children: Map<str, Vec<str>> = Map.new()
+    for i in 0..e.s.unions.len() {
+        let id = e.s.unions[i].clone()
+        if limit >= 0 && i.to_i64() >= limit { break }
+        let current: Vec<str> = []
+        for child in e.mv(id, "children").texts() {
+            let m = e.meta(child)
+            if m.is_empty() || m.b("space") || m.b("invited") || m.b("hidden") || !m.s("mergedInto").is_empty() || !m.list("merged").is_empty()
+                    || parents.contains(child) {
+                continue
+            }
+            current.push(child.clone())
+            parents.insert(child.clone(), id.clone())
+        }
+        children.insert(id, move current)
+    }
+    for k in parents.keys() { if (e.s.union_parents.get_cloned(k) ?? "") != (parents.get_cloned(k) ?? "") { e.dirty(k) } }
+    for k in e.s.union_parents.keys() { if (e.s.union_parents.get_cloned(k) ?? "") != (parents.get_cloned(k) ?? "") { e.dirty(k) } }
+    for id in e.s.union_rooms.keys() {
+        if (e.s.union_sources.get_cloned(id) ?? []) != (children.get_cloned(id) ?? []) || e.s.union_sources.contains(id) != children.contains(id) {
+            e.dirty(id)
+        }
+    }
+    let selected = e.s.selected.clone()
+    let before_ = e.s.union_sources.get_cloned(selected) ?? []
+    e.s.union_parents = move parents
+    e.s.union_sources = move children
+    if !selected.is_empty() && e.s.union_parents.contains(selected) { let to = e.s.union_parents.get_cloned(selected) ?? ""; e.push("select", to) }
+    else if !before_.is_empty() && e.s.union_rooms.contains(selected) && (e.s.union_sources.get_cloned(selected) ?? []).is_empty() {
+        let focus = e.s.view.s("sendSource")
+        if !e.known(focus) { focus = before_[0].clone() }
+        e.push("select", if e.known(focus) { focus } else { "" })
+    }
+}
+/// Which account a message in this chat goes to.
+pub fn Eng.send_destination(mut e: Eng, id: str, event: str = "") -> str needs { All } {
+    let joined = e.s.union_rooms.contains(id)
+    if !joined && e.mv(id, "merged").is_empty() { return id.clone() }
+    if !event.is_empty() {
+        for x in e.sources(id) { if e.h.has(x, event) { return x.clone() } }
+        return ""
+    }
+    if !joined { return id.clone() }
+    let to = e.room(id).s("sendSource")
+    if among(e.s.union_sources.get_cloned(id) ?? [], to) { to } else { "" }
+}
+pub fn Eng.merge_summary(e: Eng, mut v: V, src: Vec<str>, last: V) needs { All } {
+    let id = v.s("id")
+    let m = e.meta(id)
+    let active = e.s.union_sources.contains(id)
+    v.setb("union", true); v.set("merged", texts(src)); v.setb("activeUnion", active); v.setb("hidden", src.is_empty() || !active)
+    v.setb("direct", true); v.setb("group", false); v.setb("space", false); v.setb("mergeable", false); v.setb("readOnly", true)
+    v.sets("service", "Merged Chat")
+    if src.is_empty() { return }
+    let primary = m.s("defaultSource")
+    if !among(src, primary) { primary = src[0].clone() }
+    let recent = last.s("room")
+    let to = if among(src, recent) && (!last.b("mine") || last.i("time") + 1800000 > now()) { recent } else { primary.clone() }
+    let nets: Vec<str> = []
+    let accounts: Vec<str> = []
+    let typing: Vec<str> = []
+    let labels = v.strs("labels")
+    let encrypted = true
+    let muted = true
+    let mentions: i64 = 0
+    for x in src {
+        let c = e.room(x)
+        if c.is_empty() { continue }
+        insert_text(mut nets, c.s("network"))
+        insert_text(mut accounts, c.s("account"))
+        for l in c.strs("labels") { insert_text(mut labels, l) }
+        if !c.s("typing").is_empty() { insert_text(mut typing, c.s("typing")) }
+        if !c.b("readOnly") { v.setb("readOnly", false) }
+        if c.b("marked") { v.setb("marked", true) }
+        if c.b("bookmarked") { v.setb("bookmarked", true) }
+        if !c.b("encrypted") { encrypted = false }
+        if !c.b("muted") { muted = false }
+        mentions += c.i("mentions")
+    }
+    let base = e.room(primary)
+    let on = e.room(to)
+    v.sets("defaultSource", primary); v.sets("sendSource", to)
+    v.set("accounts", texts(accounts)); v.set("networks", texts(nets)); v.set("labels", texts(labels))
+    v.sets("typing", std.text.join(typing, ", "))
+    v.setb("encrypted", encrypted); v.setb("muted", muted || v.b("muted")); v.seti("mentions", mentions)
+    for k in ["network", "account", "access", "threadSupport", "timerOptions"] { v.set(k, on.get(k)) }
+    if m.s("title").trim().is_empty() { v.set("title", base.get("title")) }
+    if v.s("avatar").is_empty() { v.set("avatar", base.get("avatar")) }
+    if m.b("deriveNames") && !last.b("mine") { v.set("from", last.get("name")) }
+}
+pub fn Eng.can_merge(e: Eng, id: str, owner: str = "") -> bool {
+    let m = match e.s.rooms.get_view(id) { .Some(m) => m, .None => return false }
+    if m.is_empty() || id == "!updates:beeper.local" { return false }
+    for k in ["space", "hidden", "invited", "request", "note", "notebook", "readOnly", "group"] { if m.b(k) { return false } }
+    if !m.list("merged").is_empty() || !m.s("mergedInto").is_empty() { return false }
+    if !m.b("direct") && (m.i("members") != 2 || m.s("peer").is_empty()) { return false }
+    for other in e.s.unions { if other != owner && e.mv(other, "children").holds(id) { return false } }
+    true
+}
+pub fn Eng.merge_candidates(e: Eng, owner: str, query: str, chosen: Vec<str>) -> V {
+    let needle = query.trim()
+    let names: Vec<str> = []
+    for id in chosen { let name = simplified(e.room(id).s("title")); if name.contains(" ") { names.push(low(name)) } }
+    let out: Vec<V> = []
+    for id in e.s.all.ids {
+        let .Some(r) = e.s.all.rows.get_view(id) else { continue }
+        if among(chosen, id) || !e.can_merge(id, owner) { continue }
+        if !needle.is_empty() && !has_fold(r.s("title"), needle) && !has_fold(r.s("service"), needle) && !has_fold(r.s("peerName"), needle) { continue }
+        let item = obj().ks("id", id).kb("suggested", among(names, low(simplified(r.s("title"))))).ki("time", r.i("time"))
+        for k in ["title", "network", "service", "account", "avatar"] { item.set(k, r.get(k)) }
+        out.push(move item)
+    }
+    out.sort_by() { a, b => if a.b("suggested") != b.b("suggested") { if a.b("suggested") { .Less } else { .Greater } } else { b.i("time").cmp(a.i("time")) } }
+    if out.len() > 200 { out.truncate(200) }
+    list_of(move out)
+}
+priv fn Eng.merged(mut e: Eng, room: str, issue: str) needs { All } { e.chat("mergeFinished", [txt(room), txt(issue)]) }
+pub fn Eng.union_state(mut e: Eng, id: str, event: V, move done: V) needs { All } {
+    let body = event.clone().ks("room_id", id)
+    e.call("putStateEventToMatrixDirectly", [txt(body.raw())], move done)
+}
+priv fn Eng.update_union(mut e: Eng, id: str, edit: V, changes: Vec<V>) needs { All } {
+    if !e.s.union_rooms.contains(id) {
+        e.s.changing_unions.remove(id)
+        e.merged("", "This merged chat is no longer available.")
+        return
+    }
+    if changes.is_empty() {
+        e.mark(id, "defaultSource", edit.get("primary"))
+        e.s.changing_unions.remove(id)
+        e.flush()
+        e.merged(id, "")
+        return
+    }
+    // Link additions first. If an update fails the original chats are still
+    // there, and a retry goes on from the confirmed state.
+    let rest: Vec<V> = [changes[k].clone() for k in 1..changes.len()]
+    e.union_state(id, changes[0], job("unions.updated").ks("id", id).kv("event", changes[0].clone()).kv("edit", edit.clone()).kv("rest", list_of(move rest)))
+}
+pub fn Eng.merge_chats(mut e: Eng, id: str, data: V) needs { All } {
+    if !e.s.connected { e.merged("", "Reconnect to manage merged chats."); return }
+    if e.s.changing_unions.contains(id) { return }
+    if e.s.merges_dirty { e.reconcile_unions() }
+    if !id.is_empty() && !among(e.s.unions, id) { e.merged("", "This merged chat is no longer available."); return }
+    if data.s("op") == "remove" && !id.is_empty() {
+        e.s.changing_unions.insert(id.clone(), true)
+        let src = e.s.union_sources.get_cloned(id) ?? []
+        let me = e.me()
+        e.union_state(id, state_event("m.room.member", me, obj().ks("membership", "leave")),
+            job("unions.removed").ks("id", id).ks("back", if src.is_empty() { "" } else { src[0].clone() }))
+        return
+    }
+    let edit = data.get("edit")
+    let request = data.get("room")
+    let children = edit.strs("rooms")
+    let existing = e.mv(id, "children").texts()
+    if children.len() < 2 || !among(children, edit.s("primary")) { e.merged("", "Choose at least two chats and a default account."); return }
+    for c in children {
+        if !among(existing, c) && !e.can_merge(c, id) {
+            e.merged("", "A selected chat is no longer available. Choose direct chats that aren’t already merged.")
+            return
+        }
+    }
+    if id.is_empty() {
+        if e.merge_limit() >= 0 && e.s.unions.len().to_i64() >= e.merge_limit() {
+            e.merged("", "You’ve reached the merged chat limit for this Beeper account.")
+            return
+        }
+        e.s.changing_unions.insert("", true)
+        e.call("createRoom", [txt(request.raw())], job("unions.created").kv("request", request.clone()).kv("edit", edit.clone()))
+        return
+    }
+    let changes: Vec<V> = []
+    for item in request.list("initial_state") { if item.s("type") == "m.space.child" && !among(existing, item.s("state_key")) { changes.push(item.clone()) } }
+    let title = edit.s("title").trim().clone()
+    if title != e.ms(id, "title") { changes.push(state_event("m.room.name", "", obj().ks("name", title))) }
+    if edit.b("deriveNames") != e.mb(id, "deriveNames") {
+        changes.push(state_event("com.beeper.derive_dm_sender_names", "", obj().kb("enabled", edit.b("deriveNames"))))
+    }
+    for c in existing { if !among(children, c) { changes.push(state_event("m.space.child", c, obj())) } }
+    e.s.changing_unions.insert(id.clone(), true)
+    e.update_union(id, edit, changes)
+}
+/// The chat a "createRoom" answer names.
+pub fn made_room(v: V) -> str { or(v.str(), v.s("room_id")) }
+pub fn Eng.unions_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let id = j.s("id")
+    match after(j.s("do"), ".") {
+        "updated" => {
+            if !why.is_empty() { e.s.changing_unions.remove(id); e.merged("", "Couldn’t update the merged chat. $why"); return }
+            if e.s.union_rooms.contains(id) { let m = e.meta(id); e.parse_state(id, mut m, j.get("event")); e.set_room(id, m) }
+            e.update_union(id, j.get("edit"), j.list("rest"))
+        }
+        "removed" => {
+            e.s.changing_unions.remove(id)
+            if !why.is_empty() && e.known(id) { e.merged("", "Couldn’t unmerge these chats. $why"); return }
+            if e.known(id) { e.forget(id) }
+            e.flush()
+            e.merged(j.s("back"), "")
+        }
+        "created" => {
+            e.s.changing_unions.remove("")
+            let room = made_room(v)
+            if !why.is_empty() || !room.starts_with("!") { e.merged("", or(why, "Couldn’t merge the selected chats.")); return }
+            let m = e.meta(room)
+            if !m.s("roomType").is_empty() && m.s("roomType") != "com.beeper.union" { e.merged("", "The server didn’t return a merged chat."); return }
+            m.sets("roomType", "com.beeper.union"); m.setb("space", true); m.sets("creator", e.h.me)
+            if m.i("createdAt") == 0 { m.seti("createdAt", now()) }
+            m.set("defaultSource", j.get("edit").get("primary"))
+            for x in j.get("request").list("initial_state") { e.parse_state(room, mut m, x) }
+            e.set_room(room, m)
+            e.flush()
+            e.merged(room, "")
+        }
+        _ => {}
+    }
+}

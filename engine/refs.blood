@@ -1,0 +1,99 @@
+namespace engine
+
+// Messages that something points at but that are not loaded: quotes, thread
+// roots, pins, bookmarks and reminders.
+
+priv fn valid_id(id: str) -> bool {
+    id.starts_with("$") && id.len() > 1 && id.len() <= 1024 && !id.contains("\n") && !id.contains("\r") && !id.contains("\u{0}")
+}
+priv fn in_room(item: V, room: str) -> bool {
+    valid_id(item.s("event_id")) && (!item.has("room_id") || item.s("room_id") == room) && !item.has("state_key") && item.is("content", 'o')
+        && item.s("sender").starts_with("@")
+}
+pub fn Eng.load_references(mut e: Eng, list: str, room: str) needs { All } {
+    if !e.h.is_open() || !e.s.connected { return }
+    let src = if room.is_empty() { [] } else { e.sources(room) }
+    if !room.is_empty() && src.is_empty() { return }
+    match list {
+        "pins" => if !room.is_empty() { for v in e.mv(room, "pinnedEvents").texts() { e.fetch_reference(room, v) } }
+        "bookmarks" => for id in e.s.rooms.keys() {
+            if src.is_empty() || among(src, id) { for v in e.mv(id, "bookmarks").texts() { e.fetch_reference(id, v) } }
+        }
+        "reminders" => for r in e.s.reminders.items() { if src.is_empty() || among(src, r.s("room")) { e.fetch_reference(r.s("room"), r.s("id")) } }
+        _ => {}
+    }
+}
+pub fn Eng.fetch_reference(mut e: Eng, room: str, event: str) needs { All } {
+    if !e.s.connected || !valid_id(event) || !e.known(room) || e.mb(room, "invited") || e.s.pending_refs.len() >= 256 { return }
+    let key = "$room\n$event"
+    let time = now()
+    if (e.s.ref_until.get_cloned(key) ?? 0) > time || e.h.has(room, event) { return }
+    if e.h.db.any("SELECT 1 FROM removals WHERE room=? AND id=? UNION ALL SELECT 1 FROM deleted WHERE room=? AND id=? LIMIT 1",
+            [txt(room), txt(event), txt(room), txt(event)]) {
+        return
+    }
+    if e.s.ref_until.len() >= 4096 { for k in e.s.ref_until.keys() { if (e.s.ref_until.get_cloned(k) ?? 0) <= time { let _ = e.s.ref_until.remove(k) } } }
+    if e.s.ref_until.len() >= 4096 { return }
+    e.s.ref_until.insert(move key, time + 300000)
+    e.s.pending_refs.push((room.clone(), event.clone()))
+    e.pump_references()
+}
+pub fn Eng.pump_references(mut e: Eng) needs { All } {
+    // Few at a time while scrolling past a conversation full of replies.
+    while e.s.connected && e.s.fetching_refs < 3 && !e.s.pending_refs.is_empty() {
+        let (room, event) = e.s.pending_refs[0].clone()
+        e.s.pending_refs = [e.s.pending_refs[k].clone() for k in 1..e.s.pending_refs.len()]
+        if !e.known(room) || e.h.has(room, event) { continue }
+        e.s.fetching_refs += 1
+        e.call("fetchEvent", [txt(room), txt(event)], job("refs.got").ks("room", room).ks("event", event))
+    }
+}
+pub fn Eng.fetch_context(mut e: Eng, view_: str, room: str, event: str) needs { All } {
+    let done = job("refs.context").ks("view", view_).ks("room", room).ks("event", event)
+    if !valid_id(event) { e.resume(done, nil(), ""); return }
+    e.call("fetchEventContext", [txt(room), txt(event), num(30)], done)
+}
+pub fn Eng.refs_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let room = j.s("room")
+    let event = j.s("event")
+    match after(j.s("do"), ".") {
+        "got" => {
+            e.s.fetching_refs = max(0, e.s.fetching_refs - 1)
+            if why.is_empty() && e.known(room) && !e.h.has(room, event) && v.s("event_id") == event && in_room(v, room) {
+                let m = Msg.parse(room, v)
+                let kind = m.kind()
+                // A quote has no surrounding history. Keep it out of the inbox,
+                // unread counts, search and paging until sync brings it.
+                if m.id == event && !kind.is_empty() && !among(["locked", "edit", "reaction", "status", "redaction", "vote", "endpoll"], kind)
+                        && !m.content.b("com.beeper.exclude_from_timeline") && e.h.ingest(m, true) {
+                    e.s.ref_until.remove("$room\n$event")
+                    if m.content.has(EXPIRY) { e.track_expiry(m, m.content.get(EXPIRY), m.order) }
+                    if e.s.next_expiry != 0 && e.s.next_expiry <= now() { e.expire_messages() }
+                    if e.mv(room, "bookmarks").holds(event) { e.update_bookmarks() }
+                    if e.s.reminders_by.contains(room) { e.update_reminders() }
+                    e.dirty(room, true)
+                    e.history_changed(room, event)
+                }
+            }
+            if !e.s.pending_refs.is_empty() { e.after(0, job("refs.pump"), "refs.pump") }
+        }
+        "pump" => e.pump_references()
+        "context" => {
+            let shown = j.s("view")
+            if e.s.selected != shown || e.s.seeking != event || !among(e.sources(shown), room) { return }
+            let center = v.get("event")
+            if why.is_empty() && center.s("event_id") == event && in_room(center, room) {
+                for k in ["events_before", "events_after"] { for x in v.list(k) { if in_room(x, room) { let _ = e.ingest(room, x) } } }
+                let _ = e.ingest(room, center)
+            }
+            let m = e.h.find(room, event)
+            if !m.id.is_empty() {
+                if in_thread_only(m.content) { e.s.seeking = ""; e.show_thread(room, target(m.content), event); return }
+                let src = e.sources(shown)
+                if e.h.center(src, event, mut e.s.range) { e.update_messages() }
+            }
+            if !e.s.seeking.is_empty() { e.s.seeking = ""; e.error("This message isn’t available.") }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,310 @@
+namespace engine
+
+// Who has read what, and messages that disappear after being read.
+
+priv const ADVANCE: str = "INSERT INTO readers VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(room,root,person) DO UPDATE SET event=excluded.event,stamp=excluded.stamp,pos=excluded.pos,ord=excluded.ord,seen=excluded.seen WHERE event<>excluded.event AND CASE WHEN excluded.ord>0 AND ord>0 THEN ord<excluded.ord ELSE (stamp,pos)<(excluded.stamp,excluded.pos) END"
+priv fn scope_of(root: str) -> str { or(root, "main") }
+priv fn reaches(order: i64, stamp: i64, pos: i64, item: V) -> bool {
+    let mine = item.i("order")
+    if order != 0 && mine != 0 { return order >= mine }
+    let time = item.i("time")
+    stamp > time || stamp == time && pos >= item.i("_row")
+}
+pub fn Eng.restore_receipts(mut e: Eng) needs { All } {
+    for r in e.h.db.rows("SELECT DISTINCT room FROM deferred_reads") { e.s.deferred.insert(r[0].str(), true) }
+    e.s.seek_reads = true
+    if e.h.value("readerIndex").some() { e.settle_reads(); return }
+    if !e.h.db.begin() { return }
+    // Older profiles only kept the latest fully-read marker.
+    let me = e.me()
+    for id in e.s.rooms.keys() { let marker = or(e.ms(id, "read"), e.ms(id, "marker")); if !marker.is_empty() { let _ = e.record_read(id, me, marker, now()) } }
+    for r in e.h.db.rows("SELECT room,root,event FROM thread_reads") { let _ = e.record_read(r[0].str(), me, r[2].str(), now(), r[1].str()) }
+    for r in e.h.db.rows("SELECT room,id FROM events WHERE hidden=0 AND redacted=0 AND instr(content,'\"com.beeper.disappearing_timer\"')>0") {
+        let m = e.h.find(r[0].str(), r[1].str())
+        e.track_expiry(m, m.content.get(EXPIRY), m.order)
+    }
+    e.h.put("readerIndex", obj().ki("version", 1))
+    let _ = e.h.commit()
+}
+pub fn Eng.record_read(mut e: Eng, id: str, user: str, event: str, time: i64, root: str = "") -> bool needs { All } {
+    if id.is_empty() || user.is_empty() || event.is_empty() || event.starts_with("~") { return false }
+    let key = scope_of(root)
+    let seen = if time > 0 { min(time, now()) } else { now() }
+    let at = match e.h.db.row("SELECT stamp,rowid,ord,thread FROM events WHERE room=? AND id=?", [txt(id), txt(event)]) {
+        .Some(r) => r
+        .None => {
+            if e.h.db.any("SELECT 1 FROM removals WHERE room=? AND id=?", [txt(id), txt(event)]) { return false }
+            // One that was looked up is known without being part of the history.
+            if e.h.db.any("SELECT 1 FROM readers WHERE room=? AND root=? AND person=? AND event=?", [txt(id), txt(key), txt(user), txt(event)]) { return false }
+            if user == e.h.me { e.s.seek_reads = true }
+            e.h.db.run("INSERT INTO deferred_reads VALUES(?,?,?,?,?) ON CONFLICT(room,root,person) DO UPDATE SET event=excluded.event,seen=excluded.seen WHERE excluded.seen>seen", [txt(id), txt(key), txt(user), txt(event), num(seen)])
+            e.s.deferred.insert(id.clone(), true)
+            return false
+        }
+    }
+    if !root.is_empty() && at[3].str() != root { return false }
+    let changed = e.h.db.run(ADVANCE,
+        [txt(id), txt(key), txt(user), txt(event), num(at[0].int()), num(at[1].int()), num(at[2].int()), num(seen)])
+    if changed != 1 { return false }
+    e.start_expiry(id, key, if user == e.h.me { 1 } else { 2 })
+    true
+}
+pub fn Eng.resolve_reads(mut e: Eng, room: str, event: str) needs { All } {
+    let rows = e.h.db.rows("SELECT person,root,seen FROM deferred_reads WHERE room=? AND event=?", [txt(room), txt(event)])
+    if rows.is_empty() { return }
+    e.h.db.run("DELETE FROM deferred_reads WHERE room=? AND event=?", [txt(room), txt(event)])
+    if !e.h.db.any("SELECT 1 FROM deferred_reads WHERE room=?", [txt(room)]) { let _ = e.s.deferred.remove(room) }
+    for r in rows { let root = r[1].str(); e.read_receipt(room, r[0].str(), event, r[2].int(), if root == "main" { "" } else { root }) }
+}
+pub fn Eng.read_receipt(mut e: Eng, id: str, person: str, supplied: str, time: i64 = 0, root: str = "") needs { All } {
+    let event = match e.h.db.row("SELECT id FROM reports WHERE room=? AND echo=?", [txt(id), txt(supplied)]) {
+        .Some(r) => r[0].str()
+        .None => supplied.clone()
+    }
+    let moved = e.record_read(id, person, event, time, root)
+    let mine = person == e.h.me
+    // The fully-read marker of the same moment may have moved it already.
+    if mine && root.is_empty() { e.settle_read(id); return }
+    if !moved { return }
+    if mine { e.thread_receipt(id, root, event, time) }
+    e.dirty(id, true)
+}
+/// Counts again what is unread, once this account's place in a chat has moved.
+pub fn Eng.settle_read(mut e: Eng, id: str) needs { All } {
+    let .Some(r) = e.h.db.row("SELECT event FROM readers WHERE room=? AND root='main' AND person=?", [txt(id), txt(e.me())]) else { return }
+    let event = r[0].str()
+    let m = e.meta(id)
+    if !e.known(id) || m.s("read") == event { return }
+    m.sets("read", event)
+    m.seti("unread", e.h.unread_since(id, event))
+    let done = m.i("unread") == 0
+    if done { m.seti("mentions", 0) }
+    e.set_room(id, m)
+    if done { e.later(job("notes.dismiss").ks("key", id)) }
+}
+/// Chats that were read elsewhere but kept their count.
+priv fn Eng.settle_reads(mut e: Eng) needs { All } {
+    let me = e.me()
+    let late: Vec<str> = []
+    for r in e.h.db.rows("SELECT room,event FROM readers WHERE person=? AND root='main'", [txt(me)]) {
+        let id = r[0].str()
+        if e.mi(id, "unread") > 0 && e.ms(id, "read") != r[1].str() { late.push(id) }
+    }
+    if late.is_empty() || !e.h.db.begin() { return }
+    for id in late { e.settle_read(id) }
+    let _ = e.h.commit()
+}
+/// Another client may have read up to an event that was never sent here. Asks
+/// where those are, one at a time.
+pub fn Eng.seek_reads(mut e: Eng) needs { All } {
+    if !e.s.seek_reads || e.s.seeking_read || !e.s.connected || !e.h.is_open() { return }
+    for r in e.h.db.rows("SELECT room,event FROM deferred_reads WHERE person=? AND root='main'", [txt(e.me())]) {
+        let room = r[0].str()
+        let event = r[1].str()
+        if e.mi(room, "unread") == 0 || e.s.sought.contains(event) { continue }
+        e.s.sought.insert(event.clone(), true)
+        e.s.seeking_read = true
+        e.call("fetchEvent", [txt(room), txt(event)], job("receipts.found").ks("room", room).ks("event", event))
+        return
+    }
+    e.s.seek_reads = false
+}
+pub fn Eng.receipts_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    e.s.seeking_read = false
+    let event = j.s("event")
+    if why.is_empty() && e.h.is_open() && v.s("event_id") == event { e.read_until(j.s("room"), Msg { id: event, time: v.i("origin_server_ts"), order: Msg.parse(j.s("room"), v).order }) }
+    e.seek_reads()
+}
+/// Moves this account's place to an event outside the history.
+priv fn Eng.read_until(mut e: Eng, room: str, m: Msg) needs { All } {
+    if m.time <= 0 { return }
+    let me = e.me()
+    e.h.db.run(ADVANCE, [txt(room), txt("main"), txt(me), txt(m.id), num(m.time), num(9000000000000000), num(m.order), num(now())])
+    e.h.db.run("DELETE FROM deferred_reads WHERE room=? AND root='main' AND person=? AND event=?", [txt(room), txt(me), txt(m.id)])
+    e.settle_read(room)
+}
+pub fn Eng.read_by(mut e: Eng, room: str, event: str) -> V needs { All } {
+    let out = arr()
+    if !e.h.is_open() || !e.known(room) || event.starts_with("~") { return out }
+    let me = e.me()
+    let shown: Vec<str> = []
+    for r in e.h.db.rows("SELECT r.person,r.seen,r.event FROM readers r JOIN events e ON e.room=r.room WHERE r.room=? AND e.id=? AND r.person<>? AND r.person<>e.sender AND (r.root=coalesce(nullif(e.thread,''),'main') OR (r.root='main' AND json_extract(e.content,'$.\"com.beeper.broadcast_outside_thread\"')=1)) AND CASE WHEN e.ord>0 AND r.ord>0 THEN r.ord>=e.ord ELSE (r.stamp,r.pos)>=(e.stamp,e.rowid) END ORDER BY r.seen,r.person", [txt(room), txt(event), txt(me)]) {
+        let user = r[0].str()
+        if among(shown, user) { continue }
+        shown.push(user.clone())
+        out.add(e.h.member(room, user).ks("id", user).ki("at", r[1].int()).kb("exact", r[2].str() == event))
+    }
+    out
+}
+/// Adds what was read last and running countdowns to rows, newest first.
+pub fn Eng.expiry_details(mut e: Eng, mut list: Vec<V>, rooms: Vec<str>, root: str) needs { All } {
+    if list.is_empty() { return }
+    let key = scope_of(root)
+    let me = e.me()
+    for source in rooms {
+        if e.h.db.row("SELECT ord,stamp,pos FROM readers WHERE room=? AND root=? AND person<>? ORDER BY stamp DESC,pos DESC LIMIT 1",
+                [txt(source), txt(key), txt(me)]) is .Some(r) {
+            for i in 0..list.len() {
+                let row = list[i]
+                if row.s("room") != source || !row.b("mine") || row.b("redacted") || row.s("status") == "failed" || row.s("id").starts_with("~")
+                        || !reaches(r[0].int(), r[1].int(), r[2].int(), row) {
+                    continue
+                }
+                list[i].sets("status", "read")
+                break
+            }
+        }
+        if !e.h.db.any("SELECT 1 FROM countdowns WHERE room=? LIMIT 1", [txt(source)]) { continue }
+        let params: Vec<V> = [txt(source)]
+        let at: Map<str, u64> = Map.new()
+        for i in 0..list.len() { if list[i].s("room") == source { let id = list[i].s("id"); params.push(txt(id)); at.insert(move id, i) } }
+        if at.is_empty() { continue }
+        for r in e.h.db.rows("SELECT id,duration,due,reader FROM countdowns WHERE room=? AND id IN (${marks(params.len() - 1)})", params) {
+            if at.get_cloned(r[0].str()) is .Some(i) {
+                list[i].seti("lifetime", r[1].int())
+                list[i].seti("disappears", r[2].int())
+                list[i].setb("recipientTimer", r[3].int() == 2)
+            }
+        }
+    }
+}
+
+// Disappearing messages.
+
+pub fn Eng.track_expiry(mut e: Eng, m: Msg, timer: V, revision: i64) needs { All } {
+    if m.id.is_empty() || m.id.starts_with("~") || m.redacted || m.time <= 0 { return }
+    let duration = timer.i("timer")
+    if duration <= 0 { e.h.db.run("DELETE FROM countdowns WHERE room=? AND id=? AND revision<=?", [txt(m.room), txt(m.id), num(revision)]); return }
+    if duration > std.i64.MAX - max(now(), m.time) { return }
+    let kind = timer.s("type")
+    let mine = m.sender == e.h.me
+    let reader: i64 = if kind == "after_read_by_recipient" && mine {
+        2
+    } else if kind == "after_read" || kind == "after_read_by_recipient" {
+        1
+    } else if !kind.is_empty() && kind != "after_send" {
+        return
+    } else {
+        0
+    }
+    let root = if relation(m.content) == "m.thread" { target(m.content) } else { "" }
+    let started = if reader == 0 || reader == 1 && mine { m.time } else { 0 }
+    // Decryption replays, late edits and repeated delivery reports must not
+    // restart a countdown.
+    let changed = e.h.db.run("INSERT INTO countdowns VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET root=excluded.root,reader=excluded.reader,duration=excluded.duration,revision=excluded.revision,started=CASE WHEN reader=excluded.reader THEN started ELSE excluded.started END,due=CASE WHEN reader=excluded.reader AND started>0 THEN started+excluded.duration ELSE excluded.due END WHERE revision<excluded.revision OR (excluded.revision=0 AND revision=0 AND (duration<>excluded.duration OR reader<>excluded.reader))",
+        [txt(m.room), txt(m.id), txt(scope_of(root)), num(reader), num(duration), num(started), num(if started != 0 { started + duration } else { 0 }),
+            num(revision)])
+    if changed != 1 { return }
+    if reader > 0 && started == 0 { e.start_expiry(m.room, scope_of(root), reader) } else { e.arm_expiry() }
+}
+priv fn Eng.start_expiry(mut e: Eng, room: str, key: str, reader: i64) needs { All } {
+    let me = e.me()
+    let started = false
+    for c in e.h.db.rows("SELECT c.id,max(e.stamp,min(r.seen)) FROM countdowns c JOIN events e ON e.room=c.room AND e.id=c.id JOIN readers r ON r.room=c.room AND r.root=c.root WHERE c.room=? AND c.root=? AND c.reader=? AND c.started=0 AND (r.person=?)=(c.reader=1) AND CASE WHEN e.ord>0 AND r.ord>0 THEN r.ord>=e.ord ELSE (r.stamp,r.pos)>=(e.stamp,e.rowid) END GROUP BY c.id", [txt(room), txt(key), num(reader), txt(me)]) {
+        let from = c[1].int()
+        if e.h.db.run("UPDATE countdowns SET started=?,due=?+duration WHERE room=? AND id=?", [num(from), num(from), txt(room), txt(c[0].str())]) > 0 {
+            started = true
+        }
+    }
+    if started { e.arm_expiry(); e.dirty(room, true) }
+}
+pub fn Eng.arm_expiry(mut e: Eng) needs { All } {
+    e.s.next_expiry = match e.h.db.row("SELECT due FROM countdowns WHERE due>0 ORDER BY due LIMIT 1") { .Some(r) => r[0].int(), .None => 0 }
+    if e.s.next_expiry == 0 { e.cancel("expiry"); return }
+    let ms = clamp(e.s.next_expiry - now(), 0, 3600000)
+    e.after(ms, job("expiry"), "expiry")
+}
+pub fn Eng.expire_messages(mut e: Eng) needs { All } {
+    if !e.h.is_open() { return }
+    let time = now()
+    let expired: Vec<Msg> = []
+    for r in e.h.db.rows("SELECT room,id FROM countdowns WHERE due>0 AND due<=?", [num(time)]) {
+        let m = e.h.find(r[0].str(), r[1].str())
+        if !m.id.is_empty() { expired.push(move m) }
+    }
+    if expired.is_empty() {
+        e.h.db.run("DELETE FROM countdowns WHERE due>0 AND due<=? AND NOT EXISTS (SELECT 1 FROM events e WHERE e.room=countdowns.room AND e.id=countdowns.id)",
+            [num(time)])
+        e.arm_expiry()
+        return
+    }
+    if !e.h.db.begin() { e.after(500, job("expiry"), "expiry"); return }
+    let rooms: Vec<str> = []
+    for m in expired {
+        insert_text(mut rooms, m.room)
+        let at: Vec<V> = [txt(m.room), txt(m.id)]
+        e.h.clear_relations(m.room, m.id)
+        for sql in ["INSERT OR IGNORE INTO removals SELECT room,echo FROM reports WHERE room=? AND id=? AND echo IS NOT NULL",
+                "INSERT OR IGNORE INTO removals VALUES(?,?)", "DELETE FROM events WHERE room=? AND id=?",
+                "DELETE FROM reminders WHERE room=? AND id=?"] {
+            let _ = e.h.db.run(sql, at)
+        }
+    }
+    if !e.h.commit() { e.after(500, job("expiry"), "expiry"); return }
+    for m in expired {
+        e.discard_media(m.content)
+        let key = if in_thread_only(m.content) { "${m.room}\n${target(m.content)}" } else { m.room.clone() }
+        if e.noted(key, m.id) { e.dismiss(key) }
+        e.chat("messageRemoved", [txt(m.room), txt(m.id)])
+        e.history_changed(m.room, m.id)
+    }
+    let me = e.me()
+    for room in rooms {
+        if e.mi(room, "unread") > 0 {
+            let last = e.h.db.row("SELECT stamp,ord FROM readers WHERE room=? AND person=? AND root='main'", [txt(room), txt(me)])
+            let gone: i64 = 0
+            for m in expired {
+                if m.room != room || m.sender == me || in_thread_only(m.content) { continue }
+                let newer = match last { .Some(r) => if m.order != 0 && r[1].int() != 0 { m.order > r[1].int() } else { m.time > r[0].int() }, .None => true }
+                if newer { gone += 1 }
+            }
+            let meta = e.meta(room)
+            meta.seti("unread", max(0, meta.i("unread") - gone))
+            if meta.i("unread") == 0 { meta.seti("mentions", 0) }
+            e.set_room(room, meta)
+        }
+        e.s.thread_updates.insert(room.clone(), true)
+        e.dirty(room, true)
+    }
+    e.update_bookmarks()
+    e.update_reminders()
+    e.arm_expiry()
+}
+/// Tells the interface and connected apps that a message is different.
+pub fn Eng.history_changed(mut e: Eng, room: str, event: str) needs { All } {
+    e.chat("historyChanged", [txt(room), txt(event)])
+    e.api_changed(room, event)
+}
+
+test "a chat read on another device loses its count" {
+    provide { std.sys.Host, Sys, Enchant, lean.Mem } {
+        let dir = std.r#test.TempDir.with_prefix("receipts")?
+        let e = Eng.new()
+        assert e.h.db.connect("${dir.path()}/t.db")
+        for sql in SCHEMA { let _ = e.h.db.run(sql) }
+        e.h.me = "me"
+        for room in ["marker", "stuck", "outside", "behind"] {
+            e.s.rooms.insert(room.clone(), obj().ki("unread", 2).ki("mentions", 1))
+            for (id, stamp) in [("$$a", 100i64), ("$$b", 200)] {
+                e.h.db.run("INSERT INTO events(room,id,sender,stamp,kind,body,hidden,redacted,thread,content) VALUES(?,?,'other',?,'text','',0,0,'','{}')", [txt(room), txt(id), num(stamp)])
+            }
+        }
+        // The marker moves the place first, and the receipt says the same again.
+        assert e.record_read("marker", "me", "$$b", 300)
+        e.read_receipt("marker", "me", "$$b", 300)
+        assert e.mi("marker", "unread") == 0 && e.mi("marker", "mentions") == 0
+        assert e.record_read("stuck", "me", "$$b", 300)
+        e.settle_reads()
+        assert e.mi("stuck", "unread") == 0
+        for (room, stamp, left) in [("outside", 250i64, 0i64), ("behind", 150, 1)] {
+            e.read_receipt(room, "me", "$$gone", 300)
+            assert e.mi(room, "unread") == 2
+            e.read_until(room, Msg { id: "$$gone", time: stamp })
+            assert e.mi(room, "unread") == left
+            assert !e.record_read(room, "me", "$$gone", 400) && !e.h.db.any("SELECT 1 FROM deferred_reads WHERE room=?", [txt(room)])
+        }
+        let Eng { h, .. } = move e
+        h.finish()
+        dir.close_quiet()
+    }
+}

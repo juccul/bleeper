@@ -1,0 +1,323 @@
+namespace engine
+
+// The shapes the API answers with.
+
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+pub fn iso(ms: i64) -> str {
+    let day = std.i64.div_floor(ms, 86400000)
+    let rest = ms - day * 86400000
+    let (y, m, d) = lean.date_of(day)
+    let part = rest % 1000
+    "$y-${two(m)}-${two(d)}T${two(rest / 3600000)}:${two(rest / 60000 % 60)}:${two(rest / 1000 % 60)}.${if part < 100 { "0" } else { "" }}${two(part)}Z"
+}
+/// A time as a number, digits, or an ISO date; 0 when there is none.
+pub fn millis(v: V) -> i64 needs { All } {
+    if v.kind == 'i' || v.kind == 'f' { return v.int() }
+    let s = v.str().trim()
+    if is_int(s) { return to_int(s) }
+    for i in 0..s.len() { if s.byte(i) >= 128 { return 0 } }
+    if s.len() < 10 || s.byte(4) != '-' || s.byte(7) != '-' { return 0 }
+    let date = [to_int(s[0..4].clone()), to_int(s[5..7].clone()), to_int(s[8..10].clone())]
+    if date[1] < 1 || date[1] > 12 || date[2] < 1 || date[2] > 31 { return 0 }
+    let ms = lean.days_from(date[0], date[1], date[2]) * 86400000
+    if s.len() < 16 { return ms - local_time(ms).offset * 1000 }
+    ms += to_int(s[11..13].clone()) * 3600000 + to_int(s[14..16].clone()) * 60000
+    let rest = s[16..s.len()].clone()
+    if rest.starts_with(":") && rest.len() >= 3 { ms += to_int(rest[1..3].clone()) * 1000; rest = rest[3..rest.len()].clone() }
+    if rest.starts_with(".") {
+        let n: u64 = 1
+        while n < rest.len() && rest.byte(n) >= '0' && rest.byte(n) <= '9' { n += 1 }
+        ms += to_int(left("${rest[1..n]}000", 3))
+        rest = rest[n..rest.len()].clone()
+    }
+    if rest == "Z" { return ms }
+    if rest.len() >= 5 && (rest.starts_with("+") || rest.starts_with("-")) {
+        let away = to_int(rest[1..3].clone()) * 60 + to_int(rest[rest.len() - 2..rest.len()].clone())
+        return if rest.starts_with("+") { ms - away * 60000 } else { ms + away * 60000 }
+    }
+    ms - local_time(ms).offset * 1000
+}
+priv fn newer_first(p: V) -> bool { p.s("direction") == "after" || p.s("direction") == "newer" }
+priv fn page_of(move items: Vec<V>, more: bool, oldest: str = "", newest: str = "") -> V {
+    obj().kv("items", list_of(move items)).kb("hasMore", more).kv("oldestCursor", if oldest.is_empty() { nil() } else { txt(oldest) })
+        .kv("newestCursor", if newest.is_empty() { nil() } else { txt(newest) })
+}
+priv fn put_text(mut v: V, key: str, s: str) { if !s.is_empty() { v.sets(key, s) } }
+
+pub fn Eng.api_person(e: Eng, p: V) -> V {
+    let r = obj().ks("id", p.s("id")).kb("isSelf", p.s("id") == e.h.me)
+    put_text(mut r, "fullName", p.s("name"))
+    put_text(mut r, "imgURL", p.s("avatar"))
+    if p.s("membership") == "invite" { r.setb("isPending", true) }
+    r
+}
+pub fn Eng.api_account(e: Eng, a: V) -> V {
+    let id = a.s("id")
+    let who = a.s("identifier")
+    let net = a.s("network")
+    let provider = if among(["local", "self-hosted", "platform-sdk"], a.s("provider")) { a.s("provider") } else { "cloud" }
+    let user = e.api_person(a).kb("isSelf", true).ks("id", or(who, id))
+    if who.starts_with("+") {
+        user.sets("phoneNumber", who)
+    } else if who.contains("@") && !who.starts_with("@") {
+        user.sets("email", who)
+    } else {
+        put_text(mut user, "username", who)
+    }
+    let state = low(a.s("state"))
+    if state == "bad_credentials" || state == "logged_out" {
+        state = "connection_required"
+    } else if !among(["connected", "connecting", "disabled"], state) {
+        state = "disconnected"
+    }
+    let r = obj().ks("accountID", id)
+        .kv("bridge", obj().ks("id", a.s("bridge")).ks("type", if net == "beeper" { "matrix" } else { "beeper.com/$net" }).ks("provider", provider))
+        .ks("status", state).ks("network", a.s("service")).kv("user", move user)
+    if net != "beeper" { r.sets("loginID", login_id(a)) }
+    r
+}
+pub fn Eng.api_account_id(e: Eng, room: V) -> str {
+    let id = room.s("account")
+    let net = room.s("network")
+    if net == "beeper" || net.is_empty() || net == "matrix" { return e.h.me.clone() }
+    let other = ""
+    let count: i64 = 0
+    for a in e.s.accounts.vals { if a.s("id") == id { return id }; if a.s("network") == net { other = a.s("id"); count += 1 } }
+    if count == 1 { other } else { id }
+}
+pub fn Eng.api_chat(mut e: Eng, room: V, limit: i64, preview: bool) -> V needs { All } {
+    let id = room.s("id")
+    let meta = e.meta(id)
+    let most = clamp(limit, 0, 500)
+    let primary = if room.b("union") { room.s("defaultSource") } else { id.clone() }
+    let people = e.h.members(primary, most + 1)
+    let users = arr()
+    for i in 0..min(people.len(), most.to_u64()) { users.add(e.api_person(people[i])) }
+    let count = max(e.mi(primary, "members"), people.len().to_i64())
+    let shown = users.len().to_i64()
+    let r = obj().ks("id", id).ks("accountID", e.api_account_id(room)).ks("title", room.s("title")).ks("network", room.s("service"))
+        .ks("type", if room.b("group") { "group" } else { "single" }).ki("unreadCount", room.i("unread"))
+        .kv("participants", obj().kv("items", move users).ki("total", count).kb("hasMore", count > shown)).ki("unreadMentionsCount",
+            room.i("mentions")).kb("isReadOnly", room.b("readOnly"))
+        .kb("isLowPriority", room.b("low")).kb("isMarkedUnread", room.b("marked")).kb("isPinned", room.b("pinned")).kb("isMuted", room.b("muted"))
+            .kb("isArchived", room.b("archived"))
+    let features = e.policy(primary).for_api()
+    if !features.is_empty() { r.set("capabilities", move features) }
+    put_text(mut r, "imgURL", room.s("avatar"))
+    put_text(mut r, "description", meta.s("topic"))
+    put_text(mut r, "mergedIntoChatID", room.s("mergedInto"))
+    if room.i("time") != 0 { r.sets("lastActivity", iso(room.i("time"))) }
+    if meta.i("reminder") != 0 {
+        r.set("reminder", obj().ks("remindAt", iso(meta.i("reminder"))).kb("dismissOnIncomingMessage", meta.bor("dismissOnIncoming", true)))
+    }
+    if room.i("snooze") != 0 { r.set("snooze", obj().ks("snoozeUntil", iso(room.i("snooze")))) }
+    let timer = meta.get("expire").i("timer")
+    r.set("messageExpirySeconds", if timer > 0 { num(timer / 1000) } else { nil() })
+    let ids = room.strs("sources")
+    if ids.len() > 1 || room.b("union") {
+        let merge = obj().kv("chatIDs", texts(ids))
+        let first = if room.b("union") { meta.s("defaultSource") } else { id.clone() }
+        if among(ids, first) { merge.sets("defaultChatID", first) }
+        r.set("merge", move merge)
+    }
+    r.set("labels", list_of([obj().ks("id", l.s("id")).ks("name", l.s("name")) for l in e.s.labels.vals if room.lists("labels", l.s("id"))]))
+    let summary = room.s("draftSummary")
+    if !room.s("draft").is_empty() || !summary.is_empty() {
+        let draft = obj().ks("text", room.s("draft"))
+        let files = obj()
+        if !summary.is_empty() {
+            for f in e.composition(id).list("attachments") {
+                let key = or(f.s("attachmentID"), f.s("id"))
+                let x = obj().ks("id", key).ks("type", if f.b("voice") { "recorded_audio" } else if f.s("mime") == "image/gif" { "gif" } else { "file" })
+                    .ks("fileName", f.s("name")).ki("fileSize", f.i("size")).ks("mimeType", f.s("mime"))
+                if f.i("duration") > 0 { x.set("audioDurationSeconds", real(f.r("duration") / 1000.0)) }
+                if f.i("width") > 0 { x.set("size", obj().ki("width", f.i("width")).ki("height", f.i("height"))) }
+                files.set(key, move x)
+            }
+        }
+        if !files.is_empty() { draft.set("attachments", move files) }
+        r.set("draft", move draft)
+    } else { r.set("draft", nil()) }
+    if preview && !room.s("event").is_empty() {
+        for source in ids {
+            let last = e.last_of(source).s("id")
+            if last != room.s("event") { continue }
+            let m = e.h.find(source, last)
+            if !m.id.is_empty() { let d = e.h.display(m); r.set("preview", e.api_message(d)) }
+            break
+        }
+    }
+    r
+}
+priv fn api_kind(kind: str) -> str {
+    match kind {
+        "image" | "voice" | "audio" | "video" | "sticker" | "file" | "location" | "notice" | "reaction" => std.text.upper(kind)
+        "membership" | "locked" | "call" => "NOTICE"
+        _ => "TEXT"
+    }
+}
+pub fn Eng.api_message(mut e: Eng, row: V) -> V needs { All } {
+    let id = row.s("id")
+    let room = row.s("room")
+    let kind = row.s("kind")
+    let chat = e.room(room)
+    let time = row.i("time")
+    let mine = row.b("mine")
+    let order = row.i("order")
+    let r = obj().ks("id", id).ks("accountID", e.api_account_id(chat)).ks("chatID", room).ks("type", api_kind(kind)).kb("isDeleted", row.b("redacted"))
+        .kb("isSender", mine).ks("senderID", row.s("sender")).ks("senderName", row.s("name"))
+        .ks("timestamp", iso(time)).ks("sortKey", "${if order != 0 { order } else { time }}").kb("isUnread", false)
+    if !mine && chat.i("unread") > 0 { let last = chat.s("read"); r.setb("isUnread", last.is_empty() || e.h.find(room, last).time < time) }
+    if row.b("redacted") { return r }
+    if row.has("mentions") { r.set("mentions", row.get("mentions")) }
+    if row.i("editedAt") != 0 { r.sets("editedTimestamp", iso(row.i("editedAt"))) }
+    if mine {
+        let status = row.s("status")
+        let report = row.get("report")
+        let s = obj().ks("status", if status == "sending" { "PENDING" } else { or(report.s("status"),
+            if status == "failed" { "FAIL_RETRIABLE" } else { "SUCCESS" }) }).ks("timestamp", iso(report.ior("time", time)))
+        if status != "sending" { for k in ["deliveredToUsers", "message", "reason"] { if report.has(k) { s.set(k, report.get(k)) } } }
+        r.set("sendStatus", move s)
+    }
+    put_text(mut r, "linkedMessageID", or(row.s2("quote", "id"), row.s("thread")))
+    let src = row.s("src")
+    if !src.is_empty() {
+        let mime = row.s("mime")
+        let a = obj().ks("id", src).ks("type", match kind { "image" | "sticker" => "img", "voice" | "audio" => "audio", "video" => "video", _ => "unknown" })
+            .ks("srcURL", src).ks("fileName", row.s("fileName")).ks("mimeType", mime)
+            .ki("fileSize", row.i("bytes")).kb("isSticker", kind == "sticker").kb("isVoiceNote", kind == "voice").kb("isGif", mime == "image/gif")
+        if row.i("width") > 0 { a.set("size", obj().ki("width", row.i("width")).ki("height", row.i("height"))) }
+        if row.i("duration") > 0 { a.set("duration", real(row.r("duration") / 1000.0)) }
+        put_text(mut a, "posterImg", row.s("thumbnail"))
+        if !row.s("transcript").is_empty() {
+            a.set("transcription", obj().ks("engine", "Beeper").ks("transcription", row.s("transcript")).ks("language", row.s("speechLanguage")))
+        }
+        r.set("attachments", list_of([move a]))
+        put_text(mut r, "text", row.s("caption"))
+    } else { r.sets("text", row.s("body")) }
+    let link = row.get("link")
+    if !link.is_empty() {
+        r.set("links", list_of([obj().ks("url", link.s("url")).ks("title", link.s("title")).ks("summary", link.s("description")).ks("img", link.s("image"))]))
+    }
+    if !row.get("reactions").is_empty() {
+        let all = arr()
+        for x in e.h.db.rows("SELECT id,sender,content FROM events WHERE room=? AND target=? AND redacted=0 AND kind='reaction' ORDER BY stamp",
+                [txt(room), txt(id)]) {
+            let key = parse(x[2].str()).s2("m.relates_to", "key")
+            all.add(obj().kv("id", x[0].clone()).kv("participantID", x[1].clone()).ks("reactionKey", key).kb("emoji", !key.starts_with("mxc://")))
+        }
+        r.set("reactions", move all)
+    }
+    r
+}
+pub fn Eng.api_chats(mut e: Eng, p: V, group: i64) -> V needs { All } {
+    let query = p.s("query").trim()
+    let inbox = p.s("inbox")
+    let kind = p.s("type")
+    let place = p.s("scope")
+    let accounts = p.strs("accountIDs")
+    let since = millis(p.get("lastActivityAfter"))
+    let until = millis(p.get("lastActivityBefore"))
+    let cursor = p.s("cursor")
+    let at = (to_int(before(cursor, ":")), after(cursor, ":"))
+    let forward = newer_first(p)
+    let limit = clamp(p.ior("limit", 30), 1, 500).to_u64()
+    let label = p.s("labelID")
+    let found: Map<str, bool> = Map.new()
+    if !query.is_empty() && place != "titles" {
+        let term = like_part(query)
+        for r in e.h.db.rows("SELECT DISTINCT room FROM members WHERE person<>? AND role IN ('join','invite') AND (name LIKE ? ESCAPE '\\' OR person LIKE ? ESCAPE '\\')", [txt(e.h.me), txt(term), txt(term)]) {
+            found.insert(r[0].str(), true)
+        }
+    }
+    let keys: Vec<(i64, str)> = []
+    for id in e.s.all.ids {
+        let row = e.s.all.get(id)
+        let time = row.i("time")
+        if !accounts.is_empty() && !among(accounts, e.api_account_id(row)) || since != 0 && time <= since || until != 0 && time >= until { continue }
+        if row.b("muted") && !p.bor("includeMuted", true) || p.b("unreadOnly") && row.i("unread") == 0 && !row.b("marked") { continue }
+        if kind == "single" && row.b("group") || kind == "group" && !row.b("group") { continue }
+        if inbox == "primary" && (row.b("low") || row.b("archived") || row.i("snooze") != 0) || inbox == "low-priority" && (!row.b("low") || row.b("archived"))
+                || inbox == "archive" && !row.b("archived") {
+            continue
+        }
+        if !label.is_empty() && !row.lists("labels", label) { continue }
+        if !query.is_empty() {
+            let title = has_fold(row.s("title"), query) || id == query
+            let member = found.contains(id)
+            if !member && row.b("union") { for s in e.sources(id) { if found.contains(s) { member = true } } }
+            if group == 1 && (!row.b("group") || title || !member) { continue }
+            if group != 1 && !(place != "participants" && title || place != "titles" && member) { continue }
+        }
+        let older = time < at.0 || time == at.0 && std.text.cmp(id, at.1) is .Less
+        let same = time == at.0 && id == at.1
+        if !cursor.is_empty() && (if forward { older || same } else { !older }) { continue }
+        keys.push((time, id.clone()))
+    }
+    keys.sort_by() { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { std.text.cmp(b.1, a.1) } }
+    let more = keys.len() > limit
+    if more { let from = if forward { keys.len() - limit } else { 0 }; keys = [keys[k].clone() for k in from..from + limit] }
+    if keys.is_empty() { return page_of([], false) }
+    let out: Vec<V> = []
+    for (_, id) in keys { let row = e.room(id); out.push(e.api_chat(row, 10, true)) }
+    let first = keys[0].clone()
+    let last = keys[keys.len() - 1].clone()
+    page_of(move out, more, "${last.0}:${last.1}", "${first.0}:${first.1}")
+}
+pub fn Eng.api_messages(mut e: Eng, p: V, search: bool) -> V needs { All } {
+    let cursor = p.s("cursor")
+    let forward = newer_first(p)
+    let limit = clamp(p.ior("limit", 50), 1, 500)
+    let sender = p.s("sender")
+    let filter = obj().kb("detail", true).kb("words", true).kb("timeline", !search).kb("cursorRows", true).ki("cursor", to_int(before(cursor, ":")))
+        .ki("row", to_int(after(cursor, ":"))).kb("forward", forward).kb("others", sender == "others")
+        .ki("from", millis(p.get("dateAfter"))).ki("to", millis(p.get("dateBefore"))).kv("media", p.get("mediaTypes"))
+    if !sender.is_empty() && sender != "others" { filter.sets("sender", if sender == "me" { e.h.me.clone() } else { sender }) }
+    let rooms: Vec<str> = []
+    let limited = !search
+    if !search { rooms = e.sources(p.s("chatID")) } else {
+        let ids = p.strs("chatIDs")
+        let accounts = p.strs("accountIDs")
+        let kind = p.s("chatType")
+        limited = !ids.is_empty() || !accounts.is_empty() || !kind.is_empty() || !p.bor("includeMuted", true) || p.b("excludeLowPriority")
+        let chosen: Vec<str> = []
+        for id in ids { for s in e.sources(id) { chosen.push(s.clone()) } }
+        if limited {
+            for id in e.s.all.ids {
+                let row = e.s.all.get(id)
+                if row.b("union") || !ids.is_empty() && !among(chosen, id) || !accounts.is_empty() && !among(accounts, e.api_account_id(row))
+                    || kind == "group" && !row.b("group") || kind == "single" && row.b("group")
+                    || !p.bor("includeMuted", true) && row.b("muted") || p.b("excludeLowPriority") && row.b("low") { continue }
+                rooms.push(id.clone())
+            }
+        }
+    }
+    let list: Vec<V> = if limited && rooms.is_empty() { [] } else { e.h.search(p.s("query"), rooms, filter, limit + 1) }
+    let more = list.len().to_i64() > limit
+    if more { let _ = list.remove(if forward { 0 } else { limit.to_u64() }) ?? nil() }
+    let related = obj()
+    let out: Vec<V> = []
+    for row in list {
+        let id = row.s("room")
+        if !e.s.all.has(id) { continue }
+        out.push(e.api_message(row))
+        if search && !related.has(id) { let chat = e.room(id); related.set(id, e.api_chat(chat, 5, false)) }
+    }
+    let r = if list.is_empty() {
+        page_of([], false)
+    } else {
+        let a = list[list.len() - 1].clone()
+        let b = list[0].clone()
+        page_of(move out, more, "${a.i("time")}:${a.i("_row")}", "${b.i("time")}:${b.i("_row")}")
+    }
+    if search { r.set("chats", move related) }
+    r
+}
+
+test "times of the API" {
+    provide { std.sys.Host, Sys, Enchant, lean.Mem } {
+    assert iso(1766690000123) == "2025-12-25T19:13:20.123Z" && iso(0) == "1970-01-01T00:00:00.000Z"
+    assert millis(txt("2025-12-25T19:13:20.123Z")) == 1766690000123 && millis(txt("2025-12-25T20:13:20+01:00")) == 1766690000000 && millis(num(5)) == 5
+        && millis(txt("7")) == 7 && millis(txt("x")) == 0
+    }
+}

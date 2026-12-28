@@ -1,0 +1,907 @@
+namespace bleeper
+
+// The settings window: its sidebar, the pieces pages are made of, and most
+// pages. Everything typed or chosen on a page is a var or an edit of `prefs`.
+
+pub struct Page { name: str, glyph: str, color: u32, words: str }
+priv const PAGES: [(str, str, u32, str); 14] = [
+    ("Profile", "circle-user-round", 0x838388, "avatar name email username password recovery link login account logout")
+    ("Accounts", "at-sign", 0x9249fc,
+        "manage network whatsapp instagram discord facebook messenger signal telegram slack google messages x twitter linkedin connect bridge")
+    ("Beeper Links", "link", 0xf0457a, "public page profile share accounts publish links url theme background")
+    ("General", "settings", 0x00aceb,
+        "archive read unread copy timestamps send gif stickers packs audio microphone nudge undo quick replies auto-archive login emoticons emoji time suggestions reminder download location startup launch close privacy typing receipts incognito")
+    ("Appearance", "paintbrush", 0xd434cf,
+        "compact previews icons fonts text size wallpaper theme dark mode light color sidebar reactions network tray pinned composer spelling formatting badge cursor animations")
+    ("Notifications", "bell", 0x18b942, "alerts volume sound pause group message delay typing repeat requests privacy")
+    ("Hotkeys", "keyboard", 0xefa700, "search shortcut keyboard customize commands")
+    ("Devices", "smartphone", 0xff5500, "security logout restore recovery verify sessions")
+    ("AI", "sparkles", 0x14c7ce, "transcribe voice translation models features chat summaries")
+    ("Beeper Plus", "plus", 0x0c4dff, "subscription plan upgrade benefits")
+    ("Integrations", "puzzle", 0x7657fa, "connections api apps mcp tokens desktop access")
+    ("Storage", "database", 0x355970, "cache media downloads retention files cleanup")
+    ("Help", "circle-question-mark", 0x808084, "documentation support feedback troubleshooting")
+    ("About", "info", 0x0eb69f, "privacy version license credits information notices")
+]
+priv fn page_list(s: State) -> Vec<Page> {
+    let t = lower(s.edit("prefs:filter").trim())
+    [Page { name: e.0.clone(), glyph: e.1.clone(), color: e.2, words: e.3.clone() } for e in PAGES if t.is_empty()
+        || spot(lower("${e.0} ${e.3} ${if s.tongue.name.is_empty() { "" } else { s.t(e.0) }}"), t) is .Some(_)]
+}
+priv fn open_settings(mut s: State, page: str, add: bool) needs { Wire } {
+    let to = if page == "Plus" { "Beeper Plus" } else { page.clone() }
+    let known = to == "Stickers"
+    for e in PAGES { if e.0 == to { known = true } }
+    if !known { to = "General" }
+    if to == "Help" { if !s.on("prefs") { prefs_go(mut s, "General") }; help_open(mut s, false); return }
+    prefs_go(mut s, to)
+    if add { pair_open(mut s, "{}") }
+}
+priv fn prefs_go(mut s: State, page: str) needs { Wire } {
+    let words = s.edit("prefs:filter")
+    let same = s.var("prefs") == page
+    if !same { sec_cancel(mut s); form_clear(mut s, "prefs"); put(mut s, "prefs:filter", words) }
+    s.set("prefs", page)
+    match page {
+        "Profile" => {
+            s.link.tell("chat", "settingsAction", "\"profile\",{}")
+            put(mut s, "prefs:name", profile_name(s))
+            if s.prop("chat.canBridge").yes() { sec_begin(mut s, "identifiers", "", "") }
+        }
+        "Accounts" => s.link.tell("chat", "bridgeAction", "\"refresh\",{}")
+        "Beeper Links" => s.link.tell("chat", "settingsAction", "\"links\",{}")
+        "Devices" => s.link.tell("chat", "settingsAction", "\"devices\",{}")
+        "Beeper Plus" => s.link.tell("chat", "settingsAction", "\"profile\",{}")
+        "Storage" => {
+            if !same { for k in ["image", "video", "file", "audio"] { s.set("prefs:k.$k", "1") }; s.set("prefs:period", "30") }
+            s.link.tell("chat", "storage")
+        }
+        "Integrations" => if !same { put(mut s, "prefs:port", "${s.prop("integrations.port").number().to_i64()}") }
+        "AI" => { let t = s.pref().s("mentionInstructions"); put(mut s, "prefs:mention", t) }
+        "General" => if !same { s.set("prefs:target", "All"); s.set("prefs:days", "3") }
+        _ => {}
+    }
+}
+priv fn plan_of(s: State) -> str {
+    let pr = s.prop("chat.profile")
+    let more = pr.get("subscription")
+    let plan = lower(or(or(or(pr.s("plan"), pr.s("subscriptionType")), or(more.s("planId"), more.s("plan"))), more.s("product")))
+    let flat = plan.replace("-", "").replace("_", "").replace(" ", "")
+    if spot(flat, "plusplus") is .Some(_) { "Plus Plus" } else if spot(plan, "plus") is .Some(_) { "Plus" } else if plan == "free" { "Free" } else { "" }
+}
+priv fn username(s: State) -> str {
+    let own = s.prop("chat.profile").s("username")
+    if !own.is_empty() { return own }
+    let me = s.prop("chat.me").text()
+    if me.starts_with("@") { me = me[1..me.len()].clone() }
+    match spot(me, ":") { .Some(i) => me[0..i].clone(), .None => me }
+}
+priv fn profile_name(s: State) -> str { let pr = s.prop("chat.profile"); or(or(pr.s("name"), pr.s("fullName")), username(s)) }
+
+// Pieces.
+
+pub struct Set { label: str = "", about: str = "", flip: u8 = 0, action: str = "", subtle: bool = false, danger: bool = false, link: bool = false,
+    line: bool = false, off: bool = false, shown: str = "", data: str = "", most: f32 = 210.0, least: f32 = 44.0 }
+/// One line of a card: what it is on the left and its switch, menu or button on the right.
+priv fn setting(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, o: Set, move msg: Msg) {
+    let l = p.look
+    let pill: f32 = if o.data.is_empty() { 0.0 } else { min(o.most, max(75.0, std.f32.ceil(words_w(s, mut v, mut p, o.shown, 12.0, SEMIBOLD)) + 43.0)) }
+    let press: f32 = if o.action.is_empty() { 0.0 } else { std.f32.ceil(words_w(s, mut v, mut p, o.action, 13.0, MEDIUM)) + 20.0 }
+    let side = pill + press + (if o.flip > 0 { 32.0 } else { 0.0 })
+    let room = w - side - (if side > 0.0 { 8.0 } else { 0.0 })
+    let st = v.style(ui.Style { opacity: faint(p.look, o.off, 0.48) })
+    let live = !o.off && (o.flip > 0 || o.link || !o.action.is_empty())
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug, style: st }) { mut v =>
+        v.row("r", ui.Box { w: .Fixed(w), h: .Hug, min_h: if o.line { o.least - 1.0 } else { o.least }, align: .Center }) { mut v =>
+            if live { v.on_click(msg.clone()) }
+            v.col("t", ui.Box { w: .Fixed(room), h: .Hug, gap: 4.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                if !o.label.is_empty() {
+                    para(s, mut v, mut p, "a", o.label, 13.0, REGULAR, if o.danger { l.danger } else if o.link { l.blue } else { l.ink }, room)
+                }
+                if !o.about.is_empty() { para(s, mut v, mut p, "b", o.about, 12.0, REGULAR, l.sub, room, 0, .Start, 1.28) }
+            }
+            v.space()
+            if o.flip > 0 { if o.off { toggle(mut v, p, "f", o.flip == 2, .Tick) } else { toggle(mut v, p, "f", o.flip == 2, msg.clone()) } }
+            if pill > 0.0 { choice(s, mut v, mut p, "c", o.shown, o.data, ChoiceLook { w: pill, size: 12.0, fill: hex(0x808080, 0.004), off: o.off }) }
+            if press > 0.0 {
+                button(s, mut v, mut p, "b", o.action,
+                    ButtonLook { h: 27.0, round: 6.0, pad: 9.0, kind: if o.danger { .Danger } else if o.subtle { .Subtle } else { .Plain }, off: o.off },
+                    msg.clone())
+            }
+        }
+        if o.line { v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.outline) }) }) }
+    }
+}
+/// A rounded card with an optional heading.
+priv fn sheet(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, title: str, body: |mut ui.View<Msg>, mut Pen, f32| -> (), inset: f32 = 13.0,
+        vertical: f32 = 3.0, gap: f32 = 0.0) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.card), border_w: 1.0, border: .Some(l.rule) })
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        if !title.is_empty() {
+            v.row("title", ui.Box { h: .Fixed(34.0), align: .Center, pad: ui.Insets { left: inset } }) { mut v =>
+                say(s, mut v, mut p, "t", title, 14.0, SEMIBOLD, l.ink, w - 2.0 * inset)
+            }
+        }
+        v.col("card", ui.Box { w: .Fixed(w), h: .Hug, style: st, gap, pad: ui.Insets.xy(inset, vertical) }) { mut v => body(mut v, mut p, w - 2.0 * inset) }
+    }
+}
+/// "a|b=B" as choices: a key, and its label when that differs.
+priv fn opts(text: str) -> Vec<(str, str)> {
+    [match spot(e, "=") { .Some(i) => (e[0..i].clone(), e[i + 1..e.len()].clone()), .None => (e.clone(), e.clone()) } for e in std.text.split(text, "|")]
+}
+priv fn pref_text(s: State, key: str) -> str {
+    let v = s.pref().get(key)
+    if v.raw.starts_with("\"") { v.text() } else if v.raw == "null" { "" } else { v.raw.clone() }
+}
+priv fn sw(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, label: str, key: str, about: str = "", inverted: bool = false, off: bool = false) {
+    let on = s.pref().b(key)
+    setting(s, mut v, mut p, key, w, Set { label: label.clone(), about: about.clone(), flip: flip_of(on != inverted), off }, pref(key, "${!on}"))
+}
+priv fn menu_line(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, label: str, key: str, list: Vec<(str, str)>, about: str = "", number: bool = false,
+        most: f32 = 210.0, off: bool = false) {
+    let now = pref_text(s, key)
+    setting(s, mut v, mut p, key, w,
+        Set { label: label.clone(), about: about.clone(), shown: label_in(list, now, now),
+            data: choices(now, if number { "prefNum" } else { "prefText" }, key, list, max(most + 32.0, 188.0)), most, off }, .Tick)
+}
+priv fn link_line(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, label: str, move msg: Msg, line: bool = false, danger: bool = false,
+        off: bool = false) {
+    setting(s, mut v, mut p, key, w, Set { label: label.clone(), link: !danger, danger, line, off }, move msg)
+}
+priv fn web(url: str) -> Msg { act("link", url) }
+priv fn centered(mut v: ui.View<Msg>, key: str, w: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fixed(w), h: .Hug, justify: .Center, align: .Center }) { mut v => body(mut v) }
+}
+
+// The window.
+
+priv fn prefs_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let rail = min(270.0, p.w * 0.339)
+    let page = s.var("prefs")
+    let pw = p.w - rail - 8.0
+    let ph = p.h - 8.0
+    let side = max(14.0, min(35.0, (pw - 478.0) / 5.0))
+    let w = std.f32.floor(pw - 2.0 * side)
+    let gap: f32 = match page { "Profile" => 0.0, "Accounts" => 0.0, "Notifications" => 14.0, "Hotkeys" => 11.0, "Devices" => 11.0, "AI" => 20.0, _ => 22.0 }
+    let ground = if among(page, "Profile Accounts Hotkeys Devices Storage") { l.paper } else { l.panel }
+    window(s, mut v, mut p, l.sidebar) { mut v, mut p =>
+        prefs_rail(s, mut v, mut p, rail)
+        place(mut v, "page", rail + 4.0, 4.0, pw, ph) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(ground), radius: 10.0, clip_children: true, shadow_blur: 26.0, shadow_alpha: if l.dark { 0.4 } else { 0.13 },
+                transition: .Curve(M_QUICK) })
+            let pg = v.style(ui.Style { fade_enter: true, enter_dy: 6.0, transition: .Curve(M_QUICK) })
+            v.stack("paper", ui.Box { style: st, ..fixed(pw, ph) }) { mut v =>
+                v.stack("pg:$page", ui.Box { h: .Fill, style: pg }) { mut v =>
+                    pane(mut v, p.win.clone(), "p:$page",
+                            ui.Box { h: .Fill, gap, pad: ui.Insets { left: side, right: side, top: 12.0, bottom: 24.0 } }) { mut v =>
+                        match page {
+                            "Profile" => profile_page(s, mut v, mut p, w)
+                            "Accounts" => accounts_page(s, mut v, mut p, w)
+                            "Beeper Links" => links_page(s, mut v, mut p, w)
+                            "Appearance" => looks_page(s, mut v, mut p, w)
+                            "Notifications" => alerts_page(s, mut v, mut p, w)
+                            "Hotkeys" => keys_page(s, mut v, mut p, w)
+                            "Devices" => devices_page(s, mut v, mut p, w)
+                            "AI" => ai_page(s, mut v, mut p, w)
+                            "Beeper Plus" => plus_page(s, mut v, mut p, w)
+                            "Integrations" => apps_page(s, mut v, mut p, w)
+                            "Storage" => storage_page(s, mut v, mut p, w)
+                            "Stickers" => packs_page(s, mut v, mut p, w)
+                            "About" => about_page(s, mut v, mut p, w)
+                            _ => general_page(s, mut v, mut p, w)
+                        }
+                    }
+                }
+            }
+        }
+        prefs_pops(s, mut v, mut p)
+        picker(s, mut v, mut p)
+    }
+}
+priv fn prefs_rail(s: State, mut v: ui.View<Msg>, mut p: Pen, rail: f32) {
+    let l = p.look
+    let list = page_list(s)
+    let now = if s.var("prefs") == "Stickers" { "General" } else { s.var("prefs") }
+    let w = rail - 16.0
+    place(mut v, "title", 18.0, 19.0, w, 24.0) { mut v => say(s, mut v, mut p, "t", "Settings", 17.0, SEMIBOLD, l.ink) }
+    place(mut v, "filter", 10.0, 52.0, w - 4.0, 32.0) { mut v =>
+        input(s, mut v, mut p, "prefs:filter",
+            FieldBox { w: w - 4.0, h: 32.0, round: 9.0, size: 13.0, glyph: "search", hint: "Search Settings", clear: true, fill: l.hover })
+    }
+    place(mut v, "pages", 8.0, 92.0, w, p.h - 105.0) { mut v => pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill }) { mut v =>
+        if list.is_empty() {
+            v.row("none", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets { left: 12.0 } }) { mut v =>
+                say(s, mut v, mut p, "t", "No matching settings", 13.0, REGULAR, l.sub)
+            }
+        }
+        for i in 0..list.len() {
+            let e = list[i]
+            let user = e.name == "Profile"
+            let on = e.name == now
+            let h: f32 = if user { 46.0 } else { 44.0 }
+            let st = v.style(ui.Style { radius: 10.0, bg: .Some(if on { selected_row(l) } else { CLEAR }), hover_bg: if on { .None } else { .Some(l.hover) },
+                transition: .Curve(M_QUICK) })
+            let pill = v.style(ui.Style { radius: 1.5, bg: .Some(l.blue), transition: .Curve(M_PILL) })
+            v.stack(e.name, ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+                v.on_click(act("settings", e.name))
+                if on {
+                    place(mut v, "pill", 1.0, (h - 20.0) / 2.0, 3.0, 20.0) { mut v =>
+                        v.rect("r", ui.Box { style: pill, ..fixed(3.0, 20.0) })
+                        v.shared("prefs-pill")
+                    }
+                }
+                let x: f32 = 46.0
+                if user {
+                    place(mut v, "a", 8.0, 9.0, 28.0, 28.0) { mut v =>
+                        avatar(s, mut v, mut p, "a", Face { blank: true, size: 28.0, url: s.prop("chat.profile").s("avatar"), back: l.sidebar })
+                    }
+                }
+                else {
+                    place(mut v, "g", 12.0, 12.0, 20.0, 20.0) { mut v =>
+                        v.row("g", ui.Box { style: v.style(ui.Style { radius: 6.0, bg: .Some(hex(e.color)) }), ..centred(20.0, 20.0) }) { mut v =>
+                            glyph(mut v, "g", e.glyph, 13.0, WHITE)
+                        }
+                    }
+                }
+                let mark = if user { plan_of(s) } else if e.name == "Accounts" { "${accounts(s).len()}" } else { "" }
+                let bh: f32 = if user { 20.0 } else { 18.0 }
+                let bw = if mark.is_empty() { 0.0 } else { max(18.0, std.f32.ceil(words_w(s, mut v, mut p, mark, 10.0, MEDIUM)) + 12.0) }
+                let tw = w - x - (if bw > 0.0 { bw + 14.0 } else { 7.0 })
+                place(mut v, "t", x, 0.0, tw, h) { mut v =>
+                    v.row("t", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                        say(s, mut v, mut p, "t", if user { s.prop("chat.me").text() } else { e.name }, if user { 13.0 } else { 14.0 },
+                            if user || on { SEMIBOLD } else { REGULAR }, l.ink, tw)
+                    }
+                }
+                if bw > 0.0 {
+                    place(mut v, "b", w - bw - 8.0, (h - bh) / 2.0, bw, bh) { mut v =>
+                        v.row("b", ui.Box { style: v.style(ui.Style { radius: bh / 2.0, bg: .Some(l.soft) }), ..centred(bw, bh) }) { mut v =>
+                            say(s, mut v, mut p, "t", mark, 10.0, MEDIUM, l.ink)
+                        }
+                    }
+                }
+            }
+        }
+    } }
+    if !s.prop("chat.online").yes() {
+        place(mut v, "off", 8.0, p.h - 30.0, 57.0, 23.0) { mut v =>
+            v.row("o", ui.Box { style: v.style(ui.Style { radius: 12.0, bg: .Some(l.paper), ..shadowed(l, 11.0) }), ..centred(57.0, 23.0) }) { mut v =>
+                say(s, mut v, mut p, "t", "Offline", 11.0, REGULAR, l.ink)
+            }
+        }
+    }
+}
+
+// General.
+
+priv const LANGUAGES: str = "system=System|en=English|de=Deutsch|es=Español|fr=Français|ja=日本語|pt=Português do Brasil"
+priv const AFTER: str = "Select next chat|Select previous chat|Stay in chat|Deselect chat"
+priv const FIRST_TIMES: str = "[\"In an hour\",\"In two hours\",\"This evening\",\"Tomorrow\",\"This weekend\",\"Next week\"]"
+priv fn old_chats(s: State) -> Vec<str> {
+    let which = s.var("prefs:target")
+    [r.s("id") for r in idle_rooms(s, s.num("prefs:days", 3)) if which == "All" || which == "Read" && !r.b("marked") && r.i("unread") == 0
+        || which == "Muted" && r.b("muted")]
+}
+priv fn general_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let pr = s.pref()
+    v.col("about", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        v.col("t", ui.Box { h: .Hug, pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0, bottom: 17.0 } }) { mut v =>
+            para(s, mut v, mut p, "t", "These settings apply to Bleeper on this computer. Your connected networks keep their own settings.", 13.0, REGULAR,
+                l.sub, w - 24.0, 0, .Start, 1.26)
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.outline) }) })
+    }
+    sheet(s, mut v, mut p, "clock", w, "", { mut v, mut p, w =>
+        menu_line(s, mut v, mut p, w, "App language", "interface", opts(LANGUAGES))
+        menu_line(s, mut v, mut p, w, "Time format", "clock", opts("12-hour|24-hour"))
+    })
+    sheet(s, mut v, mut p, "archive", w, "", { mut v, mut p, w =>
+        menu_line(s, mut v, mut p, w, "After archive", "afterArchive", opts(AFTER))
+        setting(s, mut v, mut p, "read", w, Set { label: "Mark chats as read when archiving", flip: flip_of(pr.b("archiveRead")), line: true },
+            pref("archiveRead", "${!pr.b("archiveRead")}"))
+        let n = old_chats(s).len()
+        let days = s.var("prefs:days")
+        v.row("bulk", ui.Box { h: .Hug, gap: 7.0, align: .Center, pad: ui.Insets.xy(0.0, 13.0) }) { mut v =>
+            say(s, mut v, mut p, "a", "Archive", 13.0, REGULAR, l.ink)
+            choice(s, mut v, mut p, "b", lower(s.var("prefs:target")), choices(s.var("prefs:target"), "setVar", "prefs:target", opts("All|Read|Muted")),
+                ChoiceLook {})
+            say(s, mut v, mut p, "c", "chats older than", 13.0, REGULAR, l.ink)
+            choice(s, mut v, mut p, "d", "$days days",
+                choices(days, "setVar", "prefs:days", opts("3=3 days|7=7 days|14=14 days|30=30 days|60=60 days|90=90 days|120=120 days|365=365 days")),
+                ChoiceLook {})
+            button(s, mut v, mut p, "e", "Archive $n chats", ButtonLook { h: 27.0, round: 5.0, off: n == 0 }, act("prefsArchive"))
+        }
+    })
+    let rule = s.prop("chat.archiveRule")
+    let kind = rule.s("kind")
+    let wait = if rule.get("delay_ms").raw.is_empty() { 600000 } else { rule.i("delay_ms") }
+    sheet(s, mut v, mut p, "auto", w, "Auto-Archive", { mut v, mut p, w =>
+        let kinds = opts("=Never|after_reply=After I reply|after_read=After I read")
+        setting(s, mut v, mut p, "kind", w,
+            Set { label: "Automatically archive chats", about: "Pinned chats, reminders and Low Priority chats stay in place.",
+                shown: label_in(kinds, kind, kind), data: choices(kind, "autoKind", "$wait", kinds, 242.0), line: !kind.is_empty() }, .Tick)
+        if !kind.is_empty() {
+            let waits = opts("0=Immediately|60000=1 minute|300000=5 minutes|600000=10 minutes|1800000=30 minutes|3600000=1 hour|14400000=4 hours|43200000=12 hours|86400000=1 day|259200000=3 days|604800000=7 days|2592000000=30 days")
+            if label_in(waits, "$wait", "").is_empty() { waits.push(("$wait", elapsed(wait))) }
+            setting(s, mut v, mut p, "wait", w,
+                Set { label: "Delay", shown: label_in(waits, "$wait", ""), data: choices("$wait", "autoWait", kind, waits, 242.0), line: true }, .Tick)
+            let n = ask(s, mut p, "archiveCandidates", "").items().len()
+            setting(s, mut v, mut p, "now", w,
+                Set { label: "Archive existing chats", about: if n > 0 { "" } else { "No chats match this rule." },
+                    action: "Archive matching chats${if n > 0 { " ($n)" } else { "" }}", off: n == 0 }, act("autoNow"))
+        }
+    })
+    sheet(s, mut v, mut p, "after", w, "", { mut v, mut p, w =>
+        menu_line(s, mut v, mut p, w, "After marking a chat read or unread", "afterRead", opts(AFTER))
+        menu_line(s, mut v, mut p, w, "Double-click a message to", "doubleMessage",
+            opts("Do nothing|Reply=Quote & reply|React=React with ${pr.s("quickEmoji")}|Picker=Open reaction picker|Edit|Copy|Forward|Menu=Show menu"))
+    })
+    sheet(s, mut v, mut p, "writing", w, "", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Include timestamps when copying messages with Ctrl+C", "copyTimestamps")
+        link_line(s, mut v, mut p, "stickers", w, "Stickers", act("settings", "Stickers"))
+        sw(s, mut v, mut p, w, "Enable emoji autocomplete", "autoEmoji")
+        sw(s, mut v, mut p, w, "Send a GIF as soon as it’s picked", "sendGIF")
+        sw(s, mut v, mut p, w, "Play voice notes one after another", "autoVoice")
+        let mics: Vec<(str, str)> = [("", "Same as system")]
+        for m in ask(s, mut p, "media.microphones", "").texts() { mics.push((m.clone(), m.clone())) }
+        menu_line(s, mut v, mut p, w, "Microphone", "microphone", mics)
+        sw(s, mut v, mut p, w, "Leave typed emoticons as text", "emoticons", "", true)
+        sw(s, mut v, mut p, w, "Copy login codes when they arrive", "copyCodes", "Copies sign-in codes to your system clipboard, including codes in muted chats.")
+        menu_line(s, mut v, mut p, w, "The ↑ key in an empty message box", "arrowUp", opts("Move focus to the message list=Go to the messages|Edit last message"), "", false, 225.0)
+    })
+    sheet(s, mut v, mut p, "sending", w, "Sending", { mut v, mut p, w =>
+        menu_line(s, mut v, mut p, w, "Undo send", "undoSend",
+            opts("0=Off|2=2 seconds|3=3 seconds|5=5 seconds|10=10 seconds|20=20 seconds|30=30 seconds|60=60 seconds"),
+            "Wait before sending so you can take a message back.", true)
+        if pr.i("undoSend") > 0 { sw(s, mut v, mut p, w, "Click a waiting message to take it back", "undoClick") }
+        sw(s, mut v, mut p, w, "Nudges", "nudges", "Send and receive nudges in Beeper chats.")
+    })
+    quick_card(s, mut v, mut p, w)
+    let me = s.prop("chat.profile")
+    sheet(s, mut v, mut p, "privacy", w, "Privacy", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Send read receipts", "receipts")
+        sw(s, mut v, mut p, w, "Show typing indicators to others", "typing")
+        sw(s, mut v, mut p, w, "Incognito Mode", "incognito", "Wait until you reply before marking messages as read.")
+        if pr.b("incognito") { sw(s, mut v, mut p, w, "Show typing indicators in Incognito Mode", "incognitoTyping") }
+        link_line(s, mut v, mut p, "blocked", w, "Blocked users", act("dialog", "blocked"))
+        if s.prop("chat.canBridge").yes() { sw(s, mut v, mut p, w, "Sync message drafts", "syncDrafts") }
+        let hidden = me.get("analyticsDisabled").raw
+        if hidden == "true" || hidden == "false" {
+            setting(s, mut v, mut p, "analytics", w,
+                Set { label: "Share Beeper analytics", about: "Manage the analytics preference on your Beeper account.", flip: flip_of(hidden == "false") },
+                tell("settingsAction", "\"analytics\",{\"value\":${hidden == "false"}}"))
+        }
+    })
+    let times = pr.strs("timeSuggestions")
+    sheet(s, mut v, mut p, "times", w, "Time Suggestions", { mut v, mut p, w =>
+        note(s, mut v, mut p, "t", "Choose up to eight shortcuts for reminders and scheduling. Try “7am tomorrow”, “In 3 weeks”, or “Next Monday”.", w)
+        for i in 0..times.len() {
+            let at = suggested(s.clock(), times[i])
+            v.row_ix(i, ui.Box { h: .Fixed(27.0), gap: 8.0, align: .Center }) { mut v =>
+                say(s, mut v, mut p, "a", times[i], 13.0, SEMIBOLD, l.ink, w * 0.5)
+                say(s, mut v, mut p, "b", if at > 0 { s.clock().when(at) } else { "Already passed" }, 11.0, REGULAR, l.sub, w * 0.4)
+                v.space()
+                icon_button(s, mut v, mut p, "x", "x", IconLook { size: 25.0, icon: 13.0 }, act("timeDrop", "$i"))
+            }
+        }
+        v.row("buttons", ui.Box { h: .Hug, gap: 6.0, justify: .End, pad: ui.Insets { top: 7.0 } }) { mut v =>
+            button(s, mut v, mut p, "a", "Add", ButtonLook { h: 24.0, round: 6.0, off: times.len() >= 8 },
+                act("dialog", "text", "{\"title\":\"Add Time Suggestion\",\"label\":\"In 2 days\",\"button\":\"Add\",\"limit\":42,\"do\":\"timeAdd\"}"))
+            button(s, mut v, mut p, "b", "Reset", ButtonLook { h: 24.0, round: 6.0 }, pref("timeSuggestions", FIRST_TIMES))
+        }
+        let list: Vec<(str, str)> = [("", "First suggestion")]
+        for t in times { list.push((t.clone(), t.clone())) }
+        menu_line(s, mut v, mut p, w, "Default for reminders", "remindDefault", list)
+        menu_line(s, mut v, mut p, w, "Remind me later", "remindWhen", opts("no_reply=If no reply|always=Always"))
+        menu_line(s, mut v, mut p, w, "Usual time for Send Later", "sendDefault", list)
+        menu_line(s, mut v, mut p, w, "Send later", "sendWhen", opts("no_reply=If no reply|always=Regardless"))
+        sw(s, mut v, mut p, w, "Archive while a reminder is set", "archiveOnRemind")
+    }, 13.0, 12.0)
+    sheet(s, mut v, mut p, "files", w, "", { mut v, mut p, w =>
+        setting(s, mut v, mut p, "folder", w, Set { label: "Downloads location", about: pr.s("downloadFolder"), action: "Change", line: true },
+            act("prefsFolder"))
+        sw(s, mut v, mut p, w, "Prefetch media", "prefetch",
+            "Load recent chats and their photos, videos and voice notes before you open them. Turn this off to save data.")
+        sw(s, mut v, mut p, w, "Always ask where to save files before downloading", "alwaysAsk")
+    })
+    sheet(s, mut v, mut p, "start", w, "", { mut v, mut p, w =>
+        let auto = s.prop("chat.autostart").yes()
+        setting(s, mut v, mut p, "auto", w, Set { label: "Launch at login", flip: flip_of(auto) }, tell("setAutostart", "${!auto}"))
+        sw(s, mut v, mut p, w, "Keep Bleeper minimized on launch", "minimized")
+        sw(s, mut v, mut p, w, "Quit Bleeper when closing the main window", "quitOnClose")
+    })
+}
+priv fn quick_card(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let list = s.pref().list("quickReplies")
+    sheet(s, mut v, mut p, "quick", w, "Quick Replies", { mut v, mut p, w =>
+        note(s, mut v, mut p, "t", "Type ’ in the composer, or use the + menu, to insert a saved reply. Available variables: {username}, {first_name}, {last_name}, {full_name}, {phone_number} and {email}.", w)
+        for i in 0..list.len() {
+            let e = list[i]
+            let files = e.strs("files").len()
+            v.row_ix(i, ui.Box { h: .Fixed(42.0), align: .Center }) { mut v =>
+                v.col("t", ui.Box { w: .Fixed(w - 70.0), h: .Hug, gap: 2.0 }) { mut v =>
+                    say_own(s, mut v, mut p, "a", e.s("name"), 13.0, SEMIBOLD, l.ink, w - 70.0)
+                    say_own(s, mut v, mut p, "b", "${flat(e.s("text"))}${if files > 0 { "  · ${s.t("$files files")}" } else { "" }}", 12.0, REGULAR,
+                        l.sub, w - 70.0)
+                }
+                v.space()
+                icon_button(s, mut v, mut p, "e", "pencil", IconLook { hint: "Edit" }, act("quickEdit", "$i"))
+                icon_button(s, mut v, mut p, "x", "trash-2", IconLook { hint: "Delete" }, act("quickDrop", "$i"))
+            }
+        }
+        if !s.on("prefs:qr") {
+            v.row("add", ui.Box {}) { mut v =>
+                button(s, mut v, mut p, "b", "Add Quick Reply", ButtonLook { h: 28.0, glyph: "plus" }, act("quickEdit", "${list.len()}"))
+            }
+        }
+        else {
+            let files = picked_ids(s, "prefs:qrFiles")
+            v.col("form", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                input(s, mut v, mut p, "prefs:qrName", FieldBox { w, hint: "Name", round: 8.0 })
+                memo(s, mut v, mut p, "prefs:qrBody", w, 64.0, 150.0, "Message")
+                for i in 0..files.len() {
+                    item_row(s, mut v, mut p, "f$i", w, RowLook { h: 30.0, glyph: "paperclip", label: "${base_name(files[i])} · Remove" },
+                        act("listFlip", "prefs:qrFiles", files[i]))
+                }
+                v.row("b", ui.Box { gap: 7.0, justify: .End }) { mut v =>
+                    button(s, mut v, mut p, "a", "Attach…", ButtonLook { kind: .Subtle }, act("quickFiles"))
+                    button(s, mut v, mut p, "c", "Cancel", ButtonLook {}, set("prefs:qr", ""))
+                    button(s, mut v, mut p, "s", "Save", ButtonLook { kind: .Primary, off: s.edit("prefs:qrBody").trim().is_empty() && files.is_empty() },
+                        act("quickSave"))
+                }
+            }
+        }
+    }, 13.0, 12.0, 9.0)
+}
+
+// Appearance.
+
+priv const TOOLS: str = "Emoji Picker|Record Audio|Talk to Type|GIFs|Stickers|Send File|Photo or Video|Send Later|Poll|Location|Contact|Nudge|Quick Replies|None"
+priv fn one_emoji(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, side: f32, pick: str) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: side / 2.0, bg: .Some(l.soft), hover_bg: .Some(tint(l.soft, l.hover)) })
+    v.row(key, ui.Box { style: st, ..centred(side, side) }) { mut v => say(s, mut v, mut p, "t", text, 14.0, REGULAR, l.ink) }
+    opens(mut v, p.roll, "prefEmoji", pick)
+}
+priv fn theme_card(s: State, mut v: ui.View<Msg>, mut p: Pen, name: str, w: f32) {
+    let l = p.look
+    let on = pref_text(s, "theme") == name
+    let dark = name == "Dark"
+    let back = v.style(ui.Style { radius: 10.0, gradient: .Some(ui.Gradient { from: hex(0x0eb9eb), to: hex(0x883bd6) }), border_w: if on { 3.0 } else { 0.0 },
+        border: .Some(l.blue) })
+    let screen = v.style(ui.Style { radius: 6.0, clip_children: true, bg: .Some(if dark { hex(0x25232d) } else { hex(0xfefefe) }) })
+    let iw = w - 14.0
+    v.col(name, ui.Box { w: .Fixed(w), h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        v.stack("p", ui.Box { style: back, ..fixed(w, 70.0) }) { mut v =>
+            v.on_click(pref("theme", q(name)))
+            place(mut v, "s", 7.0, 7.0, iw, 56.0) { mut v => v.stack("s", ui.Box { style: screen, ..fixed(iw, 56.0) }) { mut v =>
+                fill(mut v, "a", 0.0, 0.0, iw * 0.33, 56.0, ui.Style { bg: .Some(if dark { hex(0x484455) } else { hex(0xdedfe6) }) })
+                fill(mut v, "b", iw * 0.42, 10.0, iw * 0.39, 11.0, ui.Style { radius: 6.0, bg: .Some(if dark { hex(0x544d5e) } else { hex(0xe7e7ec) }) })
+                fill(mut v, "c", iw * 0.59, 30.0, iw * 0.36, 11.0, ui.Style { radius: 6.0, bg: .Some(l.accent) })
+                if name == "System" { fill(mut v, "d", iw * 0.51, -18.0, iw, 100.0, ui.Style { rotation: 24.0, bg: .Some(hex(0x171b2b, 0.655)) }) }
+            } }
+        }
+        button(s, mut v, mut p, "b", name, ButtonLook { h: 24.0, kind: if on { .Primary } else { .Subtle }, ink: if on { WHITE } else { l.ink } },
+            pref("theme", q(name)))
+    }
+}
+priv fn looks_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let pr = s.pref()
+    sheet(s, mut v, mut p, "list", w, "Chat List", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Show sidebar", "sidebar")
+        sw(s, mut v, mut p, w, "Show pinned chats like other chats", "regularPins")
+        sw(s, mut v, mut p, w, "Count unread messages", "unreadCount")
+        sw(s, mut v, mut p, w, "Show message previews", "previews")
+        sw(s, mut v, mut p, w, "Compact chat list", "compact")
+        sw(s, mut v, mut p, w, "Show network icons", "networkIcons")
+        sw(s, mut v, mut p, w, "Colorize network icons", "colorNetworks", "", false, !pr.b("networkIcons"))
+        menu_line(s, mut v, mut p, w, "Button shown when pointing at a chat", "hoverAction",
+            opts("Archive|Mark Read=Mark as Read/Unread|Mute|Menu=Open Context Menu|None=Do nothing"))
+        menu_line(s, mut v, mut p, w, "Double-click a chat to", "doubleChat",
+            opts("Open in New Window|Show Chat Info|Archive|Mark Read=Mark as Read/Unread|Mute=Mute/Unmute|Low=Move to Low Priority/Inbox|Do nothing"))
+    })
+    sheet(s, mut v, mut p, "view", w, "Conversation View", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Show message timestamps", "timestamps")
+        sw(s, mut v, mut p, w, "Hide deleted messages", "showDeleted", "", true)
+        sw(s, mut v, mut p, w, "Enable message animations", "animate")
+        sw(s, mut v, mut p, w, "Autoplay GIFs", "gifAutoplay")
+        sw(s, mut v, mut p, w, "Play animated avatars and emoji", "animateAvatars")
+        sw(s, mut v, mut p, w, "Mark chats that are in Incognito Mode", "incognitoIcon")
+        sw(s, mut v, mut p, w, "Balance message text", "balance")
+        sw(s, mut v, mut p, w, "Show delivery and read receipts", "receiptIcons")
+        sw(s, mut v, mut p, w, "Load content from other sites without asking", "embeds")
+        sw(s, mut v, mut p, w, "Show quick reactions", "quickReactions")
+        if pr.b("quickReactions") { for mode in ["Frequent", "Custom"] {
+            let own = mode == "Custom"
+            v.row("q$mode", ui.Box { h: .Fixed(35.0), gap: 6.0, align: .Center }) { mut v =>
+                item_row(s, mut v, mut p, "r", if own { 114.0 } else { 245.0 },
+                    RowLook { h: 32.0, glyph: if pr.s("quickMode") == mode { "circle-check" } else { "circle-small" },
+                        label: if own { "Custom" } else { "Use my most frequent emoji" } }, pref("quickMode", q(mode)))
+                if own { let set_ = pr.strs("reactions"); for i in 0..set_.len() { one_emoji(s, mut v, mut p, "e$i", set_[i], 29.0, "react:$i") } }
+            }
+        } }
+        v.row("quick", ui.Box { h: .Hug, align: .Center, min_h: 44.0 }) { mut v =>
+            v.col("t", ui.Box { w: .Fixed(w - 60.0), h: .Hug, gap: 4.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                say(s, mut v, mut p, "a", "Quick reaction emoji", 13.0, REGULAR, l.ink)
+                para(s, mut v, mut p, "b", "Used by the quick react keyboard shortcut.", 13.0, REGULAR, l.sub, w - 60.0, 0, .Start, 1.26)
+            }
+            v.space()
+            one_emoji(s, mut v, mut p, "e", pr.s("quickEmoji"), 29.0, "quickEmoji")
+        }
+        sw(s, mut v, mut p, w, "Offer reactions on the selected message", "selectedReactions")
+        sw(s, mut v, mut p, w, "Show feedback widget", "feedback")
+        sw(s, mut v, mut p, w, "Show membership events", "showEvents")
+        sw(s, mut v, mut p, w, "Include hidden events in chats", "showHidden", "Lists reactions, edits and votes where they happened.")
+    })
+    sheet(s, mut v, mut p, "composer", w, "Composer", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Enable spellcheck", "spellcheck")
+        sw(s, mut v, mut p, w, "Show formatting menu", "formatting")
+        sw(s, mut v, mut p, w, "Format Markdown when sending", "markdown")
+        sw(s, mut v, mut p, w, "Point at the emoji button to open it", "emojiHover")
+        sw(s, mut v, mut p, w, "Send links without previews", "disableLinkPreview", "Generating a preview contacts the linked site as you type.")
+        sw(s, mut v, mut p, w, "Share location", "shareLocation", "Show Share Location in the composer.")
+        menu_line(s, mut v, mut p, w, "Primary composer button", "composerFirst", opts(TOOLS))
+        menu_line(s, mut v, mut p, w, "Secondary composer button", "composerSecond", opts(TOOLS))
+    })
+    let icon = pr.s("appIcon")
+    sheet(s, mut v, mut p, "app", w, "App", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Show tray icon", "tray")
+        setting(s, mut v, mut p, "icon", w,
+            Set { label: "Custom app icon", about: if icon.is_empty() { "For the window and system tray" } else { base_name(icon) },
+                action: if icon.is_empty() { "Choose…" } else { "Reset" } }, if icon.is_empty() { act("prefsIcon") } else { pref("appIcon", "\"\"") })
+        sw(s, mut v, mut p, w, "Show a hand cursor over buttons", "handCursor")
+        menu_line(s, mut v, mut p, w, "Badge count", "badge", opts("Unread Chats|Unread Messages|None"))
+        menu_line(s, mut v, mut p, w, "Zoom", "zoom", [("${n * 10}", "${n * 10}%") for n in 8..17i64], "", true)
+    })
+    sheet(s, mut v, mut p, "theme", w, "Theme", { mut v, mut p, w =>
+        let side = min(118.0, w / 3.0 - 12.0)
+        v.row("cards", ui.Box { h: .Hug, gap: 10.0, justify: .Center }) { mut v =>
+            for name in ["Light", "Dark", "System"] { theme_card(s, mut v, mut p, name, side) }
+        }
+        say(s, mut v, mut p, "t", "Theme color", 13.0, REGULAR, l.ink)
+        swatches(s, mut v, mut p, "tint", w, pr.s("themeColor"), "prefText", "themeColor")
+    }, 13.0, 17.0, 12.0)
+    let wall = pr.s("wallpaper")
+    sheet(s, mut v, mut p, "chat", w, "Chat Appearance", { mut v, mut p, w =>
+        let st = v.style(ui.Style { radius: 11.0, border_w: 1.0, border: .Some(l.outline), clip_children: true,
+            bg: .Some(if wall.starts_with("#") { parse_color(wall, l.paper) } else { l.paper }) })
+        v.stack("show", ui.Box { style: st, ..fixed(w, 104.0) }) { mut v =>
+            if rooted(wall) {
+                let a = px(s, w)
+                let b = px(s, 104.0)
+                if picture(s, mut p, "wall|$a|$b|$wall", "\"file\":${q(wall)},\"w\":$a,\"h\":$b,\"cover\":true,\"radius\":${px(s, 11.0)}") is .Some(im) {
+                    v.image("i", ui.Size { w, h: 104.0 }, im.0)
+                }
+            }
+            place(mut v, "a", 14.0, 14.0, w - 28.0, 32.0) { mut v =>
+                v.row("r", ui.Box {}) { mut v =>
+                    button(s, mut v, mut p, "b", "Pick a wallpaper and bubble color", ButtonLook { h: 32.0 }, act("toast", "Choose a color or image below."))
+                }
+            }
+            place(mut v, "b", 14.0, 58.0, w - 28.0, 32.0) { mut v =>
+                v.row("r", ui.Box { justify: .End }) { mut v =>
+                    button(s, mut v, mut p, "b", "Only you see your chat theme", ButtonLook { h: 32.0, kind: .Primary, fill: l.accent },
+                        act("toast", "Changes are saved on this device."))
+                }
+            }
+        }
+        say(s, mut v, mut p, "t", "Bubble color", 13.0, REGULAR, l.ink)
+        swatches(s, mut v, mut p, "bubble", w, pr.s("accent"), "accentPick", "")
+        say(s, mut v, mut p, "u", "Wallpaper", 13.0, REGULAR, l.ink)
+        swatches(s, mut v, mut p, "wall", w, wall, "prefText", "wallpaper", true)
+        menu_line(s, mut v, mut p, w, "Text size", "textSize",
+            [("$n", "$n px") for n in [9i64, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 28, 32, 36]], "", true)
+    }, 13.0, 14.0, 11.0)
+}
+
+// Notifications.
+
+priv fn sound_line(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, key: str) {
+    let now = pref_text(s, key)
+    let shown = if rooted(now) { base_name(now) } else { or(now, "Default") }
+    setting(s, mut v, mut p, key, w,
+        Set { label: "Sound", shown, data: choices(or(now, "Default"), "soundPick", key, opts("Default|None|Choose sound…"), 242.0) }, .Tick)
+}
+priv fn alerts_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let pr = s.pref()
+    sheet(s, mut v, mut p, "main", w, "General", { mut v, mut p, w =>
+        menu_line(s, mut v, mut p, w, "Sound effects", "soundEffects", opts("Never|Sent=Only for sent messages|Received=Only for received messages|Always"))
+        v.row("vt", ui.Box { h: .Fixed(32.0) }) { mut v => say(s, mut v, mut p, "t", "Sound effect volume", 13.0, REGULAR, l.ink) }
+        slider(mut v, "volume", w, 40.0, pr.f("volume").to_f32() / 100.0, l.blue, "prefVolume", "")
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.outline) }) })
+        sw(s, mut v, mut p, w, "Message notifications", "notifications")
+        sound_line(s, mut v, mut p, w, "sound")
+        sw(s, mut v, mut p, w, "Group message notifications", "groups")
+        sound_line(s, mut v, mut p, w, "groupSound")
+        sw(s, mut v, mut p, w, "Message request notifications", "requests")
+        sound_line(s, mut v, mut p, w, "requestSound")
+        sw(s, mut v, mut p, w, "Notify while Bleeper is in use", "focused")
+        sw(s, mut v, mut p, w, "Notify about reactions", "reactionAlerts")
+        sw(s, mut v, mut p, w, "Notify about typing", "typingAlerts")
+        sw(s, mut v, mut p, w, "Let mentions through while away", "mentionsAway",
+            "Mentions and replies come through while a label is muted outside its Active Hours. The chat stays in your inbox until you read it.")
+        sw(s, mut v, mut p, w, "Offer new Active Hours after a time zone change", "askZone")
+        menu_line(s, mut v, mut p, w, "Delay notifications for", "notificationDelay",
+            opts("0=0 seconds (disabled)|3=3 seconds|5=5 seconds|10=10 seconds|15=15 seconds|30=30 seconds|60=1 minute|120=2 minutes|300=5 minutes"), "", true)
+        v.col("d1", ui.Box { h: .Hug, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+            note(s, mut v, mut p, "t", "Group messages from the same chat into one notification. Sign-in codes always arrive immediately.", w)
+        }
+        menu_line(s, mut v, mut p, w, "Remind me about unread messages after", "repeat",
+            opts("0=Never|30=30 seconds|60=1 minute|120=2 minutes|180=3 minutes|300=5 minutes|600=10 minutes|900=15 minutes|3600=1 hour"), "", true)
+        v.col("d2", ui.Box { h: .Hug, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+            note(s, mut v, mut p, "t", "If the chat is still unread, the notification will repeat once.", w)
+        }
+    })
+    sheet(s, mut v, mut p, "own", w, "Account Sounds", { mut v, mut p, w => for a in accounts(s) {
+        let list = opts("Inherit=Use Message Sound|Default|None|Choose sound…")
+        let now = or(pr.get("accountSounds").s(a.s("id")), "Inherit")
+        setting(s, mut v, mut p, a.s("id"), w,
+            Set { label: or(or(a.s("service"), a.s("name")), "Beeper"), about: a.s("name"),
+                shown: if rooted(now) { base_name(now) } else { label_in(list, now, now) },
+                data: choices(now, "accountSound", a.s("id"), list, 242.0) }, .Tick)
+    } })
+    let until = pr.i("pausedUntil")
+    let paused = until > s.now
+    sheet(s, mut v, mut p, "privacy", w, "Privacy", { mut v, mut p, w =>
+        let list = opts("Name and message|Name only|Private")
+        let now = pref_text(s, "notificationDetail")
+        setting(s, mut v, mut p, "show", w,
+            Set { label: "Show", shown: now, data: choices(now, "prefText", "notificationDetail", list, 242.0), line: true }, .Tick)
+        setting(s, mut v, mut p, "pause", w,
+            Set { label: if paused { "Paused until ${s.clock().when(until)}" } else { "Pause notifications" },
+                action: if paused { "Resume" } else { "Pause…" } }, if paused { pref("pausedUntil", "0") } else { act("dialog", "pause") })
+        link_line(s, mut v, mut p, "test", w, "Send a test notification", tell("settingsAction", "\"testNotification\",{}"))
+    })
+}
+
+// Hotkeys.
+
+priv fn keys_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let rec = s.var("prefs:rec")
+    let find = lower(s.edit("prefs:keys").trim())
+    let on = s.pref().b("globalShortcuts")
+    setting(s, mut v, mut p, "global", w,
+        Set { label: "Global shortcuts", about: "Focus Bleeper or open the Command Bar from any app. Your desktop asks you to approve the keys.",
+            flip: flip_of(on), line: true }, pref("globalShortcuts", "${!on}"))
+    v.row("find", ui.Box { h: .Fixed(29.0), gap: 9.0 }) { mut v =>
+        let bw = button_w(s, mut v, mut p, "Revert all", 87.0)
+        input(s, mut v, mut p, "prefs:keys",
+            FieldBox { w: w - bw - 9.0, h: 29.0, size: 13.0, round: 6.0, glyph: "search", hint: "Search hotkeys…", clear: true })
+        button(s, mut v, mut p, "reset", "Revert all", ButtonLook { h: 29.0, w: bw, round: 6.0 }, act("keysReset"))
+    }
+    v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.outline) }) })
+    if s.on("prefs:keyIssue") { para(s, mut v, mut p, "bad", s.var("prefs:keyIssue"), 13.0, REGULAR, l.danger, w) }
+    let all = tasks()
+    for group in ["Chats", "App", "Messages", "Composer"] {
+        let list: Vec<Task> = [t.clone() for t in all if t.group == group
+            && (find.is_empty() || spot(lower("${t.title} ${s.t(t.title)} ${key_for(s, t.id, t.keys)}"), find) is .Some(_))]
+        if list.is_empty() { continue }
+        v.col(group, ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+            v.row("t", ui.Box { h: .Fixed(39.0) }) { mut v => say(s, mut v, mut p, "t", group, 13.0, REGULAR, l.hint) }
+            for t in list {
+                let key = key_for(s, t.id, t.keys)
+                let wait = rec == t.id
+                let bw = min(153.0, w * 0.35)
+                v.row(t.id, ui.Box { h: .Fixed(38.0), gap: 7.0, align: .Center }) { mut v =>
+                    say(s, mut v, mut p, "t", t.title, 13.0, REGULAR, l.ink, w - bw - 50.0)
+                    v.space()
+                    let st = v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(if wait { l.blue } else { l.outline }),
+                        bg: .Some(if wait { l.input } else { l.paper }) })
+                    v.row("k", ui.Box { style: st, ..centred(bw, 24.0) }) { mut v =>
+                        say(s, mut v, mut p, "t", if wait { "Press shortcut…" } else { or(key, "Set shortcut") }, 12.0, REGULAR,
+                            if wait { l.blue } else if key.is_empty() { l.hint } else { l.ink }, bw - 10.0)
+                    }
+                    let id = t.id.clone()
+                    v.on_input() { move e =>
+                        match e.kind {
+                            .Down { button, clicks: _ } => .Send(if button is .Right { act("keyPut", id, "default") } else { act("keyWait", id) })
+                            _ => .Pass
+                        }
+                    }
+                    toggle(mut v, p, "f", !key.is_empty(),
+                        if !key.is_empty() { act("keyPut", t.id, "") } else if t.keys.is_empty() { act("keyWait", t.id) } else { act("keyPut", t.id,
+                                "default") })
+                }
+            }
+        }
+    }
+    if find.is_empty() { v.col("digits", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        let list = opts("Ctrl|Alt|Ctrl+Alt|Ctrl+Shift|None")
+        for e in [("digitChats", "Key for chats 1–9"), ("digitSpaces", "Key for spaces 1–9")] {
+            let now = pref_text(s, e.0)
+            setting(s, mut v, mut p, e.0, w,
+                Set { label: e.1.clone(), shown: "$now${if now == "None" { "" } else { " + 1–9" }}", data: choices(now, "prefText", e.0, list) }, .Tick)
+        }
+    } }
+    let fixed: Vec<Vec<str>> = [std.text.split(e, "|") for e in std.text.split(FIXED_KEYS, "\n") if find.is_empty() || spot(lower(e), find) is .Some(_)]
+    if !fixed.is_empty() { v.col("fixed", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        v.row("t", ui.Box { h: .Fixed(39.0) }) { mut v => say(s, mut v, mut p, "t", "Always available", 13.0, REGULAR, l.hint) }
+        for i in 0..fixed.len() { v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+            say(s, mut v, mut p, "a", fixed[i][0], 13.0, REGULAR, l.ink, w - 170.0)
+            v.space()
+            say(s, mut v, mut p, "b", fixed[i][1], 12.0, REGULAR, l.hint)
+        } }
+    } }
+    para(s, mut v, mut p, "help", "Click a shortcut to change it. Press Backspace to disable it, or right-click to restore the default.", 12.0,
+        REGULAR, l.hint, w)
+}
+priv const FIXED_KEYS: str = "Select previous message|↑
+Select next message|↓
+Select several messages|Shift+↑ / Shift+↓
+React to the selected message|→
+Quote or edit the selected message|Return
+Unselect chat, or select the first chat|Esc
+Bold text|Ctrl+B
+Italicize text|Ctrl+I
+Strikethrough text|Ctrl+Shift+X
+Format text as code|Ctrl+Shift+C
+Send a pending message right away|Ctrl+Shift+Z"
+/// The number keys that switch chats or spaces.
+priv fn digit_key(s: State, which: str, name: str) -> u64 {
+    let with = pref_text(s, which)
+    if with == "None" { return 0 }
+    for n in key_names(name) {
+        if n.len() != with.len() + 2 || !n.starts_with("$with+") { continue }
+        let c = n.byte(n.len() - 1)
+        if c >= '1' && c <= '9' { return (c - '0').to_u64() }
+    }
+    0
+}
+/// Takes a key while a shortcut is being recorded.
+priv fn key_taken(mut s: State, name: str) -> bool needs { Wire } {
+    let id = s.var("prefs:rec")
+    if id.is_empty() || s.here != "prefs" { return false }
+    if name == "Esc" { s.set("prefs:rec", ""); s.set("prefs:keyIssue", ""); return true }
+    if name == "Backspace" || name == "Del" { key_put(mut s, id, ""); return true }
+    if name.is_empty() { return true }
+    for n in key_names(name) {
+        for t in tasks() { if t.id != id && key_for(s, t.id, t.keys) == n { s.set("prefs:keyIssue", "Already assigned to ${t.title}."); return true } }
+    }
+    let last = name[name.floor_char_boundary(name.len() - 1)..name.len()].clone()
+    if digit_key(s, "digitChats", name) > 0 || digit_key(s, "digitSpaces", name) > 0 || among(name, "Ctrl+Alt+Up Ctrl+Alt+Down Ctrl+=") {
+        s.set("prefs:keyIssue", "That shortcut is reserved for navigation or zoom.")
+        return true
+    }
+    if name == last { s.set("prefs:keyIssue", "Add Ctrl, Shift or Alt to a single character."); return true }
+    key_put(mut s, id, name)
+    true
+}
+priv fn key_put(mut s: State, id: str, value: str) needs { Wire } {
+    let rows: Vec<str> = ["${q(m.0)}:${m.1.raw}" for m in s.pref().get("hotkeys").members() if m.0 != id]
+    if value != "default" { rows.push("${q(id)}:${q(value)}") }
+    s.link.tell("chat", "preference", "\"hotkeys\",{${std.text.join(rows, ",")}}")
+    s.set("prefs:rec", "")
+    s.set("prefs:keyIssue", "")
+}
+
+// AI, Beeper Plus and About.
+
+priv fn ai_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let pr = s.pref()
+    let can = s.prop("chat.canBridge").yes()
+    let langs: Vec<(str, str)> = []
+    for e in ask(s, mut p, "=languageOptions", "").texts() { let f = std.text.split(e, "|"); if f.len() > 1 { langs.push((f[0].clone(), f[1].clone())) } }
+    v.col("about", ui.Box { h: .Hug, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        para(s, mut v, mut p, "t", if can { "Beeper controls access to these features through your subscription. Turn on only the services you want to use." } else { "These features need the Beeper client library. Sign in with the library installed to use them." }, 13.0, REGULAR, l.sub, w - 24.0, 0, .Start, 1.26)
+    }
+    let on = pr.b("textAI")
+    sheet(s, mut v, mut p, "text", w, "General", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Enable text-based AI features", "textAI",
+            "Translation sends one message to OpenAI through Beeper. Chat summaries, suggested replies and questions send up to 20 recent messages, including sender names, when you request them.", false, !can)
+        if on {
+            menu_line(s, mut v, mut p, w, "Engine for text-based features", "writingModel",
+                opts("gpt-4.1-mini=GPT 4.1 mini|gpt-5-mini=GPT 5 mini|gpt-5-nano=GPT 5 nano"))
+            menu_line(s, mut v, mut p, w, "Language for responses and translations", "language", [(e.0.clone(), e.0.clone()) for e in langs])
+            let mine = pr.strs("languages")
+            setting(s, mut v, mut p, "languages", w,
+                Set { label: "Translation languages", about: "Offered when you right-click a message.",
+                    shown: if mine.is_empty() { "All languages" } else if mine.len() > 2 { "${mine.len()} languages" } else { std.text.join(mine, ", ") },
+                    data: "{\"many\":\"languages\",\"w\":216,\"list\":${raw_list([json(q(e.0)) for e in langs])}}" }, .Tick)
+        }
+    })
+    if on {
+        sheet(s, mut v, mut p, "composer", w, "Composer",
+            { mut v, mut p, w => sw(s, mut v, mut p, w, "Suggest a reply with /a", "replySuggestions",
+                    "Review suggestions here before inserting them in your draft.") })
+    }
+    sheet(s, mut v, mut p, "voice", w, "Voice Transcription", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Use Whisper for Talk to Type and voice notes", "speech",
+            "Audio you select is sent to OpenAI through Beeper. Talk to Type puts the result in your draft.", false, !can)
+        if pr.b("speech") {
+            sw(s, mut v, mut p, w, "Automatically transcribe incoming voice notes", "autoTranscribe",
+                "Sends new voice notes from your chats for transcription without asking each time.")
+            sw(s, mut v, mut p, w, "Sync transcripts across devices", "syncTranscripts", "Saves voice note transcripts to your private Beeper account.")
+            let list: Vec<(str, str)> = [("auto", "Auto-detect")]
+            for e in langs { list.push((e.1.clone(), e.0.clone())) }
+            menu_line(s, mut v, mut p, w, "Default language", "voiceLanguage", list, "Choose the spoken language for better accuracy.")
+        }
+    })
+    if on { sheet(s, mut v, mut p, "mention", w, "AI Mentions", { mut v, mut p, w =>
+        sw(s, mut v, mut p, w, "Ask a question with @AI", "mentionAI", "Answers appear privately in your composer. You choose whether to share them.")
+        if pr.b("mentionAI") { v.col("m", ui.Box { h: .Hug, gap: 9.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+            say(s, mut v, mut p, "t", "Instructions for mentions", 13.0, REGULAR, l.sub)
+            memo(s, mut v, mut p, "prefs:mention", w, 82.0, 134.0, "For example, keep your answers brief.")
+        } }
+    }) }
+    sheet(s, mut v, mut p, "more", w, "",
+        { mut v, mut p, w => link_line(s, mut v, mut p, "a", w, "About voice transcriptions",
+                web("https://help.beeper.com/en_US/beeper-plus/voice-transcriptions")) })
+}
+priv fn plus_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let plan = plan_of(s)
+    v.row("head", ui.Box { h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { top: 9.0, left: 4.0 } }) { mut v =>
+        v.row("g", ui.Box { style: v.style(ui.Style { radius: 12.0, bg: .Some(hex(0x154cff)) }), ..centred(42.0, 42.0) }) { mut v =>
+            glyph(mut v, "g", "plus", 28.0, WHITE)
+        }
+        v.col("t", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            say(s, mut v, mut p, "a", "Beeper Plus", 20.0, SEMIBOLD, l.ink)
+            say(s, mut v, mut p, "b", if plan.is_empty() { "View your plan on Beeper" } else { "Current plan · $plan" }, 13.0, REGULAR, l.sub)
+        }
+    }
+    sheet(s, mut v, mut p, "plan", w, "Subscription", { mut v, mut p, w =>
+        setting(s, mut v, mut p, "a", w,
+            Set { label: "Beeper account", about: or(s.prop("chat.profile").s("email"), s.prop("chat.me").text()), action: "Manage Subscription", line: true },
+            web("https://www.beeper.com/account"))
+        setting(s, mut v, mut p, "b", w,
+            Set { label: "Beeper Plus", about: "Connect up to ten accounts, including three on the same network.", action: "View plans" },
+            web("https://www.beeper.com/plus"))
+        setting(s, mut v, mut p, "c", w,
+            Set { label: "Beeper Plus Plus", about: "For more than ten accounts and unlimited accounts on a single network." }, .Tick)
+    })
+    sheet(s, mut v, mut p, "with", w, "Included with Plus", { mut v, mut p, w =>
+        for e in opts("layers=Merged chats|tag=Unlimited labels|eye-off=Incognito Mode|megaphone=Unlimited Blasts|audio-lines=Voice note transcription|alarm-clock=Chat reminders|send=Send Later|palette=Custom app icon") {
+            item_row(s, mut v, mut p, e.0, w, RowLook { glyph: e.0.clone(), label: e.1.clone(), still: true, weight: REGULAR, h: 34.0 }, .Tick)
+        }
+    }, 13.0, 7.0)
+    sheet(s, mut v, mut p, "help", w, "",
+        { mut v, mut p, w => link_line(s, mut v, mut p, "a", w, "Billing and subscription help",
+                web("https://help.beeper.com/beeper-plus/beeper-plusplus-plus-how-to-manage-your-subscription")) })
+}
+priv const VERSION: str = "0.4.0"
+priv fn about_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let own = s.pref().s("appIcon")
+    let shown = s.on("prefs:notices")
+    v.row("head", ui.Box { h: .Fixed(64.0), gap: 16.0, align: .Center, pad: ui.Insets { left: 7.0 } }) { mut v =>
+        v.stack("i", fixed(60.0, 60.0)) { mut v =>
+            let n = px(s, 60.0)
+            if own.is_empty() { drawing(s, mut v, mut p, "d", "bleeper.svg", 0.0, 0.0, 60.0, 60.0) }
+            else if picture(s, mut p, "icon|$n|$own", "\"file\":${q(own)},\"w\":$n,\"h\":$n") is .Some(im) {
+                v.image("p", ui.Size { w: im.1 / s.scale, h: im.2 / s.scale }, im.0)
+            }
+        }
+        v.col("t", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            say(s, mut v, mut p, "a", "Bleeper", 20.0, SEMIBOLD, l.ink)
+            say(s, mut v, mut p, "b", "v$VERSION", 13.0, REGULAR, l.sub)
+        }
+    }
+    sheet(s, mut v, mut p, "what", w, "",
+        { mut v, mut p, w => setting(s, mut v, mut p, "a", w,
+                Set { label: if std.os.target() is .Windows { "Bleeper for Windows" } else { "Bleeper for Linux" }, about: "An independent Blood client for Beeper.",
+                    action: "Copy version" }, act("copy", "Bleeper $VERSION · ${if std.os.target() is .Windows { "Windows" } else { "Linux" }}")) })
+    v.row("apart", ui.Box { h: .Hug, pad: ui.Insets { left: 7.0, right: 7.0 } }) { mut v =>
+        para(s, mut v, mut p, "t", "Bleeper is not affiliated with, endorsed by or sponsored by Beeper or Automattic Inc. Beeper is a trademark of Automattic Inc.", 12.0, REGULAR, l.sub, w - 14.0)
+    }
+    sheet(s, mut v, mut p, "links", w, "", { mut v, mut p, w =>
+        link_line(s, mut v, mut p, "a", w, "View Beeper changelog", web("https://www.beeper.com/changelog"), true)
+        link_line(s, mut v, mut p, "b", w, "Report a problem", act("helpReport"), true)
+        link_line(s, mut v, mut p, "c", w, "Privacy", web("https://www.beeper.com/privacy"), true)
+        link_line(s, mut v, mut p, "d", w, if shown { "Hide Legal Notices" } else { "Legal Notices" }, act("notices"))
+    }, 13.0, 0.0)
+    if shown {
+        v.col("notices", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            say(s, mut v, mut p, "t", "Open source notices", 13.0, SEMIBOLD, l.ink)
+            memo(s, mut v, mut p, "ro:notices", w, 240.0, 360.0, "", 12.0)
+            v.row("b", ui.Box {}) { mut v => button(s, mut v, mut p, "b", "Copy notices", ButtonLook { kind: .Subtle }, act("noticesCopy")) }
+        }
+    }
+}

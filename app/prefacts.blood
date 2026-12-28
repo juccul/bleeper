@@ -1,0 +1,440 @@
+namespace bleeper
+
+// What settings do when used.
+
+/// Archives chats after asking, all at once.
+priv fn archive_many(mut s: State, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    let all: Vec<Msg> = [push("organize", id, "{\"op\":\"archive\",\"value\":true}") for id in ids]
+    confirm(mut s, "Archive ${ids.len()} chats?", "Chats will return to your inbox when new messages arrive.", "Archive", .Many { list: all })
+}
+priv fn pref_put(mut s: State, key: str, raw: str) needs { Wire } { s.link.tell("chat", "preference", "${q(key)},$raw") }
+priv fn auto_put(mut s: State, kind: str, wait: str) needs { Wire } {
+    if !s.prop("chat.online").yes() { toast(mut s, "Reconnect before changing auto-archive."); return }
+    session_push(mut s, "autoArchive", "", "{\"kind\":${q(kind)},\"delay_ms\":${if kind.is_empty() { "0" } else { wait }}}")
+}
+priv fn account_sound(mut s: State, id: str, sound: str) needs { Wire } {
+    let rows: Vec<str> = ["${q(m.0)}:${m.1.raw}" for m in s.pref().get("accountSounds").members() if m.0 != id]
+    if sound != "Inherit" { rows.push("${q(id)}:${q(sound)}") }
+    pref_put(mut s, "accountSounds", "{${std.text.join(rows, ",")}}")
+}
+priv fn pop_shut(mut s: State) -> bool needs { Wire } {
+    match prefs_pop(s) {
+        "verify" => sec_cancel(mut s)
+        "email" => { s.set("prefs:email", ""); s.set("prefs:mailBad", ""); for k in ["1", "2", "3"] { let _ = s.edits.remove("prefs:mail$k") } }
+        "recovery" => { s.set("prefs:recovery", ""); let _ = s.edits.remove("ro:recovery") }
+        "token" => { s.set("prefs:token", ""); s.set("prefs:write", ""); s.edits.remove("prefs:secret"); let _ = s.edits.remove("prefs:tokenName") }
+        "pack" => if s.var("st:op") != "import" { form_clear(mut s, "st") }
+        _ => return false
+    }
+    s.want_focus = "root:prefs"
+    true
+}
+priv fn prefs_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    let at = number(a).to_u64()
+    match op {
+        "prefText" => pref_put(mut s, a, q(b))
+        "prefMany" => {
+            let on = s.pref().strs(a)
+            let next: Vec<str> = [e.clone() for e in on if e != b]
+            if next.len() == on.len() { next.push(b.clone()) }
+            pref_put(mut s, a, qs(next))
+        }
+        "prefNum" => pref_put(mut s, a, or(b, "0"))
+        "accentPick" => pref_put(mut s, "accent", q(or(b, "#0c4dff")))
+        "prefVolume" => { let n = std.f64.round((decimal(b)) * 100.0).to_i64(); if n != s.pref().i("volume") { pref_put(mut s, "volume", "$n") } }
+        "soundPick" => if b == "Choose sound…" {
+            choose_files(mut s, "prefFile $a", "open", "Choose Sound", "Audio (*.mp3 *.m4a *.ogg *.flac *.opus *.wav)")
+        } else {
+            pref_put(mut s, a, q(b))
+        }
+        "accountSound" => if b == "Choose sound…" {
+            choose_files(mut s, "accountFile $a", "open", "Choose Sound", "Audio (*.mp3 *.m4a *.ogg *.flac *.opus *.wav)")
+        } else {
+            account_sound(mut s, a, b)
+        }
+        "prefsIcon" => choose_files(mut s, "prefFile appIcon", "open", "Choose Bleeper Icon", "Images (*.png *.jpg *.jpeg *.webp *.ico)")
+        "prefsFolder" => { let now = s.pref().s("downloadFolder"); choose_files(mut s, "prefFile downloadFolder", "folder", "Downloads Location", "", now) }
+        "prefsPhoto" => choose_files(mut s, "into prefs:photo", "open", "Select Profile Photo", "Images (*.jpg *.png *.avif *.jpeg *.webp)")
+        "prefsArchive" => { let ids = old_chats(s); archive_many(mut s, ids) }
+        "autoKind" => auto_put(mut s, b, a)
+        "autoWait" => auto_put(mut s, a, b)
+        "autoNow" => { let ids = s.link.chat("archiveCandidates", "").texts(); archive_many(mut s, ids) }
+        "timeDrop" => {
+            let list = s.pref().strs("timeSuggestions")
+            pref_put(mut s, "timeSuggestions", qs([list[i].clone() for i in 0..list.len() if i != at]))
+        }
+        "timeAdd" => {
+            let list = s.pref().strs("timeSuggestions")
+            if suggested(s.clock(), b) == 0 {
+                toast(mut s, "Enter a future time, like “In 2 days”.")
+            } else if !list.contains(b) && list.len() < 8 {
+                list.push(b.clone())
+                pref_put(mut s, "timeSuggestions", qs(list))
+            }
+        }
+        "quickEdit" => {
+            let list = s.pref().list("quickReplies")
+            let e = if at < list.len() { list[at].clone() } else { json("{}") }
+            s.set("prefs:qr", a)
+            s.set("prefs:qrFiles", qs(e.strs("files")))
+            put(mut s, "prefs:qrName", e.s("name"))
+            put(mut s, "prefs:qrBody", e.s("text"))
+            s.want_focus = "prefs:qrName"
+        }
+        "quickDrop" => {
+            s.set("prefs:qr", "")
+            let list = s.pref().list("quickReplies")
+            let left: Vec<str> = [list[i].raw.clone() for i in 0..list.len() if i != at]
+            pref_put(mut s, "quickReplies", "[${std.text.join(left, ",")}]")
+        }
+        "quickFiles" => choose_files(mut s, "quickFiles", "many", "Attach to Quick Reply")
+        "quickSave" => {
+            let i = std.num.parse_i64(s.var("prefs:qr")).to_u64() catch { _ => return true }
+            let files = picked_ids(s, "prefs:qrFiles")
+            let text = s.edit("prefs:qrBody")
+            if text.trim().is_empty() && files.is_empty() { return true }
+            let short = flat(text)
+            if short.len() > 40 { short = short[0..short.floor_char_boundary(40)].clone() }
+            let name = or(or(s.edit("prefs:qrName").trim(), short), if files.is_empty() { "" } else { base_name(files[0]) })
+            let rows: Vec<str> = [e.raw.clone() for e in s.pref().list("quickReplies")]
+            let one = "{\"name\":${q(name)},\"text\":${q(text)},\"files\":${qs(files)}}"
+            if i < rows.len() { rows[i] = one } else { rows.push(one) }
+            pref_put(mut s, "quickReplies", "[${std.text.join(rows, ",")}]")
+            s.set("prefs:qr", "")
+        }
+        "prefPick" => {
+            let (_, _, id) = picker_parts(s)
+            picker_close(mut s)
+            if id == "quickEmoji" {
+                pref_put(mut s, id, q(a))
+            } else if id.starts_with("react:") {
+                let i = number(id[6..id.len()].clone()).to_u64()
+                let list = s.pref().strs("reactions")
+                if i < list.len() { list[i] = a.clone(); pref_put(mut s, "reactions", qs(list)); pref_put(mut s, "quickMode", "\"Custom\"") }
+            }
+        }
+        "keyWait" => { s.set("prefs:rec", a); s.set("prefs:keyIssue", ""); s.want_focus = "root:prefs" }
+        "keyPut" => key_put(mut s, a, b)
+        "keysReset" => confirm(mut s, "Reset keyboard shortcuts?", "Custom shortcuts will be removed.", "Revert All", pref("hotkeys", "{}"))
+        "notices" => if s.on("prefs:notices") {
+            s.set("prefs:notices", "")
+        } else {
+            let t = s.link.chat("resource", "\"NOTICES\"").text()
+            put(mut s, "ro:notices", t)
+            if s.edits.remove("ro:notices") is .Some(e) { e.caret = 0; e.anchor = 0; s.edits.insert("ro:notices", move e) }
+            s.set("prefs:notices", "1")
+        }
+        "noticesCopy" => { let t = s.link.chat("resource", "\"NOTICES\"").text(); copy(mut s, t) }
+        "popShut" => { let _ = pop_shut(mut s) }
+        // Profile and signing in.
+        "profileBack" => { s.set("prefs:photo", ""); let t = profile_name(s); put(mut s, "prefs:name", t) }
+        "profileSave" => {
+            let t = s.edit("prefs:name").trim()
+            if !t.is_empty() { s.link.tell("chat", "settingsAction", "\"saveProfile\",{\"name\":${q(t)},\"avatar\":${q(s.var("prefs:photo"))}}") }
+        }
+        "emailOpen" => { s.set("prefs:email", "1"); s.want_focus = "prefs:mail1" }
+        "emailSave" => if email_ready(s) {
+            s.set("prefs:mailBad", "")
+            s.link.tell("chat", "settingsAction",
+                "\"changeEmail\",{\"current\":${q(s.edit("prefs:mail1").trim())},\"value\":${q(s.edit("prefs:mail2").trim())}}")
+        }
+        "methodsGo" => if s.on("auth:needs") && s.on("sec:request") { sec_email(mut s) } else { sec_begin(mut s, "identifiers", "", "") }
+        "methodUnlink" => {
+            let m = json(a)
+            let name = "${m.s("name")}${if m.has("detail") { " (${m.s("detail")})" } else { "" }}"
+            confirm(mut s, "Unlink ${m.s("name")}?", "You won’t be able to sign in to this Beeper account with $name. You can still use your Beeper email.",
+                "Unlink", act("methodDrop", a, name), true)
+        }
+        "methodDrop" => sec_begin(mut s, "unlink", "\"method\":${q(json(a).s("id"))},\"confirmed\":true", "Verify your email to unlink $b.")
+        "secSend" => sec_email(mut s)
+        "secGo" => sec_go(mut s)
+        "secCancel" => sec_cancel(mut s)
+        // Accounts.
+        "accountShow" => {
+            let e = json(a)
+            if e.s("id") == s.prop("chat.me").text() {
+                open_settings(mut s, "Profile", false)
+            } else {
+                s.set("prefs:account", e.s("id"))
+                if e.b("local") { s.link.tell("chat", "settingsAction", "\"devices\",{}") }
+            }
+        }
+        "accountName" => s.link.tell("chat", "bridgeAction", "\"rename\",{\"account\":${q(a)},\"name\":${q(b)}}")
+        "accountMute" => {
+            let list = s.pref().strs("mutedAccounts")
+            let left: Vec<str> = [e.clone() for e in list if e != a]
+            if left.len() == list.len() { left.push(a.clone()) }
+            pref_put(mut s, "mutedAccounts", qs(left))
+        }
+        "accountDrop" => {
+            let e = json(a)
+            let all = b == "all"
+            let title = if all { "Delete Account" } else { "Disconnect" }
+            confirm(mut s, "$title “${or(e.s("name"), e.s("service"))}”?",
+                if all { "This will disconnect this network on all your devices. You may lose access to its message history." } else { "This will stop new messages for this account until you sign in again." }, title, tell("bridgeAction", "${if all { "\"delete\"" } else { "\"disconnect\"" }},{\"account\":${q(e.s("id"))}}"), true)
+        }
+        "accountDevice" => {
+            let e = json(a)
+            let (id, name) = split_two(b)
+            confirm(mut s, "Remove from $name?", "This will disconnect ${or(e.s("name"), e.s("service"))} on that device. Other devices will stay connected.",
+                "Remove", tell("bridgeAction", "\"removeDevice\",{\"account\":${q(e.s("id"))},\"device\":${q(id)}}"), true)
+        }
+        "pair" => pair_open(mut s, a)
+        "pairNet" => pair_choose(mut s, json(a))
+        "pairFlows" => pair_flows(mut s, a)
+        "pairStart" => {
+            s.set("pair:status", "")
+            s.link.tell("chat", "bridgeAction", "\"start\",{\"bridge\":${q(s.var("pair:bridge"))},\"flow\":${q(a)},\"account\":${q(s.var("pair:account"))}}")
+        }
+        "pairSend" => pair_send(mut s)
+        "pairBack" => pair_back(mut s)
+        // Devices.
+        "deviceOut" => {
+            let list = json(a).items()
+            if list.len() == 1 && list[0].b("current") { perform(mut s, "signOut", "", ""); return true }
+            let ids: Vec<str> = [d.s("id") for d in list]
+            let names: Vec<str> = ["${d.s("name")} (${d.s("id")})" for d in list]
+            let target = if list.len() == 1 { "“${list[0].s("name")}”" } else { "${list.len()} other devices" }
+            confirm(mut s, "Log out $target?", "This disconnects ${std.text.join(names, ", ")} from your Beeper account. You’ll stay signed in here.",
+                "Log Out", act("deviceDrop", qs(ids), target), true)
+        }
+        "deviceDrop" => sec_begin(mut s, "deviceLogout", "\"devices\":$a,\"confirmed\":true", "Verify your email to log out $b.")
+        "deviceName" => s.link.tell("chat", "settingsAction", "\"deviceName\",{\"id\":${q(a)},\"name\":${q(b)}}")
+        "recoveryAsk" => confirm(mut s, "Show recovery code?",
+            "Anyone with your recovery code and access to your account can read your encrypted message history. Keep it private.", "Show", act("recoveryShow"))
+        "recoveryShow" => { s.set("prefs:recoveryDue", "1"); s.link.tell("chat", "settingsAction", "\"recovery\",{}") }
+        "storageClear" => confirm(mut s, "Clear cached files?",
+            "Bleeper will remove downloaded copies from this device. You can download them again if the network still has them. Saved files and messages are kept.", "Clear Storage", tell("clearMedia", "$a,$b"), true)
+        // Integrations.
+        "appOpen" => {
+            let config = "{\"url\":${q(b)}}"
+            let url = match a {
+                "0" => "https://misc-assets.beeper.com/connect-files/BeeperDesktop.dxt"
+                "1" => "cursor://anysphere.cursor-deeplink/mcp/install?name=bleeper&config=${percent(base64(config))}"
+                _ => "vscode:mcp/install?${percent("{\"name\":\"bleeper\",\"type\":\"http\",\"url\":${q(b)}}")}"
+            }
+            if !s.link.ask("nativeApp", "openExternal", q(url)).yes() { toast(mut s, "Couldn’t open this link. Check that the app is installed.") }
+        }
+        "appRevoke" => {
+            let e = json(a)
+            confirm(mut s, "Revoke access?", "Disconnect ${e.s("name")} and invalidate this access token.", "Revoke",
+                .Tell { target: "integrations", name: "revoke", args: q(e.s("id")) }, true)
+        }
+        "appAccounts" => if a.is_empty() {
+            s.link.tell("integrations", "setAccountAccess", "false")
+        } else {
+            confirm(mut s, "Allow account management?", "All connections with write access will be able to add and remove accounts.", "Allow",
+                .Tell { target: "integrations", name: "setAccountAccess", args: "true" })
+        }
+        "appPort" => {
+            let n = number(s.edit("prefs:port"))
+            if n >= 1024 && n <= 65535 { s.link.tell("integrations", "configure", "${s.prop("integrations.enabled").yes()},$n") }
+        }
+        "tokenOpen" => {
+            s.set("prefs:token", "1")
+            s.set("prefs:write", "")
+            put(mut s, "prefs:tokenName", "")
+            put(mut s, "prefs:secret", "")
+            s.want_focus = "prefs:tokenName"
+        }
+        "tokenMake" => {
+            let t = s.edit("prefs:tokenName").trim()
+            if !t.is_empty() { s.link.tell("integrations", "createToken", "${q(t)},${s.on("prefs:write")}") }
+        }
+        "approve" => {
+            let id = s.prop("integrations.approval").s("id")
+            let write = !a.is_empty() && s.var("approve:write") == id
+            s.set("approve:write", "")
+            s.link.tell("integrations", "approve", "${q(id)},${!a.is_empty()},$write")
+        }
+        // Links.
+        "wayGrab" => { s.set("prefs:drag", a); s.set("prefs:from", b) }
+        "wayDrag" => {
+            let from = s.num("prefs:from")
+            let keys: Vec<str> = [e.key.clone() for e in ways(s)]
+            let step = std.f64.round((decimal(b)) / 52.0).to_i64()
+            let to = max(0, min(keys.len().to_i64() - 1, from + step)).to_u64()
+            let rest: Vec<str> = [k.clone() for k in keys if k != a]
+            if rest.len() == keys.len() || keys[to] == a { return true }
+            let next: Vec<str> = []
+            for i in 0..rest.len() { if i == to { next.push(a.clone()) }; next.push(rest[i].clone()) }
+            if to >= rest.len() { next.push(a.clone()) }
+            s.set("prefs:order", qs(next))
+        }
+        "linksPublish" => {
+            let list = way_json(s)
+            let theme = page_theme(s)
+            s.link.tell("chat", "settingsAction", "\"publishLinks\",{\"links\":$list,\"theme\":${if theme.raw.is_empty() { "null" } else { theme.raw }}}")
+        }
+        "linksDrop" => {
+            for e in ways(s) { let on = way_on(s, e); s.set("prefs:on.${e.key}", if on { "1" } else { "0" }) }
+            let keys: Vec<str> = [e.key.clone() for e in ways(s)]
+            s.set("prefs:order", qs(keys))
+            s.link.tell("chat", "settingsAction", "\"unpublishLinks\",{}")
+        }
+        // Stickers.
+        "inspectPack" => pack_inspect(mut s, json(a))
+        "packView" => pack_view(mut s, json(a))
+        "packLook" => pack_preview(mut s, a)
+        "packFor" => pack_add(mut s, json(a), b)
+        "packBack" => { s.set("st:pack", ""); s.set("st:issue", ""); s.want_focus = "st:url" }
+        "packShut" => { let _ = pop_shut(mut s) }
+        "packImport" => pack_send(mut s, "import", "\"url\":${q(a)},\"confirmed\":true")
+        "packAll" => pack_send(mut s, "visibility", "\"key\":${q(a)},\"enabled\":$b")
+        "packAsk" => {
+            let e = json(a)
+            confirm(mut s, "Uninstall ${e.s("name")}?", "This removes the pack from your account on every device.", "Uninstall",
+                act("packDrop", e.s("key")), true)
+        }
+        "packDrop" => pack_send(mut s, "uninstall", "\"key\":${q(a)},\"confirmed\":true")
+        // Help.
+        "helpReport" => help_open(mut s, true)
+        "helpForm" => { s.set("help:report", "1"); s.want_focus = "help:subject" }
+        "helpGo" => {
+            shut(mut s, "help")
+            if a == "Restore" { shut(mut s, "prefs"); session_push(mut s, "showUnlock") } else { open_settings(mut s, a, false) }
+        }
+        _ => return false
+    }
+    true
+}
+priv fn base64(t: str) -> str {
+    let set_ = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let n = t.byte(i).to_u64() * 65536
+        if i + 1 < t.len() { n += t.byte(i + 1).to_u64() * 256 }
+        if i + 2 < t.len() { n += t.byte(i + 2).to_u64() }
+        for k in 0..4u64 {
+            if i + k > t.len() { out.push("="); continue }
+            let at = (n / [262144u64, 4096, 64, 1][k]) % 64
+            out.push(set_[at..at + 1])
+        }
+        i += 3
+    }
+    out
+}
+priv fn prefs_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool needs { Wire } {
+    let j = json(a)
+    match op {
+        "signMenu" => show_menu(mut s, [item("Continue with Email", act("signGo", "email"), "", "mail"), line(),
+                item("Help", web("https://help.beeper.com/"), "", "circle-help"), item("Quit Bleeper", act("quit"), "Ctrl+Q", "log-out")], x + w - 257.0,
+            y + h, 257.0, y)
+        "prefEmoji" => { s.set("pickerAt", "${x + w / 2.0} $y"); picker_open(mut s, "prefs pref $a") }
+        "profileMenu" => show_menu(mut s,
+            [item("Change Profile Photo…", act("prefsPhoto")), item("Copy Username", act("copy", username(s))),
+                item("Copy Matrix ID", act("copy", s.prop("chat.me").text())), item("Manage Devices", act("settings", "Devices")),
+                item("Restore Messages", push("showUnlock")), line(), item("Log Out", act("signOut"), "", "", true)], x + w - 212.0, y + h, 212.0, y)
+        "deviceMenu" => {
+            let list: Vec<Entry> = [heading(j.s("id"))]
+            if j.has("app") { list.push(heading("${j.s("app")} ${j.s("version")}")) }
+            if j.has("ip") { list.push(heading(j.s("ip"))) }
+            list.push(item("Copy Device ID", act("copy", j.s("id"))))
+            list.push(item("Rename Device…",
+                act("dialog", "text", "{\"title\":\"Rename Device\",\"label\":\"Device name\",\"value\":${q(j.s("name"))},\"do\":\"deviceName\",\"with\":${q(j.s("id"))}}")))
+            list.push(item("Log Out…", act("deviceOut", "[$a]"), "", "", true))
+            show_menu(mut s, move list, x, y + h, 238.0, y)
+        }
+        "packAdd" => pack_choose(mut s, j, x, y, h)
+        "packLink" => show_menu(mut s, [item("Copy Stickers URL", act("copy", j.s("url")))], x, y + h, 203.0, y)
+        "packMenu" => {
+            let list: Vec<Entry> = [item("Show all stickers", act("packView", a))]
+            if j.has("url") { list.push(item("Copy Stickers URL", act("copy", j.s("url")))) }
+            if !j.list("parts").is_empty() { list.push(option("Use in all chats", j.b("global"), act("packAll", j.s("key"), "${!j.b("global")}"))) }
+            if j.has("uninstall") { list.push(line()); list.push(item("Uninstall", act("packAsk", a), "", "trash-2", true)) }
+            list.push(item("Report an issue", act("helpReport")))
+            show_menu(mut s, move list, x, y + h, 230.0, y)
+        }
+        _ => return false
+    }
+    true
+}
+priv fn prefs_heard(mut s: State, name: str, args: Vec<J>) -> bool needs { Wire } {
+    let a = if args.is_empty() { "" } else { args[0].text() }
+    match name {
+        "loginChanged" => pair_stepped(mut s)
+        "accountResult" => sec_heard(mut s, a, args[1], args[2].text())
+        "packResult" => pack_heard(mut s, a, args[1], args[2].text())
+        "storageReady" => { if s.var("prefs") == "Storage" { s.set("prefs:stats", args[0].raw) } }
+        "transferChanged" => { if s.var("prefs") == "Storage" { s.set("prefs:statsDue", "${s.now + 1200}") }; return false }
+        "issued" => if s.on("prefs:token") { put(mut s, "prefs:secret", a) }
+        "recoveryAvailable" => if s.on("prefs:recoveryDue") && s.var("prefs") == "Devices" {
+            s.set("prefs:recoveryDue", "")
+            put(mut s, "ro:recovery", a)
+            s.set("prefs:recovery", "${s.now + 60000}")
+        }
+        "actionDone" => {
+            if !s.on("prefs") { return false }
+            match a {
+                "profile" => { s.set("prefs:photo", ""); if s.var("prefs") == "Profile" { let t = profile_name(s); put(mut s, "prefs:name", t) } }
+                "email" => if s.on("prefs:email") { let _ = pop_shut(mut s) }
+                "publishLinks" => {
+                    let old: Vec<str> = [k.clone() for k in s.vars.keys_view() if k.starts_with("prefs:on.")]
+                    for k in old { s.set(k, "") }
+                    s.set("prefs:order", "")
+                    s.set("prefs:theme", "")
+                    toast(mut s, "Your page is live")
+                }
+                "unpublishLinks" => toast(mut s, "Your page is no longer public")
+                "rename" => toast(mut s, "Account name saved")
+                "removeDevice" => toast(mut s, "Account removed from device")
+                "delete" => { toast(mut s, "Account deleted"); s.set("prefs:account", "") }
+                "disconnect" => { toast(mut s, "Account disconnected"); s.set("prefs:account", "") }
+                "reconnect" => { toast(mut s, "Reconnection started"); s.set("prefs:account", "") }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    true
+}
+priv fn prefs_files(mut s: State, what: str, rest: str, list: Vec<str>) needs { Wire } {
+    match what {
+        "prefFile" => pref_put(mut s, rest, q(list[0]))
+        "accountFile" => account_sound(mut s, rest, list[0])
+        "quickFiles" => {
+            let all = picked_ids(s, "prefs:qrFiles")
+            for f in list { if !all.contains(f) { all.push(f.clone()) } }
+            s.set("prefs:qrFiles", qs(all))
+        }
+        _ => {}
+    }
+}
+priv fn prefs_field(mut s: State, id: str, name: str) -> bool needs { Wire } {
+    if name != "Return" { return false }
+    match id {
+        "prefs:filter" => { let list = page_list(s); if !list.is_empty() { open_settings(mut s, list[0].name.clone(), false); s.want_focus = "prefs:filter" } }
+        "prefs:name" => perform(mut s, "profileSave", "", "")
+        "prefs:port" => perform(mut s, "appPort", "", "")
+        "prefs:tokenName" => perform(mut s, "tokenMake", "", "")
+        "prefs:mail1" => s.want_focus = "prefs:mail2"
+        "prefs:mail2" => s.want_focus = "prefs:mail3"
+        "prefs:mail3" => perform(mut s, "emailSave", "", "")
+        "sec:code" => sec_go(mut s)
+        "st:url" => { let t = s.edit("st:url"); pack_preview(mut s, t) }
+        "help:subject" => s.want_focus = "help:body"
+        _ => return false
+    }
+    true
+}
+priv fn side_key(mut s: State, name: str) needs { Wire } {
+    if s.here == "prefs" && name == "Ctrl+F" { s.want_focus = "prefs:filter" }
+}
+/// Work settings left for a moment later.
+priv fn prefs_sync(mut s: State) needs { Wire } {
+    if s.on("prefs:statsDue") && s.now >= (s.num("prefs:statsDue")) { s.set("prefs:statsDue", ""); s.link.tell("chat", "storage") }
+    if s.on("prefs:recovery") && s.now >= (s.num("prefs:recovery")) { let _ = pop_shut(mut s) }
+    if s.on("sec:request") && !s.prop("chat.online").yes() {
+        if s.var("sec:task") == "identifiers" { s.set("auth:error", "Connect to Beeper to check your sign-in methods.") }
+        sec_cancel(mut s)
+    }
+}
+priv fn prefs_wait(s: State) -> bool { s.on("prefs:statsDue") || s.on("prefs:recovery") || sec_wait(s) > 0 && s.on("sec:open") }
+
+test "links for other apps" {
+    assert base64("Man") == "TWFu" && base64("Ma") == "TWE=" && base64("M") == "TQ=="
+    assert percent("é · (a)") == "%C3%A9%20%C2%B7%20(a)"
+    assert opts("a|b=B")[1].1 == "B" && opts("=Off")[0].0 == ""
+}

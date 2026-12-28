@@ -1,0 +1,1158 @@
+namespace engine
+
+priv const SCHEMA: [str; 48] = [
+    "CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, summary TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS members(room TEXT,person TEXT,name TEXT,avatar TEXT,role TEXT,PRIMARY KEY(room,person)) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS member_name ON members(name COLLATE NOCASE)"
+    "CREATE TABLE IF NOT EXISTS image_packs(room TEXT,type TEXT,key TEXT,event TEXT,sender TEXT,data TEXT,PRIMARY KEY(room,key,type)) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS pack_event ON image_packs(room,event)"
+    "CREATE TABLE IF NOT EXISTS events(room TEXT,id TEXT,sender TEXT,stamp INTEGER,ord INTEGER,type TEXT,kind TEXT,rel TEXT,target TEXT,thread TEXT,txn TEXT,content TEXT,body TEXT,hidden INTEGER,redacted INTEGER,status TEXT,UNIQUE(room,id))"
+    "CREATE INDEX IF NOT EXISTS timeline ON events(room,hidden,stamp DESC)"
+    "CREATE INDEX IF NOT EXISTS attachments ON events(room,stamp) WHERE hidden=0 AND redacted=0 AND kind IN ('image','sticker','video','file')"
+    "CREATE INDEX IF NOT EXISTS all_messages ON events(hidden,stamp DESC)"
+    "CREATE INDEX IF NOT EXISTS by_target ON events(room,target,kind,stamp DESC)"
+    "CREATE INDEX IF NOT EXISTS sticker_recents ON events(stamp DESC) WHERE kind='sticker' AND redacted=0"
+    "CREATE INDEX IF NOT EXISTS transactions ON events(room,txn) WHERE txn <> ''"
+    "CREATE INDEX IF NOT EXISTS thread ON events(room,thread,stamp DESC) WHERE thread <> ''"
+    "CREATE INDEX IF NOT EXISTS unsent ON events(status) WHERE status='sending'"
+    "CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, data TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS blasts(record TEXT PRIMARY KEY,id TEXT,deleted INTEGER DEFAULT 0) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS blast_record ON blasts(id) WHERE deleted=0"
+    "CREATE TABLE IF NOT EXISTS blast_messages(room TEXT,event TEXT,blast TEXT,PRIMARY KEY(room,event,blast)) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS blast_chats ON blast_messages(blast,room)"
+    "CREATE TABLE IF NOT EXISTS blast_outbox(txn TEXT PRIMARY KEY,blast TEXT,room TEXT,attempt INTEGER,batch TEXT,status TEXT,event TEXT) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS blast_batch ON blast_outbox(batch) WHERE batch<>''"
+    "CREATE TABLE IF NOT EXISTS view_limits(room TEXT,id TEXT,kind TEXT,remaining INTEGER,duration INTEGER,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE TRIGGER IF NOT EXISTS drop_view_limit AFTER DELETE ON events BEGIN DELETE FROM view_limits WHERE room=old.room AND id=old.id; END"
+    "CREATE TABLE IF NOT EXISTS reports(room TEXT,id TEXT,stamp INTEGER,ord INTEGER,data TEXT,attempt INTEGER DEFAULT 0,txn TEXT,echo TEXT,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS report_echo ON reports(room,echo) WHERE echo IS NOT NULL"
+    "CREATE TRIGGER IF NOT EXISTS drop_report AFTER DELETE ON events BEGIN DELETE FROM reports WHERE room=old.room AND id=old.id; END"
+    "CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY,room TEXT,due INTEGER,data TEXT NOT NULL)"
+    "CREATE INDEX IF NOT EXISTS queue_date ON queue(due)"
+    "CREATE TABLE IF NOT EXISTS thread_reads(room TEXT,root TEXT,event TEXT,stamp INTEGER,PRIMARY KEY(room,root)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS compositions(room TEXT,root TEXT,data TEXT,PRIMARY KEY(room,root)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS note_drafts(room TEXT,id TEXT,body TEXT,previous TEXT,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE TRIGGER IF NOT EXISTS drop_note_draft AFTER DELETE ON events BEGIN DELETE FROM note_drafts WHERE room=old.room AND id=old.id; END"
+    "CREATE TABLE IF NOT EXISTS thread_drafts(room TEXT,root TEXT,body TEXT,PRIMARY KEY(room,root)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS reminders(room TEXT,id TEXT,ref TEXT,due INTEGER,stamp INTEGER,ord INTEGER,notified INTEGER DEFAULT 0,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS cleared_reminders(ref TEXT PRIMARY KEY) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS reminder_date ON reminders(due) WHERE due>0"
+    "CREATE TABLE IF NOT EXISTS removals(room TEXT,id TEXT,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS readers(room TEXT,root TEXT,person TEXT,event TEXT,stamp INTEGER,pos INTEGER,ord INTEGER,seen INTEGER,PRIMARY KEY(room,root,person)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS deferred_reads(room TEXT,root TEXT,person TEXT,event TEXT,seen INTEGER,PRIMARY KEY(room,root,person)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS countdowns(room TEXT,id TEXT,root TEXT,reader INTEGER,duration INTEGER,started INTEGER,due INTEGER,revision INTEGER,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE INDEX IF NOT EXISTS countdown_date ON countdowns(due) WHERE due>0"
+    "CREATE INDEX IF NOT EXISTS waiting_for_read ON countdowns(room,root,reader) WHERE started=0"
+    "CREATE TRIGGER IF NOT EXISTS drop_expiry AFTER DELETE ON events BEGIN DELETE FROM countdowns WHERE room=old.room AND id=old.id; END"
+    "CREATE TRIGGER IF NOT EXISTS skip_removed_edits BEFORE INSERT ON events WHEN new.kind IN ('edit','reaction','vote','endpoll') AND EXISTS (SELECT 1 FROM removals WHERE room=new.room AND id=new.target) BEGIN SELECT RAISE(IGNORE); END"
+    "CREATE TRIGGER IF NOT EXISTS prevent_restoration BEFORE INSERT ON events WHEN EXISTS(SELECT 1 FROM removals WHERE room=new.room AND id=new.id) BEGIN SELECT RAISE(IGNORE); END"
+    "CREATE TABLE IF NOT EXISTS deleted(room TEXT,id TEXT,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE TABLE IF NOT EXISTS annotations(room TEXT,id TEXT,transcript TEXT,speech TEXT,updated INTEGER,translation TEXT,lang TEXT,PRIMARY KEY(room,id)) WITHOUT ROWID"
+    "CREATE TRIGGER IF NOT EXISTS expire_text AFTER DELETE ON events BEGIN DELETE FROM annotations WHERE room=old.room AND id=old.id; END"
+]
+
+/// Network ids as bridges and older clients write them, in one form.
+pub fn network_id(raw: str) -> str {
+    let s = low(raw).replace("local-", "").replace("cloud-", "").replace("mautrix-", "")
+    if s.starts_with("com.beeper.") { s = skip_start(s, 11) }
+    if s.starts_with("fi.mau.") { s = skip_start(s, 7) }
+    for name in ["instagram", "whatsapp", "telegram", "signal", "linkedin", "tumblr", "slack", "discord", "imessage"] {
+        if s.contains(name) { return name.clone() }
+    }
+    if s.contains("facebook") || s == "meta" || s == "fb" { return "messenger" }
+    match s {
+        "twitter" | "twittergo" => "x"
+        "gmessages" | "sms" | "android-sms" => "googlemessages"
+        "gvoice" => "googlevoice"
+        "gchat" => "googlechat"
+        "" | "hungryserv" | "matrix" => "beeper"
+        _ => s.clone()
+    }
+}
+pub fn network_name(raw: str) -> str {
+    match network_id(raw) {
+        "beeper" => "Beeper", "whatsapp" => "WhatsApp", "instagram" => "Instagram", "telegram" => "Telegram"
+        "signal" => "Signal", "messenger" => "Messenger", "discord" => "Discord", "slack" => "Slack", "x" => "X"
+        "linkedin" => "LinkedIn", "googlemessages" => "Google Messages", "googlechat" => "Google Chat"
+        "googlevoice" => "Google Voice", "imessage" => "iMessage", "irc" => "IRC", "wechat" => "WeChat"
+        "line" => "LINE", "viber" => "Viber", "threads" => "Threads", "kakaotalk" => "KakaoTalk"
+        "tumblr" => "Tumblr", "bluesky" => "Bluesky", "snapchat" => "Snapchat", "reddit" => "Reddit"
+        "groupme" => "GroupMe", "androidsms" => "Google Messages"
+        _ => raw.clone()
+    }
+}
+pub fn media_type(mime: str) -> str {
+    for k in ["image", "audio", "video"] { if mime.starts_with("$k/") { return k.clone() } }
+    "file"
+}
+pub fn media_url(c: V) -> str { or(c.s("url"), c.s2("file", "url")) }
+pub fn relation(c: V) -> str { c.s2("m.relates_to", "rel_type") }
+pub fn target(c: V) -> str { c.s2("m.relates_to", "event_id") }
+pub fn reply_to(c: V) -> str { c.s3("m.relates_to", "m.in_reply_to", "event_id") }
+pub fn in_thread_only(c: V) -> bool {
+    relation(c) == "m.thread" && !target(c).is_empty() && !c.b("com.beeper.broadcast_outside_thread")
+}
+pub fn add_reply(mut content: V, params: V) {
+    let root = params.s("thread")
+    let quote = params.s("reply")
+    if root.is_empty() && quote.is_empty() { return }
+    let rel = obj().kv("m.in_reply_to", obj().ks("event_id", or(quote, root)))
+    if !root.is_empty() {
+        rel.sets("event_id", root)
+        rel.sets("rel_type", "m.thread")
+        rel.setb("is_falling_back", quote.is_empty())
+        if params.b("broadcast") { content.setb("com.beeper.broadcast_outside_thread", true) }
+    }
+    content.set("m.relates_to", move rel)
+}
+pub fn mentions_user(c: V, id: str) -> bool {
+    let .Some(m) = c.look("m.mentions") else { return false }
+    m.b("room") || m.lists("user_ids", id)
+}
+pub fn message_body(c: V) -> str {
+    let body = c.s("body")
+    if body.starts_with("> ") && !reply_to(c).is_empty() {
+        if spot(body, "\n\n") is .Some(end) { if end > 0 { body = skip_start(body, end + 2) } }
+    }
+    if body.is_empty() { body = c.s("m.text") }
+    if body.is_empty() { body = c.s("org.matrix.msc1767.text") }
+    if body.is_empty() { body = c.s("name") }
+    body.clone()
+}
+pub fn kind_of(ty: str, c: V) -> str {
+    match ty {
+        "m.room.encrypted" => return "locked"
+        "m.room.member" => return "membership"
+        _ => {}
+    }
+    if (ty == "m.room.message" || ty == "m.message" || ty == "m.sticker") && c.has("com.beeper.view_limited") && relation(c) != "m.replace" { return "limited" }
+    match ty {
+        "m.sticker" => return "sticker"
+        "m.reaction" => return "reaction"
+        "m.room.redaction" => return "redaction"
+        "m.poll.start" | "org.matrix.msc3381.poll.start" => return "poll"
+        "com.beeper.message_send_status" | "com.beeper.message_status" => return "status"
+        _ => {}
+    }
+    if ty.ends_with(".poll.response") { return "vote" }
+    if ty.ends_with(".poll.end") { return "endpoll" }
+    if ty == "m.call.invite" || ty == "m.call.hangup" || c.s2("com.beeper.action_message", "type") == "call" { return "call" }
+    if ty != "m.room.message" && ty != "m.message" && ty != "com.beeper.action_message" { return "" }
+    if relation(c) == "m.replace" { return "edit" }
+    if c.has("org.matrix.msc3245.voice") || c.has("m.voice") { return "voice" }
+    let kind = c.s("msgtype")
+    if kind.starts_with("m.") { kind = skip_start(kind, 2) }
+    match kind {
+        "image" | "video" | "audio" | "file" | "location" | "emote" | "notice" => kind.clone()
+        _ => "text"
+    }
+}
+pub fn preview_for(kind: str, body: str) -> str {
+    match kind {
+        "locked" => "Encrypted message", "redacted" => "Message deleted", "voice" => "Voice message"
+        "sticker" => "Sticker", "call" => "Call", "image" => "Photo", "video" => "Video", "audio" => "Audio"
+        "location" => "Location", "poll" => "Poll · ${before(body, "\n")}"
+        _ => left(simplified(body), 280)
+    }
+}
+
+pub struct Msg {
+    room: str = ""
+    id: str = ""
+    ty: str = ""
+    sender: str = ""
+    txn: str = ""
+    time: i64 = 0
+    order: i64 = 0
+    content: V = V {}
+    redacted: bool = false
+    status: str = ""
+}
+pub fn Msg.kind(m: Msg) -> str { kind_of(m.ty, m.content) }
+/// Nothing can be done with its content: it is gone, or it cannot be shown.
+pub fn Msg.closed(m: Msg) -> bool { m.id.is_empty() || m.redacted || m.kind() == "locked" || m.kind() == "limited" }
+pub fn Msg.parse(room: str, e: V) -> Msg {
+    let un = e.get("unsigned")
+    let order = e.ior("com.beeper.hs.order", un.i("com.beeper.hs.order"))
+    if order == 0 { order = to_int(e.s("com.beeper.hs.order_string")) }
+    let m = Msg {
+        room: room.clone(), id: e.s("event_id"), ty: e.s("type"), sender: e.s("sender"), content: e.get("content"),
+        time: e.i("origin_server_ts"), order, txn: or(un.s("transaction_id"), un.s("txn_id")), redacted: un.has("redacted_because")
+    }
+    if m.content.kind != 'o' { m.content = obj() }
+    if m.ty == "m.room.member" {
+        let who = e.s("state_key")
+        let next = m.content.s("membership")
+        let previous = un.get("prev_content")
+        if who.is_empty() || next.is_empty() || next == previous.s("membership") || m.redacted { return Msg {} }
+        m.content = obj().ks("membership", next).ks("person", who).ks("displayname", or(m.content.s("displayname"), previous.s("displayname")))
+    }
+    if m.ty == "m.room.redaction" && e.has("redacts") { m.content.set("redacts", e.get("redacts")) }
+    m
+}
+
+/// A compound key is stable when several messages share the same millisecond.
+/// The newest window follows live messages. Pages further back stay anchored.
+@derive(Copy)
+pub struct Range {
+    stamp: i64 = 0
+    row: i64 = 0
+    newer_count: i64 = 0
+    limit: i64 = 70
+    older: bool = false
+    newer: bool = false
+    local_older: bool = false
+}
+/// Once everything newer is there, the range reaches to the end again.
+priv fn Range.settle(mut r: Range) {
+    r.local_older = r.older
+    if !r.newer { r.row = 0; r.stamp = 0; r.newer_count = 0 }
+}
+pub fn Range.center(mut r: Range, time: i64, row: i64, newer: i64 = 55) {
+    r.stamp = time
+    r.row = row
+    r.limit = 150
+    r.newer_count = newer
+}
+
+/// One private, rebuildable SQLite index per Matrix device. It stores the
+/// original content and relations separately, so a late edit, redaction or
+/// decryption also updates replies, previews and search results.
+pub struct Known { name: str, avatar: str, role: str }
+pub linear struct History {
+    /// Reactions, edits and votes appear among the messages.
+    show_hidden: bool = false
+    db: Db
+    folder: str
+    me: str
+    annotated: bool
+    reported: bool
+    limited: bool
+    blasted: bool
+    /// Recently seen members: name, picture and membership.
+    people: Map<str, Known>
+}
+pub fn History.new() -> History {
+    History { db: Db.new(), folder: "", me: "", annotated: false, reported: false, limited: false, blasted: false, people: Map.new() }
+}
+pub fn History.is_open(h: History) -> bool { h.db.is_open() }
+pub fn data_home() -> str needs { Os, Sys } {
+    if std.os.target() is .Windows { return "${win_folder(1)}/Bleeper" }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if base.is_empty() { "${std.sys.Env.var("HOME") ?? ""}/.local/share/Bleeper/Bleeper" } else { "$base/Bleeper/Bleeper" }
+}
+pub fn private_folder(path: str) -> bool needs { Os, Sys } {
+    let made = try std.sys.Fs.make_dir_all(path)
+    if made is .Err(_) { return false }
+    let c = cstr(path)
+    Sys.chmod(c.view_of(), 0o700) == 0
+}
+pub fn History.open(mut h: History, user: str, device: str) -> bool needs { Os, Sys } {
+    h.close(false)
+    if user.is_empty() || device.is_empty() { return false }
+    h.me = user.clone()
+    let digest = std.crypto.sha256(std.bytes.of_str("$user\n$device").view_of())
+    h.folder = "${data_home()}/profiles/${hex_of(digest)}"
+    if !private_folder(h.folder) { return false }
+    let path = "${h.folder}/history.db"
+    if !h.db.connect(path) { return false }
+    h.db.rows("PRAGMA journal_mode=WAL")
+    h.db.rows("PRAGMA synchronous=NORMAL")
+    h.db.rows("PRAGMA cache_size=-2048")
+    for sql in SCHEMA { let _ = h.db.run(sql) }
+    let c = cstr(path)
+    Sys.chmod(c.view_of(), 0o600)
+    if h.db.failed { return false }
+    if !h.db.any("SELECT 1 FROM kv WHERE key='imported'") && !h.adopt("${h.folder}/messages.db") { return false }
+    for row in h.db.rows("SELECT room,id FROM events INDEXED BY unsent WHERE status='sending'") {
+        if row[1].str().starts_with("~") || h.db.any("SELECT 1 FROM reports WHERE room=? AND id=? AND txn IS NOT NULL AND echo IS NULL", row) {
+            let _ = h.db.run("UPDATE events SET status='failed' WHERE room=? AND id=?", row)
+        }
+    }
+    h.db.run("UPDATE blast_outbox SET status='failed' WHERE status='pending'")
+    h.limited = h.db.any("SELECT 1 FROM view_limits LIMIT 1")
+    h.reported = h.db.any("SELECT 1 FROM reports LIMIT 1")
+    h.blasted = h.db.any("SELECT 1 FROM blast_messages LIMIT 1")
+    h.annotated = h.db.any("SELECT 1 FROM annotations LIMIT 1")
+    !h.db.failed
+}
+// A database can exceed the size of one materialized query result.
+priv fn History.copy_table(mut h: History, mut old: bsqlite.Database, name: str, fields: Vec<str>) -> bool needs { Os } {
+    let columns = std.text.join(fields, ",")
+    let insert = "INSERT OR REPLACE INTO $name($columns) VALUES(${marks(fields.len())})"
+    let got = try old.prepare("SELECT $columns FROM $name")
+    let .Ok(st) = move got else { return false }
+    let copied = try {
+        while st.step(mut old)? == .Row {
+            let row: Vec<V> = []
+            for i in 0..st.column_count() { row.push(of_cell(st.column(i)?)) }
+            h.db.run(insert, row)
+            if h.db.failed { break }
+        }
+        !h.db.failed
+    }
+    match bsqlite.Statement.finish(move st, mut old) {
+        .Closed => copied is .Ok(true)
+        .Failed(_) => false
+        .WrongOwner(back) => { bsqlite.internal.release_statement(move back); false }
+    }
+}
+/// Copies everything from the file earlier versions wrote. That file is only
+/// read, so an earlier version keeps working with it.
+priv fn History.adopt(mut h: History, path: str) -> bool needs { Os, Sys } {
+    if !h.db.begin() { return false }
+    if std.sys.Fs.exists(path) ?? false {
+        let opened = try bsqlite.Database.open(path)
+        match move opened {
+            .Err(e) => { std.sys.Stdio.eprintln("Couldn’t read the earlier history: $e"); return h.db.give_up() }
+            .Ok(old) => {
+                let names: Vec<str> = []
+                let listed = try old.query("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'bodies%'")
+                if listed is .Ok(set) { for t in set.rows { names.push(of_cell(t.vals[0]).str()) } } else { h.db.failed = true }
+                for name in names {
+                    let theirs: Vec<str> = []
+                    let described = try old.query("PRAGMA table_info($name)")
+                    if described is .Ok(set) { for r in set.rows { theirs.push(of_cell(r.vals[1]).str()) } } else { h.db.failed = true; break }
+                    let mine = [c[1].str() for c in h.db.rows("PRAGMA table_info($name)") if among(theirs, c[1].str())]
+                    if mine.is_empty() { continue }
+                    // Read positions refer to the row numbers of messages.
+                    if name == "events" { mine.push("rowid") }
+                    if !h.copy_table(mut old, name, mine) {
+                        std.sys.Stdio.eprintln("Couldn’t copy $name from the earlier history.")
+                        h.db.failed = true
+                        break
+                    }
+                }
+                bsqlite.Database.close(move old)
+            }
+        }
+    }
+    if h.db.failed { return h.db.give_up() }
+    h.put("imported", obj().ki("version", 1))
+    h.db.commit()
+}
+pub fn History.close(mut h: History, erase: bool) needs { Os } {
+    h.db.shut()
+    if erase && h.folder.contains("/profiles/") { std.sys.Fs.remove_tree(h.folder) ?? () }
+    h.me = ""
+    h.folder = ""
+    h.people = Map.new()
+}
+pub fn History.finish(move h: History) needs { Os } {
+    let History { db, .. } = move h
+    Db.finish(move db)
+}
+pub fn History.commit(mut h: History) -> bool needs { Os } {
+    if h.db.commit() { return true }
+    h.people = Map.new()
+    false
+}
+pub fn History.value(mut h: History, key: str) -> V needs { Os } {
+    h.db.object("SELECT data FROM kv WHERE key=?", [txt(key)])
+}
+/// The same, always as an object.
+pub fn History.object(mut h: History, key: str) -> V needs { Os } { h.value(key).object() }
+pub fn History.put(mut h: History, key: str, value: V) needs { Os } {
+    if value.is_empty() { let _ = h.db.run("DELETE FROM kv WHERE key=?", [txt(key)]) }
+    else { let _ = h.db.run("INSERT OR REPLACE INTO kv VALUES(?,?)", [txt(key), txt(value.raw())]) }
+}
+pub fn History.save_room(mut h: History, id: str, summary: str) needs { Os } {
+    let _ = h.db.run("INSERT INTO rooms VALUES(?,?) ON CONFLICT(id) DO UPDATE SET summary=excluded.summary WHERE summary<>excluded.summary",
+        [txt(id), txt(summary)])
+}
+pub fn History.remove_room(mut h: History, id: str) needs { Os } {
+    h.db.run("DELETE FROM rooms WHERE id=?", [txt(id)])
+    for t in ["members", "image_packs", "events", "deleted", "queue", "annotations", "reminders", "thread_reads", "thread_drafts", "note_drafts",
+            "compositions", "readers", "deferred_reads", "countdowns", "reports", "view_limits"] {
+        let _ = h.db.run("DELETE FROM $t WHERE room=?", [txt(id)])
+    }
+    h.people = Map.new()
+}
+pub fn History.set_member(mut h: History, room: str, user: str, data: V) needs { Os } {
+    if room.is_empty() || user.is_empty() { return }
+    let key = "$room\n$user"
+    let name = or(data.s("displayname"), localpart(user))
+    let avatar = data.s("avatar_url")
+    let role = or(data.s("membership"), "join")
+    if h.people.get_view(key) is .Some(old) { if old.name == name && old.avatar == avatar && old.role == role { return } }
+    if h.people.len() >= PEOPLE { h.people = Map.new() }
+    h.people.insert(move key, Known { name: name.clone(), avatar: avatar.clone(), role: role.clone() })
+    let _ = h.db.run("INSERT INTO members VALUES(?,?,?,?,?) ON CONFLICT(room,person) DO UPDATE SET name=excluded.name,avatar=excluded.avatar,role=excluded.role WHERE name IS NOT excluded.name OR avatar IS NOT excluded.avatar OR role IS NOT excluded.role",
+        [txt(room), txt(user), txt(name), txt(avatar), txt(role)])
+}
+const PEOPLE: u64 = 4000
+priv fn person_of(id: str, name: str, avatar: str, role: str) -> V { obj().ks("id", id).ks("name", name).ks("avatar", avatar).ks("membership", role) }
+pub fn History.member(mut h: History, room: str, id: str) -> V needs { Os } {
+    let key = "$room\n$id"
+    if h.people.get_view(key) is .Some(old) { return person_of(id, old.name, old.avatar, old.role) }
+    let found = h.db.row("SELECT name,avatar,role FROM members WHERE room=? AND person=?", [txt(room), txt(id)])
+    let who = match found {
+        .Some(r) => Known { name: r[0].str(), avatar: r[1].str(), role: r[2].str() }
+        .None => Known { name: localpart(id), avatar: "", role: "" }
+    }
+    if h.people.len() >= PEOPLE { h.people = Map.new() }
+    let result = person_of(id, who.name, who.avatar, who.role)
+    h.people.insert(move key, move who)
+    result
+}
+/// A pattern for texts that contain this one as it is.
+pub fn like_part(s: str) -> str { "%${s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%" }
+pub fn History.members(mut h: History, room: str, limit: i64 = 1000, filter: str = "", banned: bool = false) -> Vec<V> needs { Os } {
+    let role = if banned { "role='ban'" } else { "role IN ('join','invite')" }
+    let like = like_part(filter)
+    let me = h.me.clone()
+    [obj().ks("id", r[0].str()).ks("name", r[1].str()).ks("avatar", r[2].str()).ks("membership", r[3].str())
+        for r in h.db.rows("SELECT person,name,avatar,role FROM members WHERE room=? AND $role AND (name LIKE ? ESCAPE '\\' OR person LIKE ? ESCAPE '\\') ORDER BY person=? DESC,name COLLATE NOCASE LIMIT ?",
+            [txt(room), txt(like), txt(like), txt(me), num(limit)])]
+}
+pub fn History.contacts(mut h: History, match_: str, limit: i64 = 80) -> Vec<V> needs { Os } {
+    let like = like_part(match_)
+    let me = h.me.clone()
+    [obj().ks("id", r[0].str()).ks("name", r[1].str()).ks("avatar", r[2].str()).ks("room", r[3].str())
+        for r in h.db.rows("SELECT person,name,avatar,room FROM members WHERE role='join' AND person<>? AND (name LIKE ? ESCAPE '\\' OR person LIKE ? ESCAPE '\\') GROUP BY person ORDER BY name COLLATE NOCASE LIMIT ?",
+            [txt(me), txt(like), txt(like), num(limit)])]
+}
+pub const FIELDS: str = "room,id,sender,stamp,ord,type,txn,content,redacted,status"
+pub fn marks(count: u64) -> str { std.text.join(["?" for _k in 0..count], ",") }
+pub fn read_message(r: Vec<V>) -> Msg {
+    Msg {
+        room: r[0].str(), id: r[1].str(), sender: r[2].str(), time: r[3].int(), order: r[4].int(), ty: r[5].str(),
+        txn: r[6].str(), content: parse(r[7].str()), redacted: r[8].int() != 0, status: r[9].str()
+    }
+}
+pub fn History.find(mut h: History, room: str, event: str) -> Msg needs { Os } {
+    if event.is_empty() { return Msg {} }
+    match h.db.row("SELECT $FIELDS FROM events WHERE room=? AND id=?", [txt(room), txt(event)]) { .Some(r) => read_message(r), .None => Msg {} }
+}
+/// A message as its last edit left it, which may carry other media.
+pub fn History.current(mut h: History, room: str, event: str) -> Msg needs { Os } {
+    let m = h.find(room, event)
+    if m.id.is_empty() || m.redacted { return m }
+    if h.db.row("SELECT content FROM events WHERE room=? AND target=? AND kind='edit' AND sender=? AND redacted=0 ORDER BY stamp DESC,rowid DESC LIMIT 1",
+            [txt(room), txt(event), txt(m.sender)]) is .Some(r) {
+        let next = parse(r[0].str()).get("m.new_content")
+        if !next.is_empty() { m.content = move next }
+    }
+    m
+}
+pub fn History.has(mut h: History, room: str, event: str) -> bool needs { Os } {
+    h.db.any("SELECT 1 FROM events WHERE room=? AND id=?", [txt(room), txt(event)])
+}
+/// The id shared by the parts of one long message, or nothing.
+pub fn sequence_id(txn: str) -> str {
+    let head: u64 = if txn.starts_with("~bleeper-") { 9 } else if txn.starts_with("~blast-v2-") { 10 } else { return "" }
+    let b: [u8] = txn
+    if b.len() < head + 36 || !is_uuid(b[head..head + 36]) { return "" }
+    let rest = skip_start(txn, head + 36)
+    if !rest.is_empty() {
+        if !rest.starts_with("-part-") || rest.len() < 7 || rest.len() > 9 || !is_int(rest[6..rest.len()]) { return "" }
+    }
+    txn[0..head + 36].clone()
+}
+pub fn History.unsent_parts(mut h: History, m: Msg, limit: i64 = 256) -> Vec<str> needs { Os } {
+    if m.id != m.txn || m.status != "failed" || m.sender != h.me || m.redacted || m.ty != "m.room.message" { return [] }
+    let base = sequence_id(m.txn)
+    if base.is_empty() { return [] }
+    // The local echo's ID is the original transaction. Server echoes and
+    // bridge delivery failures are separate and must never be resubmitted.
+    let me = h.me.clone()
+    [r[0].str() for r in h.db.rows("SELECT id FROM events WHERE room=? AND (id=? OR id GLOB ?) AND txn=id AND sender=? AND status='failed' AND redacted=0 AND type='m.room.message' ORDER BY CAST(substr(id,?) AS INTEGER) LIMIT ?",
+        [txt(m.room), txt(base), txt("$base-part-*"), txt(me), num(base.len().to_i64() + 7), num(limit)])]
+}
+priv fn first_body(v: V) -> str { let l = v.get("m.text"); if l.len() > 0 { l.vals[0].s("body") } else { "" } }
+priv fn poll_title(c: V) -> str {
+    let poll = c.get("org.matrix.msc3381.poll.start")
+    if poll.is_empty() { poll = c.get("m.poll.start") }
+    let q = poll.get("question")
+    or(message_body(q), or(first_body(q), before(message_body(c), "\n")))
+}
+priv fn plain_text(m: Msg) -> str {
+    let kind = m.kind()
+    if kind == "limited" || m.content.get("m.new_content").has("com.beeper.view_limited") { return "" }
+    if kind == "poll" { poll_title(m.content) } else { message_body(m.content) }
+}
+pub fn History.reindex(mut h: History, room: str, id: str) needs { Os } {
+    let m = h.find(room, id)
+    if m.id.is_empty() || m.redacted || m.kind() == "limited" { return }
+    let edit = match h.db.row("SELECT content FROM events WHERE room=? AND target=? AND kind='edit' AND sender=? AND redacted=0 ORDER BY stamp DESC,rowid DESC LIMIT 1", [txt(room), txt(id), txt(m.sender)]) {
+        .Some(r) => parse(r[0].str()).get("m.new_content")
+        .None => nil()
+    }
+    let _ = h.db.run("UPDATE events SET body=? WHERE room=? AND id=?",
+        [txt(if edit.is_empty() { plain_text(m) } else { message_body(edit) }), txt(room), txt(id)])
+}
+pub fn History.clear_relations(mut h: History, room: str, id: str) needs { Os } {
+    for row in h.db.rows("SELECT id FROM events INDEXED BY by_target WHERE room=? AND target=? AND kind IN ('edit','reaction','vote','endpoll')", [txt(room), txt(id)]) {
+        h.discard(room, row[0].str())
+    }
+}
+priv fn History.gone(mut h: History, room: str, id: str) -> bool needs { Os } {
+    let key: Vec<V> = [txt(room), txt(id)]
+    h.db.any("SELECT 1 FROM deleted WHERE room=? AND id=?", key) || h.db.any("SELECT 1 FROM removals WHERE room=? AND id=?", key)
+}
+pub fn History.tombstone(mut h: History, room: str, id: str) needs { Os } {
+    if id.is_empty() { return }
+    let original = h.find(room, id)
+    let key: Vec<V> = [txt(room), txt(id)]
+    h.db.run("INSERT OR IGNORE INTO deleted VALUES(?,?)", key)
+    h.clear_relations(room, id)
+    for t in ["annotations", "note_drafts", "countdowns", "reports"] { let _ = h.db.run("DELETE FROM $t WHERE room=? AND id=?", key) }
+    if h.limited { let _ = h.db.run("UPDATE view_limits SET remaining=0 WHERE room=? AND id=?", key) }
+    h.db.run("UPDATE events SET redacted=1,content='{}',body='',status='' WHERE room=? AND id=?", key)
+    if original.kind() == "edit" { h.reindex(room, target(original.content)) }
+}
+pub fn History.transcript(mut h: History, room: str, id: str, text: str, lang: str, time: i64) needs { Os } {
+    if text.is_empty() || room.is_empty() || id.is_empty() || h.gone(room, id) { return }
+    let body = left(text, 60000)
+    let n = h.db.run("INSERT INTO annotations(room,id,transcript,speech,updated) VALUES(?,?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET transcript=excluded.transcript,speech=excluded.speech,updated=excluded.updated WHERE updated IS NULL OR updated<=excluded.updated",
+        [txt(room), txt(id), txt(body), txt(left(lang, 16)), num(time)])
+    if n < 1 { return }
+    h.annotated = true
+    let _ = h.db.run("UPDATE events SET body=? WHERE room=? AND id=? AND redacted=0 AND kind IN ('voice','audio')", [txt(body), txt(room), txt(id)])
+}
+pub fn History.translation(mut h: History, room: str, id: str, text: str, lang: str) needs { Os } {
+    if text.is_empty() {
+        h.db.run("UPDATE annotations SET translation=NULL,lang=NULL WHERE room=? AND id=?", [txt(room), txt(id)])
+        h.db.run("DELETE FROM annotations WHERE room=? AND id=? AND transcript IS NULL", [txt(room), txt(id)])
+        return
+    }
+    if h.gone(room, id) { return }
+    h.db.run("INSERT INTO annotations(room,id,translation,lang) VALUES(?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET translation=excluded.translation,lang=excluded.lang",
+        [txt(room), txt(id), txt(left(text, 60000)), txt(left(lang, 60))])
+    h.annotated = true
+}
+/// Stores an event; false when it changed nothing.
+pub fn History.ingest(mut h: History, m: Msg, detached: bool = false) -> bool needs { Os } {
+    if m.id.is_empty() || m.room.is_empty() || m.ty.is_empty() { return false }
+    let kind = m.kind()
+    if kind.is_empty() || kind == "status" { return false }
+    if kind == "redaction" { h.tombstone(m.room, m.content.s("redacts")); return true }
+    let rel = relation(m.content)
+    let ref = target(m.content)
+    let thread = if rel == "m.thread" { ref.clone() } else { "" }
+    let me = h.me.clone()
+    if m.sender == me && !m.txn.is_empty() && !m.id.starts_with("~") {
+        let echoes = h.db.rows("SELECT id FROM events INDEXED BY transactions WHERE room=? AND txn=? AND txn<>'' AND id LIKE '~%' AND sender=?",
+            [txt(m.room), txt(m.txn), txt(me)])
+        for echo in echoes { h.discard(m.room, echo[0].str()) }
+        // The server timestamps its acknowledgement after the local echo.
+        // Keep the remaining parts below their acknowledged prefix.
+        let base = if !echoes.is_empty() { sequence_id(m.txn) } else { "" }
+        if !base.is_empty() {
+            let part = to_int(skip_start(m.txn, base.len() + 6))
+            let cut = num(base.len().to_i64() + 7)
+            let remaining = h.db.rows("SELECT id,CAST(substr(id,?) AS INTEGER) FROM events WHERE room=? AND id>=? AND id<? AND txn=id AND sender=?",
+                [cut, txt(m.room), txt("$base-part-"), txt("$base-part."), txt(me)])
+            for row in remaining {
+                if row[1].int() > part {
+                    let _ = h.db.run("UPDATE events SET stamp=max(stamp,?) WHERE room=? AND id=?", [num(m.time - part + row[1].int()), txt(m.room), row[0].clone()])
+                }
+            }
+        }
+    }
+    let related = kind == "reaction" || kind == "edit" || kind == "vote" || kind == "endpoll"
+    if related && h.db.any("SELECT 1 FROM deleted WHERE room=? AND id=?", [txt(m.room), txt(ref)]) { return false }
+    let hidden = related || m.content.b("com.beeper.exclude_from_timeline")
+    let redacted = m.redacted || h.db.any("SELECT 1 FROM deleted WHERE room=? AND id=?", [txt(m.room), txt(m.id)])
+    if m.redacted { h.tombstone(m.room, m.id) }
+    // A subsequent encrypted replay must never replace a successfully
+    // decrypted message. Edits are applied only for the original sender.
+    let body = if redacted { "" } else { plain_text(m) }
+    if h.annotated && !redacted && (kind == "voice" || kind == "audio") {
+        if h.db.row("SELECT transcript FROM annotations WHERE room=? AND id=?", [txt(m.room), txt(m.id)]) is .Some(r) { body = or(r[0].str(), body) }
+    }
+    let hide: i64 = if detached { 3 } else if kind == "membership" { 2 } else if hidden { 1 } else { 0 }
+    let n = h.db.run("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET sender=excluded.sender, stamp=excluded.stamp, ord=excluded.ord,type=excluded.type,kind=excluded.kind,rel=excluded.rel,target=excluded.target,thread=excluded.thread,txn=excluded.txn,content=excluded.content,body=excluded.body,hidden=excluded.hidden,redacted=excluded.redacted,status=coalesce(nullif(excluded.status,''),status) WHERE redacted=0 AND (kind='locked' OR excluded.kind<>'locked') AND (kind<>'limited' OR excluded.kind='limited') AND (content IS NOT excluded.content OR kind IS NOT excluded.kind OR redacted<>excluded.redacted OR stamp IS NOT excluded.stamp OR hidden<>excluded.hidden OR (excluded.status<>'' AND status IS NOT excluded.status))",
+        [txt(m.room), txt(m.id), txt(m.sender), num(m.time), num(m.order), txt(m.ty), txt(kind), txt(rel), txt(ref), txt(thread), txt(m.txn),
+         txt(if redacted { "{}" } else { m.content.raw() }), txt(body), num(hide), num(if redacted { 1 } else { 0 }), txt(m.status)])
+    if n <= 0 { return false }
+    if kind == "limited" && !redacted { h.apply_limit(m) }
+    if kind == "edit" && !ref.is_empty() {
+        h.reindex(m.room, ref)
+        if h.annotated && h.find(m.room, ref).sender == m.sender { h.translation(m.room, ref, "", "") }
+    }
+    if !hidden && h.db.any("SELECT 1 FROM events WHERE room=? AND target=? AND kind='edit' LIMIT 1", [txt(m.room), txt(m.id)]) { h.reindex(m.room, m.id) }
+    true
+}
+pub fn History.discard(mut h: History, room: str, id: str) needs { Os } { let _ = h.db.run("DELETE FROM events WHERE room=? AND id=?", [txt(room), txt(id)]) }
+pub fn History.set_status(mut h: History, room: str, id: str, state: str, txn: str = "") needs { Os } {
+    if txn.is_empty() { let _ = h.db.run("UPDATE events SET status=? WHERE room=? AND id=?", [txt(state), txt(room), txt(id)]) }
+    else { let _ = h.db.run("UPDATE events SET status=?,txn=? WHERE room=? AND id=?", [txt(state), txt(txn), txt(room), txt(id)]) }
+}
+/// Some bridges add a variation selector even to emoji that already default
+/// to emoji presentation. Reactions are grouped without it.
+priv fn reaction_identity(key: str) -> str { key.replace("\u{fe0f}", "").replace("\u{fe0e}", "") }
+pub fn History.my_reaction(mut h: History, room: str, event: str, emoji: str) -> str needs { Os } {
+    let me = h.me.clone()
+    for r in h.db.rows("SELECT id,content FROM events WHERE room=? AND target=? AND sender=? AND kind='reaction' AND redacted=0",
+            [txt(room), txt(event), txt(me)]) {
+        if reaction_identity(parse(r[1].str()).s2("m.relates_to", "key")) == reaction_identity(emoji) { return r[0].str() }
+    }
+    ""
+}
+priv fn History.reactions(mut h: History, m: Msg, rows: Vec<Vec<V>>, mut details: V) -> V needs { Os } {
+    let me = h.me.clone()
+    let groups: Vec<V> = []
+    let marks_: Map<str, u64> = Map.new()
+    let voted: Set<str> = Set.new()
+    let reacted: Set<str> = Set.new()
+    let votes: Map<str, Vec<str>> = Map.new()
+    let closed = false
+    let replies: i64 = 0
+    for r in rows {
+        let who = r[1].str()
+        let kind = r[2].str()
+        if r[5].str() == m.id { replies += 1 }
+        if kind != "reaction" && kind != "vote" && kind != "endpoll" { continue }
+        let c = parse(r[3].str())
+        if kind == "reaction" {
+            let key = c.s2("m.relates_to", "key")
+            let identity = reaction_identity(key)
+            if identity.is_empty() || !reacted.insert("$who\n$identity") { continue }
+            let at = marks_.get_cloned(identity) ?? {
+                marks_.insert(identity.clone(), groups.len())
+                groups.push(obj().ks("emoji", key).ks("name", or(c.s("com.beeper.reaction.shortcode"), c.s("shortcode"))).kb("mine", false).ki("count", 0)
+                    .kv("names", arr()))
+                groups.len() - 1
+            }
+            let names = groups[at].drop("names")
+            names.add(txt(if who == me { "You" } else { h.member(m.room, who).s("name") }))
+            groups[at].seti("count", names.len().to_i64())
+            groups[at].set("names", move names)
+            if who == me { groups[at].setb("mine", true) }
+        } else if kind == "endpoll" && who == m.sender { closed = true }
+        else if kind == "vote" && voted.insert(who.clone()) {
+            let answers = c.get2("org.matrix.msc3381.poll.response", "answers")
+            if answers.is_empty() { answers = c.get("m.selections") }
+            for a in answers.texts() {
+                let so = votes.remove(a) ?? []
+                insert_text(mut so, who)
+                votes.insert(a.clone(), move so)
+            }
+        }
+    }
+    details.seti("replyCount", replies)
+    if m.kind() == "poll" {
+        let poll = m.content.get("org.matrix.msc3381.poll.start")
+        let stable = poll.is_empty()
+        if stable { poll = m.content.get("m.poll.start") }
+        let disclosed = !poll.s("kind").contains("undisclosed") || closed
+        let choices = arr()
+        for a in poll.list("answers") {
+            let id = a.s("id")
+            let voters = votes.get_cloned(id) ?? []
+            choices.add(obj().ks("id", id).ks("label", or(message_body(a), first_body(a))).ki("count", if disclosed { voters.len().to_i64() } else { 0 })
+                .kb("mine", among(voters, me)))
+        }
+        details.set("choices", move choices)
+        details.seti("voters", if disclosed { voted.len().to_i64() } else { 0 })
+        details.setb("closed", closed)
+        details.setb("disclosed", disclosed)
+        details.setb("stable", stable)
+        details.seti("maxChoices", poll.ior("max_selections", 1))
+    }
+    list_of(move groups)
+}
+
+/// A message as the interface shows it. Without `detail`, only what a chat
+/// row or a quote needs.
+pub fn History.display(mut h: History, m: Msg, detail: bool = true) -> V needs { Os } {
+    if m.id.is_empty() { return obj() }
+    let c = m.content.clone()
+    let kind = if m.redacted { "redacted" } else { m.kind() }
+    let mine = m.sender == h.me
+    let key: Vec<V> = [txt(m.room), txt(m.id)]
+    let out = obj().ks("id", m.id).ks("room", m.room).ks("sender", m.sender).ki("time", m.time).ki("order", m.order)
+        .kb("mine", mine).ks("status", m.status).ks("txn", m.txn).kb("redacted", m.redacted)
+    if mine {
+        if h.reported && !m.status.is_empty() && !m.redacted {
+            let report = h.delivery(m.room, m.id)
+            if !report.is_empty() {
+                out.setb("permanent", report.s("status") == "FAIL_PERMANENT")
+                if m.status == "failed" { out.sets("failure", report.s("message")) }
+                out.set("report", move report)
+            }
+        }
+        let echo = m.id.starts_with("~")
+        if m.status == "failed" && echo && h.unsent_parts(m, 2).len() > 1 { out.setb("failedParts", true) }
+        if m.txn.starts_with("~blast-") && !m.txn.starts_with("~blast-v2-") || m.id.starts_with("~blast-v2-") { out.setb("blast", true) }
+        else if !echo && h.blasted && h.db.any("SELECT blast FROM blast_messages m WHERE m.room=? AND m.event=? AND EXISTS(SELECT 1 FROM blasts b WHERE b.id=m.blast AND b.deleted=0) LIMIT 1", key) {
+            out.setb("blast", true)
+        }
+    }
+    let p = h.member(m.room, m.sender)
+    let own = c.get("com.beeper.per_message_profile")
+    out.sets("name", or(own.s("displayname"), p.s("name")))
+    out.sets("avatar", or(own.s("avatar_url"), p.s("avatar")))
+    if kind == "limited" || m.redacted && h.limited {
+        let info = h.limit(m.room, m.id)
+        if !info.is_empty() || kind == "limited" {
+            let noun = match info.s("kind") { "audio" => "voice message", "video" => "video", _ => "photo" }
+            let caption = if info.i("remaining") <= 0 { "Expired $noun" } else if mine { "Sent a $noun" }
+                else if info.i("remaining") > 1 || info.i("duration") > 0 { "Limited-view $noun" } else { "View-once $noun" }
+            out.sets("kind", "limited")
+            out.set("limit", move info)
+            out.sets("body", caption)
+            out.sets("preview", caption)
+            return out
+        }
+    }
+    if kind == "membership" {
+        let who = c.s("person")
+        let me = who == h.me
+        let name = if me { "You" } else { or(c.s("displayname"), h.member(m.room, who).s("name")) }
+        let actor = if mine { "You" } else { out.s("name") }
+        let other = if me { "you" } else { name.clone() }
+        let text = match c.s("membership") {
+            "join" => "$name joined the chat", "invite" => "$actor invited $other", "ban" => "$actor banned $other"
+            "knock" => "$name requested to join"
+            _ => if who == m.sender { "$name left the chat" } else { "$actor removed $other" }
+        }
+        return out.ks("body", text).ks("preview", text).ks("kind", kind)
+    }
+    // Edits, reactions, votes and replies, newest first.
+    let about: Vec<Vec<V>> = if m.redacted {
+        []
+    } else {
+        h.db.rows("SELECT id,sender,kind,content,stamp,thread FROM events WHERE room=? AND target=? AND redacted=0 ORDER BY stamp DESC,rowid DESC", key)
+    }
+    if !m.redacted {
+        if about.find_index({ r => r[2].t == "edit" && r[1].t == m.sender }) is .Some(at) {
+            let r = about[at]
+            let change = parse(r[3].str())
+            let edited = change.get("m.new_content")
+            if !edited.is_empty() {
+                if !edited.has("m.relates_to") && c.has("m.relates_to") { edited.set("m.relates_to", c.get("m.relates_to")) }
+                c = move edited
+                kind = kind_of(m.ty, c)
+                if !change.b("com.beeper.dont_render_edited") { out.setb("edited", true) }
+                out.set("editedAt", r[4].clone())
+            }
+        }
+    }
+    let body = if kind == "poll" { poll_title(c) } else { message_body(c) }
+    if m.redacted || kind == "locked" || kind == "call" { body = preview_for(kind, body) }
+    if kind == "call" {
+        let call = c.s2("com.beeper.action_message", "call_type")
+        if !m.redacted { body = match call { "video" => "Video call", "voice" => "Voice call", _ => "Call" } }
+        out.setb("video", call == "video")
+    }
+    out.sets("body", body)
+    out.sets("kind", kind)
+    let html = if c.s("format") == "org.matrix.custom.html" { c.s("formatted_body") } else { "" }
+    let spoiler = !html.is_empty() && has_fold(html, "data-mx-spoiler")
+    if spoiler { out.setb("spoiler", true) }
+    out.sets("preview", if spoiler { "Spoiler" } else if kind == "call" { body.clone() } else { preview_for(kind, body) })
+    if mine && !m.redacted && c.b("com.beeper.nudge") { out.sets("body", "You sent a nudge"); out.sets("preview", "You sent a nudge") }
+    let file_name = or(c.s("filename"), c.s("body"))
+    if kind == "file" && low(file_name).ends_with(".vcf") {
+        out.setb("contactCard", true)
+        out.sets("preview", "Contact · ${chop(file_name, 4)}")
+    }
+    if h.annotated && !m.redacted && (detail || kind == "voice" || kind == "audio") {
+        if h.db.row("SELECT transcript,speech,translation,lang FROM annotations WHERE room=? AND id=?", key) is .Some(a) {
+            if (kind == "voice" || kind == "audio") && a[0].kind != 'z' {
+                out.set("transcript", a[0].clone())
+                out.set("speechLanguage", a[1].clone())
+                out.sets("preview", left(simplified(a[0].str()), 280))
+            }
+            if a[2].kind != 'z' { out.set("translation", a[2].clone()); out.set("language", a[3].clone()) }
+        }
+    }
+    // A reply needs the current caption and media addresses even when the
+    // original is outside the visible page. Never expand nested replies.
+    if m.redacted || !detail && (kind != "image" || spoiler) { return out }
+    let info = c.get("info")
+    out.sets("src", media_url(c))
+    out.sets("thumbnail", or(info.s2("thumbnail_file", "url"), info.s("thumbnail_url")))
+    out.sets("caption", if c.has("filename") && c.s("filename") != c.s("body") { body.clone() } else { "" })
+    if !detail { return out }
+    let reply = reply_to(c)
+    if !reply.is_empty() && (relation(c) != "m.thread" || !c.get("m.relates_to").bor("is_falling_back", true)) {
+        let found = h.find(m.room, reply)
+        let quoted = h.display(found, false)
+        if quoted.is_empty() {
+            let gone = h.db.any("SELECT 1 FROM removals WHERE room=? AND id=?", [txt(m.room), txt(reply)])
+                || h.db.any("SELECT 1 FROM deleted WHERE room=? AND id=?", [txt(m.room), txt(reply)])
+            quoted = obj().ks("id", reply).ks("room", m.room).kb("missing", !gone).ks("preview", if gone { "Message removed" } else { "Message unavailable" })
+        }
+        out.set("quote", move quoted)
+    }
+    if relation(c) == "m.thread" {
+        out.sets("thread", target(c))
+        out.setb("broadcast", c.b("com.beeper.broadcast_outside_thread"))
+    }
+    let groups = h.reactions(m, about, mut out)
+    out.set("reactions", move groups)
+    if c.has("com.beeper.unresolved_media") { out.setb("unresolved", true) }
+    out.sets("fileName", or(c.s("filename"), body))
+    out.sets("mime", info.s("mimetype"))
+    out.seti("bytes", info.i("size"))
+    out.seti("width", info.i("w"))
+    out.seti("height", info.i("h"))
+    out.seti("duration", info.ior("duration", c.get("org.matrix.msc1767.audio").i("duration")))
+    out.sets("geo", c.s("geo_uri"))
+    if kind == "sticker" && info.is("fi.mau.bridged_sticker", 'o') {
+        out.sets("packURL", info.s2("fi.mau.bridged_sticker", "pack_url"))
+        out.sets("packNetwork", network_id(info.s2("fi.mau.bridged_sticker", "network")))
+    }
+    if c.is("m.mentions", 'o') {
+        let who = texts(c.get2("m.mentions", "user_ids").texts().view_of())
+        if c.b2("m.mentions", "room") { who.add(txt("@room")) }
+        out.set("mentions", move who)
+    }
+    if !html.is_empty() { out.sets("html", html) }
+    if !spoiler && c.has("com.beeper.linkpreviews") {
+        let links = c.get("com.beeper.linkpreviews")
+        let link = if links.len() > 0 { links.vals[0].clone() } else { obj() }
+        let url = link.s("matched_url")
+        let graph = link.get("og")
+        for i in 0..graph.keys.len() { link.set(graph.keys[i], graph.vals[i].clone()) }
+        if body.contains(url) && (url.starts_with("https://") || url.starts_with("http://")) {
+            let image = or(link.s2("beeper:image:encryption", "url"), link.s("og:image"))
+            out.set("link", obj().ks("title", or(link.s("og:title"), url)).ks("description", link.s("og:description")).ks("url", url)
+                .ks("image", if image.starts_with("mxc://") { image } else { "" }))
+        }
+    }
+    out
+}
+/// Thread-only events remain searchable. Ordinary messages take the first,
+/// cheap branch without parsing JSON.
+pub const MAIN_ONLY: str = " AND (thread IS NULL OR thread='' OR json_extract(content,'$.\"com.beeper.broadcast_outside_thread\"')=1) "
+pub fn History.latest(mut h: History, room: str) -> V needs { Os } {
+    // The timeline index supplies the newest timestamp. Only ties need
+    // ordering by insertion, and a preview needs no lookahead for pagination.
+    let sql = "SELECT $FIELDS FROM events WHERE room=? AND hidden=0 AND redacted=0$MAIN_ONLY ORDER BY stamp DESC,rowid DESC LIMIT 1"
+    match h.db.row(sql, [txt(room)]) { .Some(r) => h.display(read_message(r), false), .None => obj() }
+}
+pub fn History.receipt_target(mut h: History, room: str) -> V needs { Os } {
+    let (rows, _) = h.near(room, 0, Range {}, false, 1, true, true)
+    if rows.is_empty() { obj() } else { obj().ks("id", rows[0][1].str()).ki("order", rows[0][4].int()) }
+}
+/// `body` holding `term` in any case. SQLite folds ASCII only, so words with
+/// other letters are looked up in their usual spellings.
+priv fn body_match(term: str, mut params: Vec<V>) -> str {
+    let forms: Vec<str> = [term.clone()]
+    let plain = true
+    for i in 0..term.len() { if term.byte(i) >= 128 { plain = false } }
+    if !plain {
+        let small = low(term)
+        insert_text(mut forms, small)
+        insert_text(mut forms, std.text.upper(term))
+        let first: u64 = 1
+        while first < small.len() && !small.is_char_boundary(first) { first += 1 }
+        insert_text(mut forms, "${std.text.upper(small[0..first])}${small[first..small.len()]}")
+    }
+    for f in forms { params.push(txt("%${f.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")) }
+    " AND (${std.text.join(["body LIKE ? ESCAPE '\\'" for _f in forms], " OR ")})"
+}
+pub fn History.search(mut h: History, text: str, rooms: Vec<str>, filter: V, limit: i64 = 100, offset: i64 = 0) -> Vec<V> needs { Os } {
+    let sql = "SELECT $FIELDS,rowid FROM events WHERE hidden=0"
+    if !filter.b("timeline") { sql.push(" AND redacted=0 AND kind<>'locked'") }
+    let params: Vec<V> = []
+    let terms: Vec<str> = if filter.b("words") { simplified(text).split(" ") } else { [text.clone()] }
+    for i in 0..min(terms.len(), 32) { if !terms[i].is_empty() { sql.push(body_match(terms[i], mut params)) } }
+    if !rooms.is_empty() {
+        sql.push(" AND room IN (${marks(rooms.len())})")
+        for id in rooms { params.push(txt(id)) }
+    }
+    if filter.i("from") != 0 { sql.push(" AND stamp>=?"); params.push(num(filter.i("from"))) }
+    if filter.i("to") != 0 { sql.push(" AND stamp<?"); params.push(num(filter.i("to"))) }
+    if !filter.s("sender").is_empty() { sql.push(" AND sender=?"); params.push(txt(filter.s("sender"))) }
+    if filter.b("mine") { sql.push(" AND sender=?"); params.push(txt(h.me)) }
+    if filter.b("others") { sql.push(" AND sender<>?"); params.push(txt(h.me)) }
+    let media = filter.get("media")
+    if !media.is_empty() {
+        let any: Vec<str> = []
+        if media.holds("any") { any.push("kind IN ('image','sticker','file','audio','voice','video')") }
+        if media.holds("any") || media.holds("link") { any.push("body LIKE '%https://%'"); any.push("body LIKE '%http://%'") }
+        if media.holds("file") { any.push("kind IN ('file','audio','voice')") }
+        if media.holds("image") { any.push("kind IN ('image','sticker')") }
+        if media.holds("video") { any.push("kind='video'") }
+        if any.is_empty() { return [] }
+        sql.push(" AND (${std.text.join(any, " OR ")})")
+    }
+    match filter.s("kind") {
+        "" | "all" => {}
+        "media" => sql.push(" AND kind IN ('image','video','sticker')")
+        "allFiles" => sql.push(" AND kind IN ('image','video','file','audio','voice','sticker')")
+        "links" => sql.push(" AND (body LIKE '%https://%' OR body LIKE '%http://%')")
+        "audio" => sql.push(" AND kind IN ('voice','audio')")
+        k => { sql.push(" AND kind=?"); params.push(txt(k)) }
+    }
+    // Chats left out, such as requests.
+    let skip = filter.strs("skip")
+    if !skip.is_empty() { sql.push(" AND room NOT IN (${marks(skip.len())})"); for id in skip { params.push(txt(id)) } }
+    let forward = filter.b("forward")
+    let oldest = filter.b("oldest")
+    if filter.i("cursor") != 0 {
+        sql.push(if forward { " AND (stamp,rowid)>(?,?)" } else { " AND (stamp,rowid)<(?,?)" })
+        params.push(num(filter.i("cursor")))
+        params.push(num(filter.i("row")))
+    }
+    sql.push(if forward || oldest { " ORDER BY stamp,rowid LIMIT ? OFFSET ?" } else { " ORDER BY stamp DESC,rowid DESC LIMIT ? OFFSET ?" })
+    params.push(num(limit))
+    params.push(num(offset))
+    let out: Vec<V> = []
+    for r in h.db.rows(sql, params) {
+        let item = h.display(read_message(r), filter.b("detail"))
+        if filter.b("cursorRows") { item.set("_row", r[10].clone()) }
+        out.push(move item)
+    }
+    if forward { out.reverse() }
+    out
+}
+pub fn History.schedule(mut h: History, id: str, room: str, due: i64, data: V) needs { Os } {
+    let _ = h.db.run("INSERT OR REPLACE INTO queue VALUES(?,?,?,?)", [txt(id), txt(room), num(due), txt(data.raw())])
+}
+pub fn History.unschedule(mut h: History, id: str) needs { Os } { let _ = h.db.run("DELETE FROM queue WHERE id=?", [txt(id)]) }
+pub fn History.scheduled(mut h: History, through: i64 = 0) -> Vec<V> needs { Os } {
+    let rows = if through == 0 { h.db.rows("SELECT id,room,due,data FROM queue ORDER BY due") }
+        else { h.db.rows("SELECT id,room,due,data FROM queue WHERE due<=? ORDER BY due", [num(through)]) }
+    [parse(r[3].str()).kv("id", r[0].clone()).kv("room", r[1].clone()).kv("due", r[2].clone()) for r in rows]
+}
+pub fn History.unread_since(mut h: History, room: str, event: str) -> i64 needs { Os } {
+    let me = h.me.clone()
+    let cursor = h.db.row("SELECT stamp,rowid FROM events WHERE room=? AND id=? UNION ALL SELECT stamp,pos FROM readers WHERE room=? AND root='main' AND person=? AND event=? LIMIT 1",
+        [txt(room), txt(event), txt(room), txt(me), txt(event)]) ?? [num(0), num(0)]
+    // The explicit timestamp bound lets bsqlite seek into the timeline index.
+    let stamp = cursor[0].int()
+    match h.db.row("SELECT count(*) FROM events WHERE room=? AND hidden=0 AND stamp>=? AND (stamp,rowid)>(?,?) AND redacted=0 AND sender<>?$MAIN_ONLY",
+        [txt(room), num(stamp), num(stamp), num(cursor[1].int()), txt(me)]) { .Some(r) => r[0].int(), .None => 0 }
+}
+pub fn History.center(mut h: History, rooms: Vec<str>, event: str, mut range: Range) -> bool needs { Os } {
+    for id in rooms {
+        if h.db.row("SELECT stamp,rowid FROM events WHERE room=? AND id=? AND hidden IN (0,2)", [txt(id), txt(event)]) is .Some(r) {
+            range.center(r[0].int(), r[1].int())
+            return true
+        }
+    }
+    false
+}
+/// Up to `want` messages of one chat next to a place in it, nearest first, and
+/// whether there are more. SQL only names what an index answers in order: any
+/// further condition there makes it read the whole chat.
+priv fn History.near(mut h: History, room: str, hidden: i64, range: Range, forward: bool, want: u64, live: bool, sent: bool) -> (Vec<Vec<V>>,
+        bool) needs { Os } {
+    let sql = "SELECT $FIELDS,rowid,thread FROM events WHERE room=? AND hidden=?"
+    let base: Vec<V> = [txt(room), num(hidden)]
+    if range.row != 0 { sql.push(if forward { " AND stamp>=?" } else { " AND stamp<=?" }); base.push(num(range.stamp)) }
+    sql.push(if forward { " ORDER BY stamp LIMIT ?" } else { " ORDER BY stamp DESC LIMIT ?" })
+    let count = want + 9
+    loop {
+        let args = base.clone()
+        args.push(num(count.to_i64()))
+        let rows = h.db.rows(sql, args)
+        let full = rows.len() >= count
+        // Messages of one moment go by row, and the last moment may be cut short.
+        let edge = if full { rows[rows.len() - 1][3].int() } else { 0 }
+        let kept: Vec<(i64, i64, u64)> = []
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let stamp = r[3].int()
+            let row = r[10].int()
+            if full && stamp == edge { continue }
+            if range.row != 0 { let past = stamp > range.stamp || stamp == range.stamp && row > range.row; if past != forward { continue } }
+            if live && r[8].int() != 0 || sent && r[1].t.starts_with("~") { continue }
+            if !r[11].t.is_empty() {
+                let c = parse(r[7].t)
+                if !c.b("com.beeper.broadcast_outside_thread") && c.i("com.beeper.broadcast_outside_thread") != 1 { continue }
+            }
+            kept.push(if forward { (stamp, row, i) } else { (0 - stamp, 0 - row, i) })
+        }
+        if full && kept.len() <= want { count = count * 4; continue }
+        kept.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+        let more = kept.len() > want
+        return ([rows[kept[k].2].clone() for k in 0..min(want, kept.len())], more)
+    }
+}
+/// A reaction, edit or vote as a line of its own.
+priv fn History.hidden_line(mut h: History, m: Msg) -> V needs { Os } {
+    let who = if m.sender == h.me { "You" } else { h.member(m.room, m.sender).s("name") }
+    let text = match m.kind() {
+        "reaction" => { let k = m.content.s2("m.relates_to", "key"); "$who reacted ${if k.starts_with("mxc:") { "with an emoji" } else { k }}" }
+        "edit" => "$who edited a message: ${left(message_body(m.content.get("m.new_content")), 120)}"
+        "vote" => "$who voted in a poll"
+        _ => "$who ended a poll"
+    }
+    obj().ks("id", m.id).ks("room", m.room).ks("sender", m.sender).ki("time", m.time).ki("order", m.order).ks("body", text).ks("preview", text)
+        .ks("kind", "membership")
+}
+/// The same over several chats, and with membership notices.
+priv fn History.span(mut h: History, rooms: Vec<str>, membership: bool, range: Range, forward: bool, limit: i64, mut out: Vec<V>) -> bool needs { Os } {
+    if limit < 0 { return false }
+    let want = limit.to_u64()
+    let more = false
+    let all: Vec<Vec<V>> = []
+    for room in rooms {
+        for hidden in [0i64, 2, 1] {
+            if hidden == 2 && !membership || hidden == 1 && !h.show_hidden { continue }
+            let (rows, rest) = h.near(room, hidden, range, forward, want, false, false)
+            if rest { more = true }
+            for r in rows { all.push(r.clone()) }
+        }
+    }
+    if rooms.len() > 1 || membership || h.show_hidden {
+        let order: Vec<(i64, i64, u64)> = [if forward { (all[i][3].int(), all[i][10].int(), i) } else { (0 - all[i][3].int(), 0 - all[i][10].int(),
+            i) } for i in 0..all.len()]
+        order.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } })
+        if all.len() > want { more = true }
+        all = [all[order[k].2].clone() for k in 0..min(want, order.len())]
+    }
+    for r in all {
+        let m = read_message(r)
+        let item = if among(["reaction", "edit", "vote", "endpoll"], m.kind()) { h.hidden_line(m) } else { h.display(m) }
+        item.set("_row", r[10].clone())
+        out.push(move item)
+    }
+    more
+}
+/// A thread belongs to one source room. Probe the root and replies separately
+/// so the latter use the partial thread index even in a very large room.
+priv fn History.side(mut h: History, room: str, root: str, range: Range, forward: bool, limit: i64, mut out: Vec<V>) -> bool needs { Os } {
+    let edge = if range.row == 0 { "" } else if forward { " AND (stamp,rowid)>(?,?)" } else { " AND (stamp,rowid)<=(?,?)" }
+    let stmt = "SELECT $FIELDS,rowid FROM events WHERE room=? AND id=? AND hidden IN (0,3)$edge UNION ALL SELECT $FIELDS,rowid FROM events INDEXED BY thread WHERE room=? AND hidden=0 AND thread<>'' AND thread=? AND id<>?$edge"
+    stmt.push(if forward { " ORDER BY stamp,rowid LIMIT ?" } else { " ORDER BY stamp DESC,rowid DESC LIMIT ?" })
+    let args: Vec<V> = [txt(room), txt(root)]
+    if range.row != 0 { args.push(num(range.stamp)); args.push(num(range.row)) }
+    args.push(txt(room)); args.push(txt(root)); args.push(txt(root))
+    if range.row != 0 { args.push(num(range.stamp)); args.push(num(range.row)) }
+    args.push(num(limit + 1))
+    let left_ = limit
+    for r in h.db.rows(stmt, args) {
+        if left_ <= 0 { return true }
+        left_ -= 1
+        let item = h.display(read_message(r))
+        item.set("_row", r[10].clone())
+        out.push(move item)
+    }
+    false
+}
+pub fn History.page(mut h: History, rooms: Vec<str>, mut range: Range, membership: bool, root: str = "") -> Vec<V> needs { Os } {
+    range.older = false
+    range.local_older = false
+    range.newer = false
+    let out: Vec<V> = []
+    if rooms.is_empty() { return out }
+    if root.is_empty() {
+        if range.row != 0 {
+            range.newer = h.span(rooms, membership, range, true, range.newer_count, mut out)
+            out.reverse()
+        }
+        range.older = h.span(rooms, membership, range, false, range.limit - out.len().to_i64(), mut out)
+        range.settle()
+        return out
+    }
+    if range.row != 0 {
+        range.newer = h.side(rooms[0], root, range, true, range.newer_count, mut out)
+        out.reverse()
+    }
+    range.older = h.side(rooms[0], root, range, false, range.limit - out.len().to_i64(), mut out)
+    range.settle()
+    out
+}
+
+test "a photo reply retains a caption and thumbnail until the original is removed" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("quotes")?
+        let h = History.new()
+        assert h.db.connect("${dir.path()}/t.db")
+        for sql in SCHEMA { let _ = h.db.run(sql) }
+        let image = obj().ks("msgtype", "m.image").ks("body", "The view from here").ks("filename", "view.jpg")
+            .kv("file", obj().ks("url", "mxc://home/view"))
+            .kv("info", obj().kv("thumbnail_file", obj().ks("url", "mxc://home/small")))
+        let photo = Msg { room: "room", id: "original", sender: "alice", ty: "m.room.message", content: image }
+        assert h.ingest(photo)
+        let content = obj().ks("msgtype", "m.text").ks("body", "Lovely")
+        add_reply(mut content, obj().ks("reply", photo.id))
+        let reply = Msg { room: "room", id: "response", sender: "bob", ty: "m.room.message", content }
+        let quote = h.display(reply).get("quote")
+        assert quote.s("caption") == "The view from here"
+        assert quote.s("thumbnail") == "mxc://home/small" && quote.s("src") == "mxc://home/view"
+        assert !quote.has("file") && !quote.has("quote")
+        let secret = photo.clone()
+        secret.content.set("com.beeper.view_limited", obj())
+        assert !h.display(secret, false).has("src")
+        let edit = Msg { room: "room", id: "change", sender: "alice", ty: "m.room.message",
+            content: obj().ks("body", "updated").ks("msgtype", "m.text").kv("m.relates_to", obj().ks("rel_type", "m.replace").ks("event_id", photo.id)) }
+        assert h.ingest(edit) && h.has("room", "change")
+        h.tombstone(photo.room, photo.id)
+        assert !h.has("room", "change") && !h.ingest(edit)
+        h.translation("room", photo.id, "late", "en")
+        assert !h.db.any("SELECT 1 FROM annotations") && !h.db.failed
+        let removed = h.display(reply).get("quote")
+        assert !removed.has("src") && !removed.has("thumbnail") && !removed.has("caption")
+        h.finish()
+        dir.close_quiet()
+    }
+}
+test "pages next to a place hold every message once" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("pages")?
+        let h = History.new()
+        assert h.db.connect("${dir.path()}/t.db")
+        for sql in SCHEMA { let _ = h.db.run(sql) }
+        // Many share a moment, some are in threads, removed or hidden.
+        for i in 0..400i64 {
+            let thread = if i % 7 == 0 { "root" } else { "" }
+            let content = if i % 21 == 0 { "{\"com.beeper.broadcast_outside_thread\":true}" } else { "{}" }
+            let _ = h.db.run("INSERT INTO events(room,id,stamp,hidden,redacted,thread,content) VALUES(?,?,?,?,?,?,?)",
+                [txt(if i % 5 == 0 { "b" } else { "a" }), txt("m$i"), num(1000 + i * 37 % 60), num(if i % 11 == 0 { 2 } else { 0 }),
+                    num(if i % 13 == 0 { 1 } else { 0 }), txt(thread), txt(content)])
+        }
+        for room in ["a", "b", "none"] {
+            let (top, _) = h.near(room, 0, Range {}, false, 1, true, false)
+            assert h.latest(room).s("id") == (if top.is_empty() { "" } else { top[0][1].str() })
+            for hidden in [0i64, 2] {
+                let all = h.db.rows("SELECT stamp,rowid,id FROM events WHERE room=? AND hidden=?$MAIN_ONLY ORDER BY stamp DESC,rowid DESC",
+                    [txt(room), num(hidden)])
+                let (newest, more) = h.near(room, hidden, Range {}, false, 50, false, false)
+                assert newest.len() == min(50, all.len()) && more == (all.len() > 50)
+                for i in 0..newest.len() { assert newest[i][1].str() == all[i][2].str() }
+                for at in [0u64, 9, 60] {
+                    if at >= all.len() { continue }
+                    let place = Range { stamp: all[at][0].int(), row: all[at][1].int() }
+                    let (down, _) = h.near(room, hidden, place, false, 30, false, false)
+                    let (up, _) = h.near(room, hidden, place, true, 30, false, false)
+                    assert down.len() == min(30, all.len() - at) && up.len() == min(30, at)
+                    for i in 0..down.len() { assert down[i][1].str() == all[at + i][2].str() }
+                    for i in 0..up.len() { assert up[i][1].str() == all[at - 1 - i][2].str() }
+                }
+            }
+        }
+        h.close(false)
+        assert h.db.connect("${dir.path()}/new.db")
+        for sql in SCHEMA { let _ = h.db.run(sql) }
+        assert h.adopt("${dir.path()}/t.db")
+        assert h.db.any("SELECT 1 FROM kv WHERE key='imported'")
+        assert h.db.any("SELECT 1 FROM events WHERE rowid=400 AND id='m399'")
+        assert h.db.rows("SELECT id FROM events").len() == 400
+        h.finish()
+        dir.close_quiet()
+    }
+}
+
+test "restored thread counts respect mentions and read positions at equal timestamps" {
+    provide { std.sys.Host, Sys, Enchant, lean.Mem } {
+        let dir = std.r#test.TempDir.with_prefix("threads")?
+        let e = Eng.new()
+        assert e.h.db.connect("${dir.path()}/t.db")
+        for sql in SCHEMA { let _ = e.h.db.run(sql) }
+        e.h.me = "me"
+        e.s.rooms.insert("r", obj().ki("members", 100))
+        for id in ["root", "first", "second", "~pending"] {
+            let content = if id == "first" { "{\"m.mentions\":{\"user_ids\":[\"me\"]}}" } else { "{}" }
+            e.h.db.run("INSERT INTO events(room,id,sender,stamp,kind,body,hidden,redacted,thread,content) VALUES('r',?,'other',123,'text',?,0,0,?,?)",
+                [txt(id), txt(id), txt(if id == "root" { "" } else { "root" }), txt(content)])
+        }
+        e.h.db.run("INSERT INTO thread_reads VALUES('r','root','first',123)")
+        e.s.thread_updates.insert("r", true)
+        e.update_threads()
+        let info = e.thread_info("r", "root")
+        assert !e.h.db.failed && info.b("following") && info.s("first") == "root"
+        assert info.s("id") == "second" && info.i("unread") == 1
+        let Eng { h, .. } = move e
+        h.finish()
+        dir.close_quiet()
+    }
+}

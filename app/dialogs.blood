@@ -1,0 +1,1297 @@
+namespace bleeper
+
+// Confirmations belong to each window. Editable dialogs share the d: fields.
+
+priv fn dialog_title(s: State, d: Dialog) -> str {
+    if !d.title.is_empty() { return d.title.clone() }
+    if d.data.has("title") { return d.data.s("title") }
+    let id = d.data.has("id") && !d.data.s("id").is_empty()
+    match d.kind {
+        "remind" => if d.data.get("message").i("due") != 0 { "Edit Reminder" } else { "Remind Me" }
+        "reminders" => "Message Reminders", "snooze" => "Snooze Chat", "snoozeLabel" => "Snooze Label", "autoArchive" => "Auto-Archive", "mute" => "Mute Until", "pause" => "Pause Notifications", "zoneMoved" => "You’re in a new time zone"
+        "schedule" => if id { "Reschedule Message" } else { "Send Later" }
+        "queue" => "Scheduled Messages", "bookmarks" => "Bookmarks", "labels" => "Assign Labels", "label" => if id { "Edit Label" } else { "Create Label" }
+        "spaces" => "Edit Spaces", "archive" => "Archive Chats", "forward" => "Forward Messages", "private" => "Reply Privately", "person" => "Contact Info", "poll" => "Create Poll"
+        "appearance" => "Chat Appearance", "invite" => "Add Members", "receipts" => "Read Receipts", "emoji" => "Reactions", "raw" => "Message Details", "location" => "Send Location"
+        "blocked" => "Blocked Users", "sendContact" => "Send Contact", "contactCard" => "Contact", "customEmoji" => "Add Custom Emoji", _ => ""
+    }
+}
+priv fn dialog_at(s: State, win: str) -> i64 { for i in 0..s.dialogs.len() { if s.dialogs[i].win == win { return i.to_i64() } }; -1 }
+priv fn dialog_now(s: State) -> Dialog { let i = dialog_at(s, s.here); if i < 0 { Dialog { kind: "" } } else { s.dialogs[i.to_u64()].clone() } }
+priv fn is_timer(kind: str) -> bool { among(kind, "remind snooze snoozeLabel mute autoArchive pause schedule") }
+
+priv fn show_dialog(mut s: State, kind: str, data: str) needs { Wire } {
+    if s.dialogs.any({ other => other.win != s.here && other.kind != "confirm" }) {
+        toast(mut s, "Finish the open dialog in the other window first.")
+        return
+    }
+    let d = Dialog { kind: kind.clone(), data: json(if data.is_empty() { "{}" } else { data.clone() }), win: s.here.clone() }
+    s.menus.clear()
+    form_clear(mut s, "d")
+    let j = d.data.clone()
+    let row = j.get("row")
+    if kind == "remind" && !j.has("message") && !j.has("rows") && row.i("reminder") == 0 {
+        let target = s.link.chat("reminderTarget", q(row.s("id")))
+        if target.has("id") { d.data = joined(j, "\"message\":${target.raw}"); j = d.data.clone() }
+    }
+    if is_timer(kind) {
+        let c = s.clock()
+        let first = if j.i("due") != 0 { j.i("due") } else if j.get("message").i("due") != 0 { j.get("message").i("due") }
+            else if kind == "remind" { if row.i("reminder") != 0 { row.i("reminder") } else { suggested(c, s.pref().s("remindDefault")) } }
+            else if kind == "schedule" { suggested(c, s.pref().s("sendDefault")) } else { 0 }
+        if first == 0 { let quick = quick_times(s); first = if quick.is_empty() { s.now + 3600000 } else { quick[0].1 } }
+        when_put(mut s, "d", first)
+        put(mut s, "d:body", j.s("body"))
+        let quiet = if kind == "schedule" { if !j.s("id").is_empty() { j.b("ifQuiet") } else { s.pref().s("sendWhen") == "no_reply" } }
+            else if row.i("reminder") != 0 { row.b("dismissOnIncoming") } else { s.pref().s("remindWhen") != "always" }
+        if quiet { s.set("d:dismiss", "1") }
+        if s.pref().b("archiveOnRemind") { s.set("d:archive", "1") }
+        if kind == "schedule" && j.s("body").is_empty() { s.want_focus = "d:body" }
+    }
+    match kind {
+        "text" => { put(mut s, "d:text", j.s("value"), true); s.want_focus = "d:text" }
+        "poll" => { s.set("d:count", "2"); s.want_focus = "d:question" }
+        "queue" => s.want_focus = "d:search"
+        "bookmarks" => { s.link.tell("chat", "loadReferences", "\"bookmarks\",${q(row.s("id"))}"); s.want_focus = "d:search" }
+        "reminders" => { s.link.tell("chat", "loadReferences", "\"reminders\",${q(row.s("id"))}"); s.want_focus = "d:search" }
+        "label" => {
+            put(mut s, "d:icon", or(j.s("icon"), "🏷️"))
+            put(mut s, "d:name", j.s("name"))
+            s.set("d:tint", or(j.s("color"), "#0c4dff"))
+            s.set("d:show", or(j.s("visibility"), if j.b("exclude") { "none" } else { "all" }))
+            if j.b("muted") { s.set("d:muted", "1") }
+            s.set("d:rooms", qs(j.strs("rooms")))
+            hours_begin(mut s, j.get("hours"))
+            s.want_focus = "d:name"
+        }
+        "spaces" => s.want_focus = "d:search"
+        "forward" => s.want_focus = if j.b("blast") { "d:body" } else { "d:search" }
+        "invite" | "sendContact" => s.want_focus = "d:search"
+        "location" => s.want_focus = "d:place"
+        "raw" => put(mut s, "ro:raw", pretty(j.get("message").raw))
+        "private" => { let m = j.get("message"); put(mut s, "ro:raw", or(m.s("body"), m.s("preview"))) }
+        "appearance" => {
+            s.set("d:accent", row.s("accent"))
+            s.set("d:wall", row.s("wallpaper"))
+            s.set("d:size", if row.i("fontSize") > 0 { "${row.i("fontSize")}" } else { "" })
+        }
+        _ => {}
+    }
+    s.dialogs = [e.clone() for e in s.dialogs if e.win != s.here]
+    s.dialogs.push(move d)
+}
+priv fn close_dialog(mut s: State) -> bool {
+    let i = dialog_at(s, s.here)
+    if i < 0 { return false }
+    if s.dialogs[i.to_u64()].kind == "confirm" { s.set("confirmOption:${s.here}", "") } else { form_clear(mut s, "d") }
+    s.dialogs = [e.clone() for e in s.dialogs if e.win != s.here]
+    s.want_focus = "composer:${if s.desk().is_empty() { "main" } else { s.desk() }}"
+    true
+}
+priv fn indent(n: u64) -> str { let t = "\n"; for _ in 0..n { t.push("  ") }; t }
+/// JSON with line breaks and indentation.
+priv fn pretty(raw: str) -> str {
+    let out = ""
+    let deep: u64 = 0
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if quoted { if c == '\\' { i += 1 } else if c == '"' { quoted = false }; i += 1; continue }
+        if c == '"' { quoted = true }
+        else if c == '{' || c == '[' {
+            let empty = i + 1 < raw.len() && (raw.byte(i + 1) == '}' || raw.byte(i + 1) == ']')
+            out.push(raw[from..i + 1])
+            from = i + 1
+            if empty { out.push(raw[i + 1..i + 2]); from = i + 2; i += 1 } else { deep += 1; out.push(indent(deep)) }
+        } else if c == '}' || c == ']' { out.push(raw[from..i]); if deep > 0 { deep -= 1 }; out.push(indent(deep)); from = i }
+        else if c == ',' { out.push(raw[from..i + 1]); out.push(indent(deep)); from = i + 1 }
+        else if c == ':' { out.push(raw[from..i + 1]); out.push(" "); from = i + 1 }
+        i += 1
+    }
+    out.push(raw[from..raw.len()])
+    out
+}
+
+priv fn dialogs(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let at = dialog_at(s, p.win)
+    if at < 0 { return }
+    let l = p.look
+    let d = s.dialogs[at.to_u64()].clone()
+    let full = d.kind == "spaces"
+    let wide = among(d.kind, "forward queue reminders bookmarks")
+    let w = if full { p.w } else { min(if wide { 470.0 } else { 410.0 }, p.w - 40.0) }
+    let inner = if full { min(320.0, p.w - 40.0) } else { w - 40.0 }
+    let wrong = s.var("d:error")
+    let extra: f32 = 82.0 + (if wrong.is_empty() { 0.0 } else { 34.0 })
+    let known = p.tops.lookup("dialog:${d.kind}") ?? 100.0
+    let most = p.h - (if full { 48.0 } else { 40.0 })
+    let h = min(most, extra + known - (if full { 24.0 } else { 0.0 }))
+    veil(mut v, mut p, "dialog", if full { CLEAR } else { hex(0, 0.196) }, act("dialogClose")) { mut v, mut p =>
+        if full { fill(mut v, "paper", 0.0, 0.0, p.w, p.h, ui.Style { bg: .Some(l.paper) }) }
+        card(mut v, mut p, "box", if full { inner } else { w }, h, if full { 0.0 } else { 18.0 }) { mut v, mut p =>
+            let top: f32 = if full { 0.0 } else { 18.0 }
+            let left: f32 = if full { 0.0 } else { 20.0 }
+            v.row("title", ui.Box { h: .Fixed(top + 30.0), align: .Center, justify: .Center, pad: ui.Insets { top } }) { mut v =>
+                say(s, mut v, mut p, "t", dialog_title(s, d), if full { 14.0 } else { 16.0 }, SEMIBOLD, l.ink, inner - 64.0)
+            }
+            place(mut v, "x", left + inner - 32.0, top - 2.0, 32.0, 32.0) { mut v =>
+                icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Close" }, act("dialogClose"))
+            }
+            if !wrong.is_empty() {
+                place(mut v, "bad", left, top + 36.0, inner, 34.0) { mut v => para(s, mut v, mut p, "t", wrong, 12.0, REGULAR, l.danger, inner, 2) }
+            }
+            let y = top + 44.0 + (if wrong.is_empty() { -6.0 } else { 34.0 })
+            v.col("body", ui.Box { h: .Fill, pad: ui.Insets { left, right: left, top: y, bottom: if full { 0.0 } else { 18.0 } } }) { mut v =>
+                pane(mut v, p.win.clone(), "scroll", ui.Box { h: .Fill }) { mut v =>
+                    v.col("c", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                        p.ids.push(("tall:dialog:${d.kind}", v.scope_id()))
+                        dialog_body(s, mut v, mut p, d, inner)
+                    }
+                }
+            }
+        }
+        calendar(s, mut v, mut p, "d")
+        zone_list(s, mut v, mut p)
+    }
+}
+priv fn actions(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, label: str, ready: bool = true, danger: bool = false, back: str = "Cancel", left: str = "",
+        move other: Msg = .Tick, red: bool = false) {
+    v.row("actions", ui.Box { w: .Fixed(w), h: .Fixed(34.0), gap: 8.0, align: .End }) { mut v =>
+        if !left.is_empty() { button(s, mut v, mut p, "left", left, ButtonLook { kind: if red { .Danger } else { .Subtle } }, move other) }
+        v.space()
+        button(s, mut v, mut p, "back", back, ButtonLook {}, act("dialogClose"))
+        if !label.is_empty() {
+            button(s, mut v, mut p, "go", label, ButtonLook { kind: if danger { .PrimaryDanger } else { .Primary }, off: !ready }, act("dialogOk"))
+        }
+    }
+}
+/// What "Archive all chats" would archive.
+priv fn archive_batch(s: State, age: i64) -> Vec<str> {
+    [r.s("id") for r in idle_rooms(s, age)]
+}
+/// Chats in the inbox that nothing happened in for some days.
+priv fn idle_rooms(s: State, days: i64) -> Vec<J> {
+    let cut = s.now - days * 86400000
+    [r.clone() for r in all_rooms(s) if r.i("time") < cut && !r.b("archived") && !r.b("request") && !r.b("pinned") && !r.b("low") && !r.b("hidden")]
+}
+priv fn all_rooms(s: State) -> Vec<J> { match s.tables.get_view("allChats") { .Some(t) => [t.rows.lookup(id) ?? J {} for id in t.order], .None => [] } }
+priv fn matching(r: J, term: str) -> bool { term.is_empty() || spot(lower(r.s("title")), term) is .Some(_) || spot(lower(r.s("name")), term) is .Some(_) }
+priv fn rooms_like(s: State, mut p: Pen, text: str) -> Vec<J> { ask(s, mut p, "findChats", q(text)).items() }
+priv fn saved_list(s: State, d: Dialog) -> Vec<J> {
+    let queue = d.kind == "queue"
+    let room = d.data.get("row").s("id")
+    let sources = d.data.get("row").strs("sources")
+    let find = lower(s.edit("d:search").trim())
+    let from = if queue { s.prop("chat.queue") } else if d.kind == "reminders" { s.prop("chat.reminders") } else { s.prop("chat.bookmarks") }
+    let out: Vec<J> = []
+    for m in from.items() {
+        if queue && m.b("undo") && !m.b("failed") { continue }
+        if !room.is_empty() && m.s("room") != room && !sources.contains(m.s("room")) { continue }
+        if queue && d.data.has("root") && m.s("thread") != d.data.s("root") { continue }
+        if !find.is_empty() && !(spot(lower("${saved_text(m)} ${or(m.s("title"), room_of(s, m.s("room")).s("title"))}"), find) is .Some(_)) { continue }
+        out.push(m.clone())
+    }
+    out
+}
+priv fn saved_text(m: J) -> str {
+    let files: Vec<str> = [or(f.s("filename"), f.s("name")) for f in m.list("files")]
+    let body = or(m.s("body"), m.s("preview"))
+    let names = std.text.join(files, ", ")
+    if body.is_empty() { names } else if names.is_empty() { body } else { "$body · $names" }
+}
+priv fn picked_ids(s: State, key: str) -> Vec<str> { s.json(key).texts() }
+priv fn person_of(s: State, d: Dialog) -> J {
+    if d.data.has("person") {
+        d.data.get("person")
+    } else {
+        let m = d.data.get("message")
+        json("{\"name\":${q(m.s("name"))},\"id\":${q(m.s("sender"))},\"avatar\":${q(m.s("avatar"))}}")
+    }
+}
+priv fn dialog_room(s: State, d: Dialog) -> J {
+    let m = d.data.get("message").s("room")
+    let id = or(or(m, d.data.get("row").s("id")), s.app.view.selected)
+    room_of(s, id).to_owned()
+}
+priv fn direct_with(s: State, who: str, account: str) -> J {
+    for r in all_rooms(s) { if r.s("peer") == who && !who.is_empty() && !r.b("group") && r.s("account") == account { return r.clone() } }
+    J {}
+}
+
+priv fn dialog_body(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    let j = d.data
+    let online = s.prop("chat.online").yes()
+    if is_timer(d.kind) { timer_body(s, mut v, mut p, d, w); return }
+    match d.kind {
+        "confirm" => v.col("c", ui.Box { gap: 13.0 }) { mut v =>
+            if !d.text.is_empty() { note(s, mut v, mut p, "t", d.text, w) }
+            if !d.option.is_empty() { switch_line(s, mut v, mut p, "o", d.option, w, s.on("confirmOption:${d.win}"), flip_var(s, "confirmOption:${d.win}")) }
+            actions(s, mut v, mut p, w, or(d.button, "Save"), true, d.danger)
+        }
+        "zoneMoved" => {
+            let from = j.s("from")
+            let to = place_name(j.s("to"))
+            v.col("c", ui.Box { gap: 13.0 }) { mut v =>
+                note(s, mut v, mut p, "t", if from.is_empty() { "Active Hours on your labels use other time zones. Switch them to $to time, keep their time zones, or pause them?" } else { "Active Hours on your labels use ${place_name(from)} time. Switch them to $to time, keep ${place_name(from)} time, or pause them?" }, w)
+                actions(s, mut v, mut p, w, "Switch to $to", true, false, if from.is_empty() { "Keep" } else { "Keep ${place_name(from)}" }, "Pause",
+                    act("zonePause"))
+            }
+        }
+        "archive" => {
+            let n = archive_batch(s, j.i("age")).len()
+            v.col("c", ui.Box { gap: 13.0 }) { mut v =>
+                note(s, mut v, mut p, "t", "Archive $n unpinned chats${if j.i("age") > 0 { " older than a week" } else { "" }}? They will return when a new message arrives.", w)
+                actions(s, mut v, mut p, w, "Archive", n > 0)
+            }
+        }
+        "text" => v.col("c", ui.Box { gap: 13.0 }) { mut v =>
+            if j.has("description") { note(s, mut v, mut p, "t", j.s("description"), w) }
+            input(s, mut v, mut p, "d:text", FieldBox { w, round: 10.0, hint: j.s("label") })
+            actions(s, mut v, mut p, w, or(j.s("button"), "Save"), true, j.b("destructive"))
+        }
+        "poll" => poll_form(s, mut v, mut p, d, w)
+        "queue" | "bookmarks" | "reminders" => saved_body(s, mut v, mut p, d, w)
+        "label" => label_form(s, mut v, mut p, d, w)
+        "labels" => {
+            let all = s.prop("chat.labels").items()
+            let rooms = j.strs("rooms")
+            v.col("c", ui.Box { gap: 8.0 }) { mut v =>
+                if all.is_empty() { note(s, mut v, mut p, "t", "Create a label to organize your chats.", w) }
+                for e in all {
+                    let id = e.s("id")
+                    let on = label_on(s, rooms, id)
+                    item_row(s, mut v, mut p, "l:$id", w, RowLook { label: "${or(e.s("icon"), "🏷️")}  ${e.s("name")}", check: true, chosen: on },
+                        set("d:l.$id", if on { "0" } else { "1" }))
+                    context(mut v, p.roll, "labelEdit", e.raw)
+                }
+                item_row(s, mut v, mut p, "new", w, RowLook { label: "New Label…", glyph: "plus", ink: l.blue },
+                    act("dialog", "label", "{\"rooms\":${qs(rooms)}}"))
+                actions(s, mut v, mut p, w, "Done")
+            }
+        }
+        "spaces" => space_form(s, mut v, mut p, w)
+        "forward" | "invite" => recipient_form(s, mut v, mut p, d, w)
+        "receipts" => {
+            let m = j.get("message")
+            let people = ask(s, mut p, "readBy", "${q(m.s("room"))},${q(m.s("id"))}").items()
+            v.col("c", ui.Box { gap: 7.0 }) { mut v =>
+                if people.is_empty() { para(s, mut v, mut p, "t", "No read receipts yet.", 13.0, REGULAR, l.sub, w, 0, .Center) }
+                pane(mut v, p.win.clone(), "rows", ui.Box { w: .Fixed(w), h: .Fixed(min(390.0, people.len().to_f32() * 52.0)) }) { mut v =>
+                    for e in people {
+                        let name = or(e.s("name"), e.s("id"))
+                        item_row(s, mut v, mut p, "p:${e.s("id")}", w,
+                            RowLook { label: name.clone(), face: name.clone(), avatar: e.s("avatar"),
+                                detail: "${s.clock().when(e.i("at"))}${if e.b("exact") { "" } else { " · Later receipt" }}" },
+                            act("dialog", "person", "{\"person\":${e.raw},\"row\":${room_of(s, m.s("room")).raw}}"))
+                    }
+                }
+            }
+        }
+        "person" | "private" => person_body(s, mut v, mut p, d, w)
+        "raw" => { memo(s, mut v, mut p, "ro:raw", w, 70.0, 440.0, "", 14.0) }
+        "emoji" => {
+            for i in 0..j.list("items").len() {
+                let e = j.list("items")[i].clone()
+                let name = or(e.s("name"), e.s("id"))
+                item_row(s, mut v, mut p, "e$i", w,
+                    RowLook { label: name.clone(), detail: e.s("detail"), avatar: e.s("avatar"), face: name.clone(), hint: e.s("hint"), still: true }, .Tick)
+            }
+        }
+        "appearance" => {
+            let accent = s.var("d:accent")
+            let wall = s.var("d:wall")
+            let kept = decimal(s.var("d:size"))
+            let size = if kept > 0.0 { kept.to_f32() } else { text_size(s) }
+            v.col("c", ui.Box { gap: 11.0 }) { mut v =>
+                let st = v.style(ui.Style { radius: 12.0, clip_children: true,
+                    bg: .Some(if wall.starts_with("#") { parse_color(wall, l.input) } else { l.input }) })
+                v.stack("sample", ui.Box { style: st, ..fixed(w, 110.0) }) { mut v =>
+                    if rooted(wall) {
+                        let pw = px(s, w)
+                        let ph = px(s, 110.0)
+                        if picture(s, mut p, "ws|$pw|$wall", "\"file\":${q(wall)},\"w\":$pw,\"h\":$ph,\"cover\":true,\"radius\":${px(s, 12.0)}") is .Some(im) {
+                            v.image("p", ui.Size { w, h: 110.0 }, im.0)
+                        }
+                    }
+                    let one = std.f32.ceil(words_w(s, mut v, mut p, "How does this look?", size, REGULAR)) + 25.0
+                    let two = std.f32.ceil(words_w(s, mut v, mut p, "Just right!", size, REGULAR)) + 25.0
+                    bubble(s, mut v, mut p, "a", 14.0, 14.0, one, "How does this look?", size, l.paper, l.ink)
+                    bubble(s, mut v, mut p, "b", w - 14.0 - two, 60.0, two, "Just right!", size,
+                        if accent.is_empty() { l.accent } else { parse_color(accent, l.accent) }, WHITE)
+                }
+                caption(s, mut v, mut p, "c1", "Message color", w)
+                swatches(s, mut v, mut p, "s1", w, accent, "setVar", "d:accent")
+                caption(s, mut v, mut p, "c2", "Wallpaper", w)
+                swatches(s, mut v, mut p, "s2", w, wall, "setVar", "d:wall", true)
+                v.row("size", ui.Box { w: .Fixed(w), h: .Fixed(28.0), align: .Center }) { mut v =>
+                    say(s, mut v, mut p, "t", "Text size", 13.0, REGULAR, l.ink)
+                    v.space()
+                    let list: Vec<(str, str)> = [("", "Default")]
+                    for n in std.text.split("11 12 13 14 15 16 18 20 22", " ") { list.push((n.clone(), n.clone())) }
+                    choice(s, mut v, mut p, "b", if kept > 0.0 { "${s.var("d:size")} px" } else { "Default" },
+                        choices(s.var("d:size"), "setVar", "d:size", list), ChoiceLook { w: 103.0 })
+                }
+                actions(s, mut v, mut p, w, "Save")
+            }
+        }
+        "blocked" => {
+            let people = ask(s, mut p, "blockedChats", "").items()
+            v.col("c", ui.Box { gap: 9.0 }) { mut v =>
+                if people.is_empty() {
+                    v.row("g", ui.Box { justify: .Center }) { mut v => glyph(mut v, "g", "ban", 40.0, l.dim) }
+                    para(s, mut v, mut p, "a", "No Blocked Users", 13.0, SEMIBOLD, l.ink, w, 0, .Center)
+                    para(s, mut v, mut p, "b", "When you block someone from a chat, they’ll show up here.", 13.0, REGULAR, l.sub, w, 0, .Center)
+                } else { pane(mut v, p.win.clone(), "rows", ui.Box { w: .Fixed(w), h: .Fixed(min(380.0, people.len().to_f32() * 52.0)) }) { mut v =>
+                    for e in people {
+                        item_row(s, mut v, mut p, "p:${e.s("id")}", w,
+                            RowLook { label: e.s("title"), face: e.s("title"), detail: e.s("service"), network: e.s("network"), avatar: e.s("avatar") },
+                            act("openFrom", e.s("id")))
+                    }
+                } }
+            }
+        }
+        "sendContact" => {
+            let people = ask(s, mut p, "contacts", q(s.edit("d:search").trim())).items()
+            v.col("c", ui.Box { gap: 9.0 }) { mut v =>
+                input(s, mut v, mut p, "d:search", FieldBox { w, glyph: "search", clear: true, round: 10.0, hint: "Search contacts…" })
+                pane(mut v, p.win.clone(), "rows", ui.Box { w: .Fixed(w), h: .Fixed(min(330.0, max(90.0, people.len().to_f32() * 36.0))) }) { mut v =>
+                    for i in 0..min(200, people.len()) {
+                        let e = people[i]
+                        let name = or(e.s("name"), e.s("id"))
+                        item_row(s, mut v, mut p, "p$i", w,
+                            RowLook { label: name.clone(), face: name.clone(), network: room_of(s, e.s("room")).s("network"), avatar: e.s("avatar") },
+                            act("contactPick", e.raw))
+                    }
+                    if people.is_empty() { nothing(s, mut v, mut p, 90.0, "No matches") }
+                }
+            }
+        }
+        "contactCard" => contact_body(s, mut v, mut p, d, w)
+        "location" => {
+            let at = place_in(s.edit("d:place"))
+            let typed = !s.edit("d:place").trim().is_empty()
+            v.col("c", ui.Box { gap: 11.0 }) { mut v =>
+                note(s, mut v, mut p, "t", "Paste coordinates or a map link. Everyone in the chat can see the location you send.", w)
+                input(s, mut v, mut p, "d:place", FieldBox { w, round: 10.0, hint: "52.370216, 4.895168" })
+                para(s, mut v, mut p, "r", if at is .Some(e) { "${six(e.0)}, ${six(e.1)}" } else if typed { "No coordinates found in this text." } else { " " },
+                    12.0, REGULAR, if typed && at is .None { l.danger } else { l.hint }, w)
+                v.row("tools", ui.Box { h: .Fixed(30.0), gap: 8.0 }) { mut v =>
+                    button(s, mut v, mut p, "here", if s.on("d:locating") { "Locating…" } else { "Use Current Location" },
+                        ButtonLook { glyph: "map-pin", off: s.on("d:locating") }, act("locate"))
+                    let url = if at is .Some(e) {
+                        "https://www.openstreetmap.org/?mlat=${six(e.0)}&mlon=${six(e.1)}#map=16/${six(e.0)}/${six(e.1)}"
+                    } else {
+                        ""
+                    }
+                    button(s, mut v, mut p, "see", "Preview", ButtonLook { kind: .Subtle, off: at is .None }, act("link", url))
+                }
+                actions(s, mut v, mut p, w, "Send Location", online && at is .Some(_))
+            }
+        }
+        _ => {}
+    }
+}
+priv fn text_size(s: State) -> f32 { let n = s.pref().f("textSize").to_f32(); if n > 0.0 { n } else { 13.0 } }
+priv fn bubble(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, x: f32, y: f32, w: f32, text: str, size: f32, back: ui.Color, color: ui.Color) {
+    place(mut v, key, x, y, w, 34.0) { mut v =>
+        fill(mut v, "b", 0.0, 0.0, w, 34.0, ui.Style { radius: 16.0, bg: .Some(back) })
+        v.row("r", amid()) { mut v => say(s, mut v, mut p, "t", text, size, REGULAR, color, w - 20.0) }
+    }
+}
+priv fn six(x: f64) -> str {
+    let n = std.f64.round((if x < 0.0 { 0.0 - x } else { x }) * 1000000.0).to_i64()
+    let part = "${1000000 + n % 1000000}"
+    "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / 1000000}.${part[1..7]}"
+}
+priv fn label_on(s: State, rooms: Vec<str>, id: str) -> bool {
+    let said = s.var("d:l.$id")
+    if !said.is_empty() { return said == "1" }
+    for r in rooms { if !room_of(s, r).strs("labels").contains(id) { return false } }
+    true
+}
+
+priv fn timer_body(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    let j = d.data
+    let kind = d.kind
+    let row = j.get("row")
+    let later = kind == "schedule"
+    let files = if later { j.list("files") } else { [] }
+    let target = if kind == "remind" { j.get("message") } else { J {} }
+    let about = target.has("id")
+    let stamp = when_of(s, "d")
+    v.col("c", ui.Box { gap: 10.0 }) { mut v =>
+        if kind == "snoozeLabel" { para_own(s, mut v, mut p, "n", j.s("name"), 13.0, REGULAR, l.sub, w, 0, .Center) }
+        let several = j.strs("rows").len()
+        if row.has("title") {
+            para_own(s, mut v, mut p, "t", if several > 1 { s.t("$several chats") } else { row.s("title") }, 13.0, REGULAR, l.sub, w, 1, .Center)
+        }
+        if later { memo(s, mut v, mut p, "d:body", w, 62.0, 115.0, if files.is_empty() { "Message" } else { "Add a caption…" }) }
+        if !files.is_empty() {
+            v.row("files", ui.Box { w: .Fixed(w), gap: 7.0, align: .Center }) { mut v =>
+                glyph(mut v, "g", "paperclip", 15.0, l.hint)
+                let names: Vec<str> = [or(f.s("filename"), f.s("name")) for f in files]
+                say_own(s, mut v, mut p, "t", "${if files.len() > 1 { "${s.t("${files.len()} files")} · " } else { "" }}${std.text.join(names, ", ")}", 12.0,
+                    REGULAR, l.hint, w - 24.0)
+            }
+        }
+        if about {
+            let st = v.style(ui.Style { radius: 10.0, bg: .Some(l.input) })
+            v.row("target", ui.Box { style: st, align: .Center, gap: 9.0, pad: ui.Insets.xy(11.0, 0.0), ..fixed(w, 43.0) }) { mut v =>
+                glyph(mut v, "g", "message-circle", 17.0, l.hint)
+                say_own(s, mut v, mut p, "t", or(or(target.s("body"), target.s("preview")), s.t("Message")), 13.0, REGULAR, l.ink, w - 50.0)
+            }
+        }
+        when_picker(s, mut v, mut p, "d", w)
+        if kind == "remind" && !about || later { switch_line(s, mut v, mut p, "s1", "Cancel if they reply", w, s.on("d:dismiss"), flip_var(s, "d:dismiss")) }
+        if kind == "remind" { switch_line(s, mut v, mut p, "s2", "Archive until the reminder", w, s.on("d:archive"), flip_var(s, "d:archive")) }
+        if later || kind == "pause" || kind == "snooze" {
+            para(s, mut v, mut p, "note", if later { "Keep Bleeper running. If you’re offline, the message sends when you reconnect." } else if kind == "pause" { "Only notifications on this device will pause." } else { "This chat will move to Reminders until the selected time." }, 12.0, REGULAR, l.sub, w)
+        }
+        let undo = if kind == "pause" {
+            s.pref().i("pausedUntil") > s.now
+        } else {
+            kind == "remind" && (if about { target.has("ref") && !target.s("ref").is_empty() } else { row.i("reminder") != 0 })
+        }
+        actions(s, mut v, mut p, w, if later { "Schedule" } else if kind == "remind" { "Set Reminder" } else { dialog_title(s, Dialog { kind: kind.clone() }) },
+            stamp > 0 && (!later || !s.edit("d:body").trim().is_empty() || !files.is_empty()), false, "Cancel",
+            if !undo { "" } else if kind == "pause" { "Resume Now" } else { "Clear" }, act("timerClear"))
+    }
+}
+/// "Europe/Brussels" as people say it.
+priv fn place_name(zone: str) -> str { let p = std.text.split(zone, "/"); p[p.len() - 1].replace("_", " ") }
+priv fn save_reminder(mut s: State, m: J, at: i64) needs { Wire } {
+    session_push(mut s, "messageReminder", m.s("room"), "{\"event\":${q(m.s("id"))},\"due\":$at,\"ref\":${q(m.s("ref"))},\"archive\":${s.on("d:archive")}}")
+}
+priv fn timer_ok(mut s: State, d: Dialog) needs { Wire } {
+    let at = when_of(s, "d")
+    let j = d.data
+    let row = j.get("row")
+    let id = row.s("id")
+    if at <= s.now { s.set("d:error", "Choose a time in the future."); return }
+    match d.kind {
+        "schedule" => {
+            let body = s.edit("d:body")
+            let names: Vec<str> = [m.s("id") for m in j.list("mentions") if m.has("name") && (spot(body, "@${m.s("name")}") is .Some(_))]
+            let files: Vec<str> = [f.s("id") for f in j.list("files")]
+            let data = "\"body\":${q(body)},\"due\":$at,\"reply\":${q(j.s("reply"))},\"thread\":${q(j.s("thread"))},\"broadcast\":${j.b("broadcast")},\"owner\":${q(j.s("owner"))},\"root\":${q(j.s("root"))},\"draftText\":${q(j.s("body"))},\"ifQuiet\":${s.on("d:dismiss")},\"mentions\":${qs(names)},\"attachments\":${qs(files)}"
+            if j.has("id") && !j.s("id").is_empty() {
+                s.link.tell("chat", "scheduleAction", "\"edit\",{$data,\"id\":${q(j.s("id"))}}")
+            } else {
+                session_push(mut s, "schedule", id, "{$data}")
+            }
+        }
+        "pause" => s.link.tell("chat", "preference", "\"pausedUntil\",$at")
+        "snoozeLabel" => session_push(mut s, "label", "", "{\"op\":\"snooze\",\"id\":${q(j.s("id"))},\"until\":$at}")
+        "mute" => organize_only(mut s, id, "mute", "true", "\"until\":$at")
+        _ => {
+            if d.kind == "remind" && j.get("message").has("id") { save_reminder(mut s, j.get("message"), at) }
+            else {
+                let hide = d.kind == "remind" && s.on("d:archive")
+                let dismiss = s.on("d:dismiss")
+                let ids: Vec<str> = if j.has("rows") { j.strs("rows") } else { [id.clone()] }
+                if j.has("rows") { cancel_selection(mut s) }
+                for one in ids {
+                    organize(mut s, one, d.kind, "$at", "\"dismiss\":$dismiss")
+                    if hide { organize(mut s, one, "archive", "true") }
+                }
+            }
+        }
+    }
+    let _ = close_dialog(mut s)
+}
+
+priv fn poll_form(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let n = s.num("d:count", 2).to_u64()
+    v.col("c", ui.Box { gap: 10.0 }) { mut v =>
+        caption(s, mut v, mut p, "c1", "Question", w)
+        input(s, mut v, mut p, "d:question", FieldBox { w, round: 10.0, hint: "Ask a question" })
+        caption(s, mut v, mut p, "c2", "Options", w)
+        for i in 0..n {
+            v.row_at("opt", i, ui.Box { w: .Fixed(w), h: .Fixed(36.0), gap: 4.0, align: .Center }) { mut v =>
+                input(s, mut v, mut p, "d:a$i", FieldBox { w: w - 36.0, round: 10.0, hint: "Option ${i + 1}" })
+                icon_button(s, mut v, mut p, "x", "minus", IconLook { off: n <= 2 }, act("pollDrop", "$i"))
+            }
+        }
+        button(s, mut v, mut p, "add", "Add Option", ButtonLook { kind: .Subtle, glyph: "plus", off: n >= 10 }, act("pollAdd"))
+        switch_line(s, mut v, mut p, "s1", "Allow multiple answers", w, s.on("d:multi"), flip_var(s, "d:multi"))
+        switch_line(s, mut v, mut p, "s2", "Hide results until the poll ends", w, s.on("d:hidden"), flip_var(s, "d:hidden"))
+        actions(s, mut v, mut p, w, "Send Poll", s.prop("chat.online").yes() && !s.edit("d:question").trim().is_empty())
+    }
+}
+
+priv fn saved_body(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    let queue = d.kind == "queue"
+    let remind = d.kind == "reminders"
+    let list = saved_list(s, d)
+    v.col("c", ui.Box { gap: 10.0 }) { mut v =>
+        input(s, mut v, mut p, "d:search",
+            FieldBox { w, glyph: "search", clear: true, round: 10.0,
+                hint: if queue { "Search scheduled messages" } else if remind { "Search reminders" } else { "Search bookmarks" } })
+        if list.is_empty() {
+            note(s, mut v, mut p, "none", if !s.edit("d:search").is_empty() { "No matches" } else if queue { "No scheduled messages. Right-click Send in a chat to schedule one." } else if remind { "Right-click a message and choose Remind Me to set a reminder." } else { "Bookmark a message to save it here." }, w)
+        }
+        else { pane(mut v, p.win.clone(), "rows", ui.Box { w: .Fixed(w), h: .Fixed(min(422.0, list.len().to_f32() * 81.0 - 4.0)), gap: 4.0 }) { mut v =>
+            for i in 0..list.len() {
+                let m = list[i]
+                let room = room_of(s, m.s("room"))
+                let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input) })
+                v.row_ix(i, ui.Box { style: st, align: .Center, pad: ui.Insets { left: 12.0, right: 8.0 }, ..fixed(w, 77.0) }) { mut v =>
+                    v.on_click(act("openFrom", m.s("room"), if queue { "" } else { m.s("id") }))
+                    v.col("t", ui.Box { w: .Fixed(w - 60.0), gap: 3.0 }) { mut v =>
+                        say_own(s, mut v, mut p, "a", or(or(m.s("title"), room.s("title")), "Chat unavailable"), 13.0, SEMIBOLD, l.ink, w - 60.0)
+                        say_own(s, mut v, mut p, "b", flat(saved_text(m)), 13.0, REGULAR, l.ink, w - 60.0)
+                        let bad = m.b("failed")
+                        say(s, mut v, mut p, "c", if remind { "${if m.b("notified") { "Reminded · " } else { "" }}${s.clock().when(m.i("due"))}" } else if queue { if bad { "Couldn’t send · Retry manually" } else { s.clock().when(m.i("due")) } } else { s.clock().when(m.i("time")) }, 12.0, REGULAR, if bad { l.danger } else { l.hint }, w - 60.0)
+                    }
+                    v.space()
+                    let o = IconLook { hint: if queue || remind { "Options" } else { "Remove Bookmark" } }
+                    if queue || remind {
+                        menu_button(s, mut v, mut p, "m", "ellipsis", o, "savedMenu", "${d.kind} ${m.raw}")
+                    } else {
+                        icon_button(s, mut v, mut p, "m", "bookmark-check", o, push("bookmark", m.s("room"), m.s("id")))
+                    }
+                }
+            }
+        } }
+        if queue && !s.app.view.selected.is_empty() { actions(s, mut v, mut p, w, "New Message", true, false, "Close") }
+    }
+}
+
+// Labels and their active hours.
+
+priv const MODES: [(str, str); 3] = [("all", "All Chats"), ("dm_only", "DMs Only"), ("none", "No Chats")]
+priv fn mode_list() -> Vec<(str, str)> { [(m.0.clone(), m.1.clone()) for m in MODES] }
+priv const WEEK: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+priv fn hour_text(m: i64) -> str { "${pad2(m / 60)}:${pad2(m % 60)}" }
+priv fn minute_of(t: str) -> i64 {
+    let e = std.text.split(t.trim(), ":")
+    if e.len() != 2 || e[1].len() != 2 { return -1 }
+    let h = number(e[0], -1)
+    let m = number(e[1], -1)
+    if h < 0 || h > 23 || m < 0 || m > 59 { -1 } else { h * 60 + m }
+}
+priv fn hours_begin(mut s: State, j: J) needs { Wire } {
+    let spans = j.list("schedules")
+    if !spans.is_empty() { s.set("d:hours", "1") }
+    s.set("d:zone", or(j.s("timezone_id"), or(s.link.chat("localZone").text(), "UTC")))
+    s.set("d:away", or(j.s("away_inbox_visibility"), "none"))
+    if !j.has("away_mute") || j.b("away_mute") { s.set("d:awayMute", "1") }
+    if j.b("is_paused") { s.set("d:paused", "1") }
+    if spans.is_empty() { span_put(mut s, 0, 540, 1020, "monday tuesday wednesday thursday friday"); s.set("d:spans", "1"); return }
+    for i in 0..spans.len() { span_put(mut s, i, spans[i].i("start_minute"), spans[i].i("end_minute"), std.text.join(spans[i].strs("days"), " ")) }
+    s.set("d:spans", "${spans.len()}")
+}
+priv fn span_put(mut s: State, i: u64, from: i64, to: i64, days: str) {
+    put(mut s, "d:from$i", hour_text(from))
+    put(mut s, "d:to$i", hour_text(to))
+    s.set("d:days$i", days)
+}
+priv fn span_count(s: State) -> u64 { s.num("d:spans").to_u64() }
+/// The schedule as the account stores it. Nothing when a field is wrong.
+priv fn hours_result(mut s: State) -> str needs { Wire } {
+    if !s.on("d:hours") { return "{}" }
+    if !s.link.chat("validZone", q(s.var("d:zone"))).yes() { return "" }
+    let out: Vec<str> = []
+    for i in 0..span_count(s) {
+        let from = minute_of(s.edit("d:from$i"))
+        let to = minute_of(s.edit("d:to$i"))
+        let days = words_of(s.var("d:days$i"))
+        if from < 0 || to < 0 || days.is_empty() { return "" }
+        out.push("{\"days\":${qs(days)},\"start_minute\":$from,\"end_minute\":$to}")
+    }
+    if out.is_empty() { return "" }
+    "{\"timezone_id\":${q(s.var("d:zone"))},\"is_paused\":${s.on("d:paused")},\"away_inbox_visibility\":${q(s.var("d:away"))},\"away_mute\":${s.on("d:awayMute")},\"schedules\":[${std.text.join(out, ",")}]}"
+}
+priv fn mode_line(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32) {
+    v.row(key, ui.Box { align: .Center, ..fixed(w, 30.0) }) { mut v =>
+        say(s, mut v, mut p, "t", "Show in Inbox", 13.0, REGULAR, p.look.ink)
+        v.space()
+        choice(s, mut v, mut p, "b", label_in(mode_list(), s.var(key), "All Chats"), choices(s.var(key), "setVar", key, mode_list()), ChoiceLook {})
+    }
+}
+priv fn label_form(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    let id = d.data.s("id")
+    let local = id.starts_with("~")
+    let rooms = picked_ids(s, "d:rooms")
+    v.col("c", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("top", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+            input(s, mut v, mut p, "d:icon", FieldBox { w: 58.0, round: 10.0, center: true })
+            input(s, mut v, mut p, "d:name", FieldBox { w: w - 66.0, round: 10.0, hint: "Label name" })
+        }
+        swatches(s, mut v, mut p, "tint", w, s.var("d:tint"), "setVar", "d:tint", false, false, false)
+        if !local {
+            item_row(s, mut v, mut p, "chats", w, RowLook { glyph: "messages-square", label: "Chats", hint: "${rooms.len()} selected", arrow: true },
+                flip_var(s, "d:choose"))
+        }
+        if s.on("d:choose") {
+            let list = [r.clone() for r in rooms_like(s, mut p, s.edit("d:find")) if !r.b("request") && !r.b("hidden")]
+            v.col("pick", ui.Box { gap: 6.0 }) { mut v =>
+                input(s, mut v, mut p, "d:find", FieldBox { w, glyph: "search", clear: true, hint: "Search chats" })
+                pane(mut v, p.win.clone(), "rows", ui.Box { w: .Fixed(w), h: .Fixed(min(170.0, list.len().to_f32() * 36.0)) }) { mut v =>
+                    for r in list {
+                        let name = or(r.s("title"), r.s("id"))
+                        item_row(s, mut v, mut p, "r:${r.s("id")}", w,
+                            RowLook { label: name.clone(), face: name.clone(), network: r.s("network"), avatar: r.s("avatar"), group: r.b("group"), check: true,
+                                chosen: rooms.contains(r.s("id")) }, act("listFlip", "d:rooms", r.s("id")))
+                    }
+                }
+            }
+        }
+        mode_line(s, mut v, mut p, "d:show", w)
+        switch_line(s, mut v, mut p, "mute", "Mute notifications", w, s.on("d:muted"), flip_var(s, "d:muted"))
+        hours_form(s, mut v, mut p, w)
+        if local { para(s, mut v, mut p, "local", "This label is saved on this device.", 12.0, REGULAR, l.sub, w) }
+        actions(s, mut v, mut p, w, if id.is_empty() { "Create Label" } else { "Save" }, !s.edit("d:name").trim().is_empty(), false, "Cancel",
+            if id.is_empty() { "" } else { "Delete" }, act("labelDelete", id, d.data.s("name")), true)
+    }
+}
+priv fn hours_form(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    v.col("hours", ui.Box { w: .Fixed(w), gap: 9.0 }) { mut v =>
+        v.row("top", ui.Box { align: .Center, ..fixed(w, 30.0) }) { mut v =>
+            say(s, mut v, mut p, "t", "Active Hours", 13.0, SEMIBOLD, l.ink)
+            v.space()
+            toggle(mut v, p, "f", s.on("d:hours"), flip_var(s, "d:hours"))
+        }
+        if !s.on("d:hours") { return }
+        para(s, mut v, mut p, "a", "Use the settings above during these hours. Set different inbox and notification preferences for the rest of the week.",
+            12.0, REGULAR, l.sub, w)
+        item_row(s, mut v, mut p, "zone", w, RowLook { label: s.var("d:zone").replace("_", " "), glyph: "globe", hint: "Time Zone", arrow: true },
+            act("zoneOpen"))
+        let n = span_count(s)
+        for i in 0..n {
+            let days = s.var("d:days$i")
+            let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input) })
+            v.col_at("span", i, ui.Box { style: st, pad: ui.Insets.all(10.0), gap: 12.0, ..fixed(w, 98.0) }) { mut v =>
+                v.row("days", ui.Box { gap: 5.0, h: .Fixed(30.0) }) { mut v =>
+                    for k in 0..7u64 {
+                        let day = WEEK[k]
+                        let on = among(day, days)
+                        button(s, mut v, mut p, day, "${upper(day[0..1].clone())}${day[1..2]}",
+                            ButtonLook { w: std.f32.floor((w - 50.0) / 7.0), pad: 0.0, size: 12.0, kind: if on { .Primary } else { .Plain },
+                                fill: if on { l.blue } else { l.paper } }, act("dayFlip", "$i", day))
+                    }
+                }
+                v.row("times", ui.Box { gap: 9.0, h: .Fixed(34.0), align: .Center }) { mut v =>
+                    input(s, mut v, mut p, "d:from$i", FieldBox { w: 76.0, h: 34.0, fill: l.paper, round: 9.0, center: true })
+                    say(s, mut v, mut p, "to", "to", 12.0, REGULAR, l.sub)
+                    input(s, mut v, mut p, "d:to$i", FieldBox { w: 76.0, h: 34.0, fill: l.paper, round: 9.0, center: true })
+                    say(s, mut v, mut p, "next", if minute_of(s.edit("d:to$i")) <= minute_of(s.edit("d:from$i")) { "Next day" } else { "24-hour" }, 12.0,
+                        REGULAR, l.hint)
+                    v.space()
+                    if n > 1 { icon_button(s, mut v, mut p, "x", "trash-2", IconLook { icon: 16.0, hint: "Remove Hours" }, act("spanDrop", "$i")) }
+                }
+            }
+        }
+        button(s, mut v, mut p, "add", "Add Hours", ButtonLook { kind: .Subtle, glyph: "plus", pad: 1.0 }, act("spanAdd"))
+        say(s, mut v, mut p, "out", "Outside Active Hours", 13.0, SEMIBOLD, l.ink)
+        mode_line(s, mut v, mut p, "d:away", w)
+        switch_line(s, mut v, mut p, "m", "Mute notifications", w, s.on("d:awayMute"), flip_var(s, "d:awayMute"))
+        switch_line(s, mut v, mut p, "p", "Pause schedule", w, s.on("d:paused"), flip_var(s, "d:paused"))
+    }
+}
+priv fn zone_list(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("d:zones") { return }
+    let w = min(348.0, p.w - 40.0)
+    let h = min(420.0, p.h - 40.0)
+    let list = ask(s, mut p, "timeZones", q(s.edit("d:zoneFind").replace(" ", "_"))).texts()
+    let l = p.look
+    popup(mut v, mut p, "zones", hex(0, 0.2), set("d:zones", ""), w, h, 16.0) { mut v, mut p =>
+        v.col("c", ui.Box { h: .Fill, pad: ui.Insets.all(15.0), gap: 10.0 }) { mut v =>
+            input(s, mut v, mut p, "d:zoneFind", FieldBox { w: w - 30.0, glyph: "search", clear: true, hint: "Search time zones" })
+            pane(mut v, p.win.clone(), "rows", ui.Box { h: .Fill }) { mut v =>
+                for z in list {
+                    item_row(s, mut v, mut p, "z:$z", w - 30.0, RowLook { label: z.replace("_", " "), check: true, chosen: z == s.var("d:zone") },
+                        .Many { list: [set("d:zone", z), set("d:zones", "")] })
+                }
+            }
+        }
+    }
+}
+
+priv fn space_form(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let find = lower(s.edit("d:search"))
+    let shown = shown_spaces(s)
+    let hidden: Vec<Space> = []
+    for e in all_spaces(s) { let there = false; for t in shown { if t.id == e.id { there = true } }; if !there { hidden.push(e.clone()) } }
+    v.col("c", ui.Box { gap: 10.0 }) { mut v =>
+        input(s, mut v, mut p, "d:search", FieldBox { w, glyph: "search", clear: true, bare: true, hint: "Search Spaces" })
+        for g in 0..2u64 {
+            let list = [e.clone() for e in (if g == 0 { shown.clone() } else { hidden.clone() }) if find.is_empty() || (spot(lower(e.name), find) is .Some(_))]
+            v.col_at("group", g, ui.Box { gap: 7.0 }) { mut v =>
+                caption(s, mut v, mut p, "t", if g == 0 { "Pinned" } else { "Hidden" }, w)
+                let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.soft), clip_children: true })
+                v.col("rows", ui.Box { w: .Fixed(w), min_h: 56.0, style: st }) { mut v =>
+                    if list.is_empty() {
+                        nothing(s, mut v, mut p, 56.0, if !find.is_empty() { "No matches" } else if g == 1 { "No Hidden Spaces" } else { "No Pinned Spaces" })
+                    }
+                    for i in 0..list.len() {
+                        let e = list[i]
+                        let moving = s.var("d:drag") == e.id
+                        let lift = if moving { (decimal(s.var("d:lift"))).to_f32() } else { 0.0 }
+                        v.stack_ix(i, fixed(w, 43.0)) { mut v =>
+                            place(mut v, "r", 0.0, 0.0, w, 43.0) { mut v =>
+                                let count = if e.id == "scheduled" {
+                                    "${s.prop("chat.queue").items().len()} scheduled"
+                                } else if e.id == "bookmarks" {
+                                    "${s.prop("chat.bookmarks").items().len()} saved"
+                                } else {
+                                    "${s.prop("chat.counts").i(e.id)} unread"
+                                }
+                                item_row(s, mut v, mut p, "i", w,
+                                    RowLook { h: 43.0, label: "${if e.emoji.is_empty() { "" } else { "${e.emoji}  " }}${e.name}", glyph: e.icon.clone(),
+                                        network: e.network.clone(), detail: count, picked: moving }, act("spaceFlip", e.id))
+                                context(mut v, p.roll, "spaceMenu", e.id)
+                            }
+                            place(mut v, "dots", w - 68.0, 6.0, 32.0, 32.0) { mut v =>
+                                menu_button(s, mut v, mut p, "b", "ellipsis", IconLook {}, "spaceMenu", e.id)
+                            }
+                            place(mut v, "grip", w - 33.0, 0.0, 33.0, 43.0) { mut v =>
+                                v.row("g", amid()) { mut v => glyph(mut v, "g", if g == 1 { "plus" } else { "grip-horizontal" }, 19.0, l.hint) }
+                                if g == 1 { v.on_click(act("spaceFlip", e.id)) } else {
+                                    v.on_drag() { ev => match ev.kind {
+                                        .Start => .Some(set("d:drag", e.id))
+                                        .Move => .Some(set("d:lift", "${ev.dy}"))
+                                        .End => .Some(act("spaceDrop", e.id, "${std.f32.round(ev.dy / 43.0)}"))
+                                        .Cancel => .Some(set("d:drag", ""))
+                                    } }
+                                }
+                            }
+                            let _ = lift
+                            if i + 1 < list.len() { fill(mut v, "rule", 0.0, 42.0, w, 1.0, ui.Style { bg: .Some(l.outline) }) }
+                        }
+                    }
+                }
+            }
+        }
+        button(s, mut v, mut p, "add", "Create Label…", ButtonLook { kind: .Subtle, glyph: "plus" }, act("dialog", "label"))
+    }
+}
+priv fn space_flip(mut s: State, id: str) needs { Wire } {
+    if id == "inbox" { return }
+    let shown = [e.id.clone() for e in shown_spaces(s)]
+    let hidden: Vec<str> = [e.id.clone() for e in all_spaces(s) if !shown.contains(e.id) && e.id != id]
+    if shown.contains(id) { hidden.push(id.clone()) }
+    s.link.tell("chat", "preference", "\"hiddenSpaces\",${qs(hidden)}")
+}
+priv fn space_move(mut s: State, id: str, by: i64) needs { Wire } {
+    let ids = [e.id.clone() for e in shown_spaces(s)]
+    let at: i64 = -1
+    for i in 0..ids.len() { if ids[i] == id { at = i.to_i64() } }
+    let to = max(0, min(ids.len().to_i64() - 1, at + by))
+    if at < 0 || to == at { return }
+    let out: Vec<str> = [e.clone() for e in ids if e != id]
+    let next: Vec<str> = []
+    for i in 0..ids.len() { if i.to_i64() == to { next.push(id.clone()) }; if i < out.len() { next.push(out[i].clone()) } }
+    if next.len() < ids.len() { next.push(id.clone()) }
+    s.link.tell("chat", "preference", "\"spaceOrder\",${qs(next)}")
+}
+
+priv fn open_target(r: J) -> bool { !r.b("request") && !r.b("blocked") && !r.b("hidden") && r.s("mergedInto").is_empty() }
+priv fn recipient_form(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    let invite = d.kind == "invite"
+    let blast = d.data.b("blast")
+    let find = s.edit("d:search")
+    let people = picked_ids(s, "d:people")
+    let list = if invite { ask(s, mut p, "contacts", q(find)).items() } else { [r.clone() for r in rooms_like(s, mut p, find) if open_target(r)] }
+    let labels = if !blast { [] } else { [e.clone() for e in s.prop("chat.labels").items() if spot(lower(e.s("name")), lower(find)) is .Some(_)] }
+    let chosen_labels = picked_ids(s, "d:labels")
+    let count = d.data.list("messages").len()
+    let file = s.var("d:file")
+    let typed = find.trim()
+    let direct = invite && typed.starts_with("@") && (spot(typed, ":") is .Some(_)) && !(spot(typed, " ") is .Some(_))
+    for r in list { if r.s("id") == typed { direct = false } }
+    let lines = list.len() + labels.len()
+    let tall: f32 = labels.len().to_f32() * 36.0 + list.len().to_f32() * 52.0 + (if direct { 36.0 } else { 0.0 })
+    v.col("c", ui.Box { gap: 10.0 }) { mut v =>
+        if blast {
+            note(s, mut v, mut p, "t", "Send a separate message to each chat, across accounts.", w)
+        } else if !invite && count > 1 {
+            note(s, mut v, mut p, "t", "$count messages selected", w)
+        }
+        if blast {
+            memo(s, mut v, mut p, "d:body", w, 70.0, 140.0, "Write your message")
+            v.row("file", ui.Box { w: .Fixed(w), h: .Fixed(30.0), gap: 5.0, align: .Center }) { mut v =>
+                button(s, mut v, mut p, "b", if file.is_empty() { "Attach File" } else { "Change" }, ButtonLook { kind: .Subtle, glyph: "paperclip" },
+                    act("chooseInto", "d:file", "Attach to Blast"))
+                if !file.is_empty() {
+                    say_own(s, mut v, mut p, "n", base_name(file), 13.0, REGULAR, l.sub, w - 163.0)
+                    icon_button(s, mut v, mut p, "x", "x", IconLook { size: 29.0, hint: "Remove" }, set("d:file", ""))
+                }
+            }
+        }
+        input(s, mut v, mut p, "d:search",
+            FieldBox { w, glyph: "search", clear: true, round: 10.0,
+                hint: if invite { "Search contacts or enter a Matrix ID" } else if blast { "Search chats and labels" } else { "Search chats" } })
+        v.row("count", ui.Box { w: .Fixed(w), h: .Fixed(24.0), align: .Center }) { mut v =>
+            say(s, mut v, mut p, "n", "${people.len()} selected", 13.0, REGULAR, l.sub)
+            v.space()
+            button(s, mut v, mut p, "x", "Clear", ButtonLook { kind: .Subtle, h: 24.0, off: people.is_empty() },
+                .Many { list: [set("d:people", ""), set("d:labels", "")] })
+        }
+        pane(mut v, p.win.clone(), "rows", ui.Box { w: .Fixed(w), h: .Fixed(min(324.0, max(108.0, tall))) }) { mut v =>
+            for e in labels {
+                item_row(s, mut v, mut p, "l:${e.s("id")}", w,
+                    RowLook { label: "${or(e.s("icon"), "🏷️")}  ${e.s("name")}", hint: "Label", check: true, chosen: chosen_labels.contains(e.s("id")) },
+                    act("labelPick", e.s("id")))
+            }
+            if direct {
+                item_row(s, mut v, mut p, "direct", w, RowLook { label: typed.clone(), glyph: "user-round-plus", check: true, chosen: people.contains(typed) },
+                    act("listFlip", "d:people", typed))
+            }
+            for r in list {
+                let id = r.s("id")
+                let name = or(or(r.s("title"), r.s("name")), id)
+                item_row(s, mut v, mut p, "r:$id", w,
+                    RowLook { label: name.clone(), detail: or(r.s("service"), id), face: name.clone(), network: r.s("network"), avatar: r.s("avatar"),
+                        group: r.b("group"), check: true, chosen: people.contains(id) }, act("listFlip", "d:people", id))
+            }
+            if lines == 0 && !direct { nothing(s, mut v, mut p, 108.0, "No matches") }
+        }
+        actions(s, mut v, mut p, w, "${if invite { "Invite" } else if blast { "Review Blast" } else { "Forward" }}${if people.is_empty() { "" } else { " (${people.len()})" }}", !people.is_empty() && s.prop("chat.online").yes() && (!blast || !s.edit("d:body").trim().is_empty() || !file.is_empty()))
+    }
+}
+priv fn base_name(path: str) -> str { let t = path.clone(); while spot(t, "/") is .Some(i) { t = t[i + 1..t.len()].clone() }; t }
+
+priv fn person_body(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    let who = person_of(s, d)
+    let id = who.s("id")
+    let room = dialog_room(s, d)
+    let me = id == s.prop("chat.me").text()
+    let quiet = d.kind == "private"
+    v.col("c", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("face", ui.Box { justify: .Center }) { mut v =>
+            avatar(s, mut v, mut p, "a", Face { label: who.s("name"), url: who.s("avatar"), size: 76.0, service: room.s("network"), back: l.paper })
+        }
+        para_own(s, mut v, mut p, "n", who.s("name"), 17.0, SEMIBOLD, l.ink, w, 0, .Center)
+        para_own(s, mut v, mut p, "id", id, 13.0, REGULAR, l.sub, w, 0, .Center)
+        if quiet { memo(s, mut v, mut p, "ro:raw", w, 70.0, 100.0, "") }
+        if !id.is_empty() && !me {
+            item_row(s, mut v, mut p, "go", w, RowLook { label: if quiet { "Open Private Reply" } else { "Message" }, glyph: "message-circle", ink: l.blue },
+                act("personChat"))
+        }
+        item_row(s, mut v, mut p, "copy", w, RowLook { label: "Copy User ID", glyph: "copy" }, act("copy", id))
+        if !id.is_empty() && room.has("id") {
+            item_row(s, mut v, mut p, "find", w, RowLook { label: "Search Messages", glyph: "search" }, act("searchBy", room.s("id"), id))
+        }
+        let target = if room.s("peer") == id && !room.b("group") { room.clone() } else { direct_with(s, id, room.s("account")) }
+        let access = target.get("access")
+        if !id.is_empty() && !me && (access.b("block") || access.b("unblock")) {
+            let blocked = target.b("blocked")
+            item_row(s, mut v, mut p, "block", w, RowLook { label: if blocked { "Unblock" } else { "Block" }, danger: !blocked, glyph: "ban" },
+                act("manage", target.s("id"), if blocked { "unblock" } else { "block" }))
+        }
+    }
+}
+priv fn person_chat(mut s: State, d: Dialog) needs { Wire } {
+    let who = person_of(s, d)
+    let room = dialog_room(s, d)
+    let m = d.data.get("message")
+    let quote = if d.kind == "private" { "> ${m.s("name")} · ${or(m.s("body"), m.s("preview")).replace("\n", "\n> ")}\n" } else { "" }
+    let id = who.s("id")
+    let have = direct_with(s, id, room.s("account"))
+    let network = room.s("network")
+    close_dialog(mut s)
+    if have.has("id") {
+        if !quote.is_empty() { s.link.tell("chat", "draft", "${q(have.s("id"))},${q("$quote${have.s("draft")}")}") }
+        open_chat(mut s, have.s("id"))
+    } else if id.starts_with("@") && (network.is_empty() || among(network, "beeper matrix")) {
+        session_push(mut s, "newChat", "",
+            "{\"account\":${s.prop("chat.me").raw},\"participants\":[${q(id)}],\"name\":${q(who.s("name"))},\"encrypted\":true,\"draft\":${q(quote)}}")
+    } else { s.here = ""; perform(mut s, "newChat", "{\"text\":${q(or(who.s("name"), id))},\"account\":${q(room.s("account"))},\"quote\":${q(quote)}}", "") }
+}
+priv fn contact_body(s: State, mut v: ui.View<Msg>, mut p: Pen, d: Dialog, w: f32) {
+    let l = p.look
+    v.col("c", ui.Box { gap: 14.0 }) { mut v =>
+        let people = d.data.list("people")
+        for i in 0..people.len() {
+            let e = people[i]
+            v.col_ix(i, ui.Box { gap: 5.0 }) { mut v =>
+                v.row("face", ui.Box { justify: .Center }) { mut v =>
+                    avatar(s, mut v, mut p, "a", Face { label: or(e.s("name"), "?"), size: 60.0, back: l.paper })
+                }
+                para_own(s, mut v, mut p, "n", or(e.s("name"), s.t("Contact")), 16.0, SEMIBOLD, l.ink, w, 0, .Center)
+                if e.has("work") && !e.s("work").is_empty() { para_own(s, mut v, mut p, "w", e.s("work"), 13.0, REGULAR, l.sub, w, 0, .Center) }
+                let facts = e.list("details")
+                for k in 0..facts.len() {
+                    let f = facts[k]
+                    let value = f.s("value")
+                    let kind = f.s("type")
+                    v.row_at("f", k, ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center, gap: 4.0 }) { mut v =>
+                        let cut = middle(mut v, value, 13.0, REGULAR, w - 120.0); say_own(s, mut v, mut p, "t", cut, 13.0, REGULAR, l.ink, w - 116.0)
+                        v.space()
+                        if kind == "tel" {
+                            icon_button(s, mut v, mut p, "c", "message-circle", IconLook { hint: "Start Chat" }, act("newChat", "{\"text\":${q(value)}}"))
+                            icon_button(s, mut v, mut p, "p", "phone", IconLook { hint: "Call" }, act("link", "tel:${digits(value)}"))
+                        } else if kind == "url" { icon_button(s, mut v, mut p, "u", "external-link", IconLook { hint: "Open" }, act("link", value)) }
+                        else {
+                            icon_button(s, mut v, mut p, "m", "mail", IconLook { hint: "Email" }, act("link", "mailto:${percent(value).replace("%40", "@")}"))
+                        }
+                        icon_button(s, mut v, mut p, "x", "copy", IconLook { hint: "Copy" }, act("copy", value))
+                    }
+                }
+            }
+        }
+    }
+}
+priv fn digits(t: str) -> str { let out = ""; for i in 0..t.len() { let b = t.byte(i); if b >= '0' && b <= '9' || b == '+' { out.push(t[i..i + 1]) } }; out }
+
+/// A pair of numbers starting at `at`: `52.3, 4.8` with the given separators.
+priv fn pair_at(t: str, at: u64, gap: str) -> Option<(f64, f64, u64)> {
+    let a = number_at(t, at)
+    if a is .None { return .None }
+    let .Some(x) = a else { return .None }
+    let i = x.1
+    if gap == "," {
+        while i < t.len() && t.byte(i) == ' ' { i += 1 }
+        if i < t.len() && t.byte(i) == ',' { i += 1 } else if i == x.1 { return .None }
+        while i < t.len() && t.byte(i) == ' ' { i += 1 }
+    }
+    else if t[i..t.len()].starts_with(gap) { i += gap.len() } else { return .None }
+    let .Some(y) = number_at(t, i) else { return .None }
+    .Some((x.0, y.0, y.1))
+}
+priv fn number_at(t: str, at: u64) -> Option<(f64, u64)> {
+    let i = at
+    if i < t.len() && t.byte(i) == '-' { i += 1 }
+    let from = i
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if i == from || i - from > 3 { return .None }
+    if i + 1 < t.len() && t.byte(i) == '.' && t.byte(i + 1) >= '0' && t.byte(i + 1) <= '9' {
+        i += 1
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    }
+    .Some((std.num.parse_f64(t[at..i].clone()) catch { _ => return .None }, i))
+}
+/// Coordinates typed plainly or inside a link copied from a map site.
+priv fn place_in(raw: str) -> Option<(f64, f64)> {
+    let t = raw.trim().replace("%2C", ",").replace("%2c", ",").replace("%20", " ")
+    let found: Option<(f64, f64, u64)> = .None
+    let marks: [(str, str); 13] = [("!3d", "!4d"), ("mlat=", "&mlon="), ("?q=", ","), ("&q=", ","), ("?query=", ","), ("&query=", ","), ("?ll=", ","),
+        ("&ll=", ","), ("destination=", ","), ("center=", ","), ("loc:", ","), ("@", ","), ("#map=", "/")]
+    for m in marks {
+        if found is .Some(_) { break }
+        if spot(t, m.0) is .Some(i) {
+            let at = i + m.0.len()
+            if m.0 == "#map=" { if spot(t[at..t.len()].clone(), "/") is .Some(k) { at += k + 1 } else { continue } }
+            found = pair_at(t, at, m.1)
+        }
+    }
+    if found is .None {
+        found = pair_at(t, if t.starts_with("geo:") { 4 } else { 0 }, ",")
+        if found is .Some(e) { if e.2 < t.len() && t.byte(e.2) != ';' && t.byte(e.2) != '?' { return .None } }
+    }
+    let .Some(e) = found else { return .None }
+    if e.0 < -90.0 || e.0 > 90.0 || e.1 < -180.0 || e.1 > 180.0 { .None } else { .Some((e.0, e.1)) }
+}
+
+/// The dialog's main button.
+priv fn dialog_ok(mut s: State) needs { Wire } {
+    let d = dialog_now(s)
+    let j = d.data.clone()
+    let row = j.get("row")
+    if is_timer(d.kind) { timer_ok(mut s, d); return }
+    match d.kind {
+        "confirm" => {
+            let yes = s.on("confirmOption:${d.win}")
+            close_dialog(mut s)
+            let m = d.msg.clone()
+            if yes { m = match move m { .Push { kind, a, b, c } => .Push { kind, a, b: b.replace("\"report\":false", "\"report\":true"), c }, other => other } }
+            apply(mut s, move m)
+        }
+        "zoneMoved" => { close_dialog(mut s); s.link.tell("chat", "settingsAction", "\"moveHours\",{}") }
+        "archive" => { let ids = archive_batch(s, j.i("age")); close_dialog(mut s); for id in ids { organize_only(mut s, id, "archive", "true") } }
+        "text" => {
+            let text = s.edit("d:text").trim()
+            if text.is_empty() && !j.b("optional") { s.set("d:error", "Enter ${lower(or(j.s("label"), "a value"))}."); return }
+            let limit = if j.i("limit") > 0 { j.i("limit").to_u64() } else { 2048 }
+            if text.len() > limit { text = text[0..text.floor_char_boundary(limit)].clone() }
+            close_dialog(mut s)
+            perform(mut s, j.s("do"), j.s("with"), text)
+        }
+        "poll" => {
+            let n = s.num("d:count", 2).to_u64()
+            let list: Vec<str> = []
+            for i in 0..n {
+                let t = s.edit("d:a$i").trim()
+                if t.is_empty() { continue }
+                if list.contains(t) { s.set("d:error", "Enter at least two different answers."); return }
+                list.push(t)
+            }
+            if list.len() < 2 { s.set("d:error", "Enter at least two different answers."); return }
+            if s.edit("d:question").trim().is_empty() { return }
+            session_push(mut s, "poll", row.s("id"),
+                "{\"question\":${q(s.edit("d:question").trim())},\"answers\":${qs(list)},\"multiple\":${s.on("d:multi")},\"hidden\":${s.on("d:hidden")},\"thread\":${q(j.s("thread"))},\"broadcast\":${j.b("broadcast")}}")
+            let _ = close_dialog(mut s)
+        }
+        "queue" => {
+            let to = if row.has("id") { row.raw.clone() } else { s.chat().raw }
+            show_dialog(mut s, "schedule", "{\"row\":$to,\"thread\":${q(j.s("root"))}}")
+        }
+        "label" => {
+            let name = s.edit("d:name").trim()
+            if name.is_empty() { return }
+            let hours = hours_result(mut s)
+            if hours.is_empty() { s.set("d:error", "Check the time zone, days and 24-hour times."); return }
+            session_push(mut s, "label", "",
+                "{\"op\":${if j.s("id").is_empty() { "\"create\"" } else { "\"edit\"" }},\"id\":${q(j.s("id"))},\"name\":${q(name)},\"icon\":${q(s.edit("d:icon").trim())},\"color\":${q(s.var("d:tint"))},\"visibility\":${q(s.var("d:show"))},\"muted\":${s.on("d:muted")},\"rooms\":${or(s.var("d:rooms"), "[]")},\"hours\":$hours,\"manageRooms\":${s.on("d:roomsTouched")}}")
+            if s.on("selecting") { cancel_selection(mut s) }
+            let _ = close_dialog(mut s)
+        }
+        "labels" => {
+            for room in j.strs("rooms") {
+                let have = room_of(s, room).strs("labels")
+                for e in s.prop("chat.labels").items() {
+                    let id = e.s("id")
+                    let said = s.var("d:l.$id")
+                    if !said.is_empty() && have.contains(id) != (said == "1") { session_push(mut s, "label", room, "{\"op\":\"assign\",\"id\":${q(id)}}") }
+                }
+            }
+            if s.on("selecting") { cancel_selection(mut s) }
+            let _ = close_dialog(mut s)
+        }
+        "invite" => { for id in picked_ids(s, "d:people") { organize_only(mut s, row.s("id"), "invite", q(id)) }; let _ = close_dialog(mut s) }
+        "forward" => {
+            let to = picked_ids(s, "d:people")
+            if to.is_empty() { return }
+            if j.b("blast") {
+                let body = s.edit("d:body")
+                let file = s.var("d:file")
+                let labels = or(s.var("d:labels"), "[]")
+                let names: Vec<str> = [room_of(s, id).s("title") for id in to]
+                let few: Vec<str> = [names[i].clone() for i in 0..min(6, names.len())]
+                let text = "${std.text.join(few, ", ")}${if names.len() > 6 { " and ${names.len() - 6} more." } else { "" }}\n\n${body[0..body.floor_char_boundary(min(200, body.len()))]}${if file.is_empty() { "" } else { "\nAttachment · ${base_name(file)}" }}"
+                confirm(mut s, "Send to ${to.len()} chats?", text, "Send",
+                    .Many { list: [push("blast", "", "{\"body\":${q(body)},\"rooms\":${qs(to)},\"labels\":$labels,\"file\":${q(file)}}"),
+                            set("composing", "")] })
+                return
+            }
+            for id in to { for m in j.list("messages") { session_push(mut s, "forward", id, "{\"room\":${q(m.s("room"))},\"event\":${q(m.s("id"))}}") } }
+            let k = active_talk(s)
+            clear_choice(mut s, k)
+            let _ = close_dialog(mut s)
+        }
+        "appearance" => {
+            let id = row.s("id")
+            organize_only(mut s, id, "accent", q(s.var("d:accent")))
+            organize_only(mut s, id, "wallpaper", q(s.var("d:wall")))
+            organize_only(mut s, id, "fontSize", or(s.var("d:size"), "0"))
+            let _ = close_dialog(mut s)
+        }
+        "location" => {
+            if place_in(s.edit("d:place")) is .Some(e) {
+                session_push(mut s, "location", row.s("id"),
+                    "{\"latitude\":${q(six(e.0))},\"longitude\":${q(six(e.1))},\"reply\":${q(j.s("reply"))},\"thread\":${q(j.s("thread"))},\"broadcast\":${j.b("broadcast")}}")
+                let _ = close_dialog(mut s)
+            }
+        }
+        _ => {}
+    }
+}
+/// Enter in one of a dialog's fields.
+priv fn dialog_enter(mut s: State, id: str) needs { Wire } {
+    let d = dialog_now(s)
+    match d.kind {
+        "poll" => {
+            let n = s.num("d:count", 2)
+            if id == "d:question" { s.want_focus = "d:a0"; return }
+            let i = number(id[3..id.len()].clone())
+            if i + 1 < n { s.want_focus = "d:a${i + 1}" } else { perform(mut s, "pollAdd", "", "") }
+        }
+        "forward" => if id == "d:search" {
+            for r in s.link.chat("findChats", q(s.edit(id))).items() { if open_target(r) { perform(mut s, "listFlip", "d:people", r.s("id")); return } }
+        }
+        "invite" => {
+            let list = s.link.chat("contacts", q(s.edit(id))).items()
+            if !list.is_empty() {
+                perform(mut s, "listFlip", "d:people", list[0].s("id"))
+            } else if s.edit(id).starts_with("@") {
+                perform(mut s, "listFlip", "d:people", s.edit(id).trim())
+            }
+        }
+        "sendContact" => {
+            let list = s.link.chat("contacts", q(s.edit(id).trim())).items()
+            if !list.is_empty() { perform(mut s, "contactPick", list[0].raw, "") }
+        }
+        "label" => if id == "d:zoneFind" {
+            let list = s.link.chat("timeZones", q(s.edit(id).replace(" ", "_"))).texts()
+            if !list.is_empty() { s.set("d:zone", list[0]); s.set("d:zones", "") }
+        } else if id == "d:name" {
+            dialog_ok(mut s)
+        }
+        "queue" => {}, "bookmarks" => {}, "reminders" => {}, "spaces" => {}
+        _ => if id != "d:body" && !id.starts_with("ro:") { dialog_ok(mut s) }
+    }
+}
+
+/// Actions only dialogs send.
+priv fn dialog_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "dialogOk" => dialog_ok(mut s)
+        "focus" => s.want_focus = a.clone()
+        "clear" => { put(mut s, a, ""); s.want_focus = a.clone(); edited(mut s, a) }
+        "setVar" => s.set(a, b)
+        "listFlip" => {
+            let ids = picked_ids(s, a)
+            let next: Vec<str> = [e.clone() for e in ids if e != b]
+            if next.len() == ids.len() { next.push(b.clone()) }
+            s.set(a, qs(next))
+            s.set("${a}Touched", "1")
+        }
+        "whenPut" => when_put(mut s, a, number(b, s.now))
+        "calendar" => {
+            let at = when_of(s, a)
+            let d = date_of(if at > 0 { at } else { s.now }, s.clock().at(if at > 0 { at } else { s.now }))
+            s.set("$a:month", "${d.y} ${d.m}")
+        }
+        "day" => { put(mut s, "$a:day", b); s.set("$a:month", "") }
+        "timerClear" => {
+            let d = dialog_now(s)
+            if d.kind == "pause" { s.link.tell("chat", "preference", "\"pausedUntil\",0") }
+            else if d.data.get("message").has("id") {
+                save_reminder(mut s, d.data.get("message"), 0)
+            } else {
+                organize_only(mut s, d.data.get("row").s("id"), "remind", "0")
+            }
+            let _ = close_dialog(mut s)
+        }
+        "pollAdd" => { let n = s.num("d:count", 2); if n < 10 { s.set("d:count", "${n + 1}"); s.want_focus = "d:a$n" } }
+        "pollDrop" => {
+            let n = s.num("d:count", 2)
+            let at = number(a)
+            if n <= 2 { return true }
+            for i in at..n - 1 { let t = s.edit("d:a${i + 1}"); put(mut s, "d:a$i", t) }
+            put(mut s, "d:a${n - 1}", "")
+            s.set("d:count", "${n - 1}")
+        }
+        "zonePause" => { close_dialog(mut s); s.link.tell("chat", "settingsAction", "\"moveHours\",{\"pause\":true}") }
+        "openFrom" => { close_dialog(mut s); open_chat(mut s, a, b) }
+        "scheduled" => s.link.tell("chat", "scheduleAction", "${q(a)},{\"id\":${q(b)}}")
+        "labelDelete" => confirm(mut s, "Delete “$b”?", "Chats will stay in their current accounts.", "Delete", act("labelRemove", a), true)
+        "labelRemove" => {
+            if space_id(s) == "label:$a" { change_space(mut s, "inbox") }
+            session_push(mut s, "label", "", "{\"id\":${q(a)},\"op\":\"remove\"}")
+        }
+        "zoneOpen" => { put(mut s, "d:zoneFind", ""); s.set("d:zones", "1"); s.want_focus = "d:zoneFind" }
+        "dayFlip" => {
+            let days = words_of(s.var("d:days$a"))
+            let next: Vec<str> = [e.clone() for e in days if e != b]
+            if next.len() == days.len() { next.push(b.clone()) }
+            s.set("d:days$a", std.text.join(next, " "))
+        }
+        "spanAdd" => {
+            let n = span_count(s)
+            for i in 0..n { if minute_of(s.edit("d:from$i")) < 0 || minute_of(s.edit("d:to$i")) < 0 { return true } }
+            span_put(mut s, n, 540, 1020, "monday tuesday wednesday thursday friday")
+            s.set("d:spans", "${n + 1}")
+        }
+        "spanDrop" => {
+            let n = span_count(s)
+            let at = number(a).to_u64()
+            for i in at..n - 1 {
+                let from = s.edit("d:from${i + 1}")
+                let to = s.edit("d:to${i + 1}")
+                let days = s.var("d:days${i + 1}")
+                put(mut s, "d:from$i", from)
+                put(mut s, "d:to$i", to)
+                s.set("d:days$i", days)
+            }
+            s.set("d:spans", "${n - 1}")
+        }
+        "spaceFlip" => space_flip(mut s, a)
+        "spaceMove" => space_move(mut s, a, number(b))
+        "spaceDrop" => { s.set("d:drag", ""); space_move(mut s, a, std.f64.round(decimal(b)).to_i64()) }
+        "labelPick" => {
+            let ids: Vec<str> = [r.s("id") for r in all_rooms(s) if open_target(r) && r.strs("labels").contains(a)]
+            if ids.is_empty() { s.set("d:error", "There are no available chats in that label."); return true }
+            let now = picked_ids(s, "d:people")
+            let all = true
+            for id in ids { if !now.contains(id) { all = false } }
+            let next: Vec<str> = [e.clone() for e in now if !ids.contains(e)]
+            if !all { for id in ids { next.push(id.clone()) } }
+            s.set("d:people", qs(next))
+            let labels: Vec<str> = [e.clone() for e in picked_ids(s, "d:labels") if e != a]
+            if !all { labels.push(a.clone()) }
+            s.set("d:labels", qs(labels))
+            s.set("d:error", "")
+        }
+        "chooseInto" => choose_files(mut s, "into $a", "open", b)
+        "swatch" => if a == "image" {
+            choose_files(mut s, "swatch $b", "open", "Choose Wallpaper", "Images (*.jpg *.png *.jpeg *.webp *.avif)")
+        } else {
+            let j = json(b)
+            s.link.tell("nativeApp", "chooseColor", "${q("swatch $b")},${q(j.s("now"))}")
+        }
+        "personChat" => { let d = dialog_now(s); person_chat(mut s, d) }
+        "searchBy" => { close_dialog(mut s); perform(mut s, "search", "", "{\"room\":${q(a)},\"sender\":${q(b)}}") }
+        "contactPick" => {
+            let who = json(a)
+            let id = who.s("id")
+            let extra = ""
+            for r in all_rooms(s) { if r.s("peer") == id && !r.b("group") { extra = r.get("contact").raw; break } }
+            let base = "{\"id\":${q(id)},\"name\":${q(or(who.s("name"), id))}"
+            let more = extra.trim()
+            let file = s.link.chat("contactFile", if more.starts_with("{") && more.len() > 2 { "$base,${more[1..more.len()]}" } else { "$base}" }).text()
+            let k = or(dialog_now(s).data.s("k"), "main")
+            close_dialog(mut s)
+            if !file.is_empty() { attach(mut s, k, [file]) }
+        }
+        "locate" => { s.set("d:error", ""); s.set("d:locating", "1"); s.link.tell("nativeApp", "locate") }
+        "setField" => { let j = json(a); organize_only(mut s, j.s("id"), j.s("field"), q(b)) }
+        _ => return false
+    }
+    true
+}
+priv fn dialog_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool needs { Wire } {
+    match op {
+        "pick" => pick_menu(mut s, a, x, y, w, h)
+        "labelEdit" => show_dialog(mut s, "label", a)
+        "savedMenu" => {
+            let (kind, raw) = split_two(a)
+            let m = J { raw }
+            let room = room_of(s, m.s("room"))
+            if kind == "reminders" {
+                show_menu(mut s, [item("Edit Reminder…", act("dialog", "remind", "{\"row\":${room.raw},\"message\":${m.raw}}"), "", "alarm-clock"),
+                    item("Clear Reminder", push("messageReminder", m.s("room"), "{\"event\":${q(m.s("id"))},\"ref\":${q(m.s("ref"))}}"), "", "trash-2", true)],
+                    x, y + h, 193.0, y)
+            } else {
+                show_menu(mut s, [item("Edit…", act("dialog", "schedule", joined(m, "\"row\":${room.raw}").raw), "", "pencil"),
+                    item(if m.b("failed") { "Retry" } else { "Send Now" }, act("scheduled", "send", m.s("id")), "", "send"), line(),
+                    item("Cancel Message", act("scheduled", "cancel", m.s("id")), "", "trash-2", true)], x, y + h, 193.0, y)
+            }
+        }
+        "spaceMenu" => {
+            let shown = [e.id.clone() for e in shown_spaces(s)]
+            let at: i64 = -1
+            for i in 0..shown.len() { if shown[i] == a { at = i.to_i64() } }
+            let list: Vec<Entry> = []
+            if a != "inbox" { list.push(item(if at < 0 { "Show Space" } else { "Hide Space" }, act("spaceFlip", a))) }
+            if at > 0 { list.push(item("Move Up", act("spaceMove", a, "-1"))) }
+            if at >= 0 && at + 1 < shown.len().to_i64() { list.push(item("Move Down", act("spaceMove", a, "1"))) }
+            for e in s.prop("chat.labels").items() { if "label:${e.s("id")}" == a { list.push(item("Edit Label…", act("dialog", "label", e.raw))) } }
+            show_menu(mut s, move list, x, y + (if h > 0.0 { 24.0 } else { 0.0 }), 164.0)
+        }
+        _ => return false
+    }
+    true
+}
+
+test "places and minutes" {
+    assert place_in("52.370216, 4.895168") is .Some(_)
+    assert place_in("https://www.google.com/maps/@52.37,4.89,15z") is .Some(_)
+    assert place_in("https://www.openstreetmap.org/#map=16/52.3/4.8") is .Some(_)
+    assert place_in("91, 4") is .None
+    assert place_in("hello") is .None
+    assert six(-4.5) == "-4.500000"
+    assert minute_of("9:30") == 570
+    assert minute_of("24:00") == -1
+}

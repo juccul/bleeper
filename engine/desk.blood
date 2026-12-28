@@ -1,0 +1,388 @@
+namespace engine
+
+// The desktop around the app: tray icon, portals for dialogs, shortcuts and
+// location, and the colour scheme.
+
+pub struct Desk {
+    stale: bool = false
+    dark: bool = false
+    link: str = ""
+    inbox: bool = false
+    notes: Map<str, str> = Map.new()
+    note_events: Map<str, str> = Map.new()
+    watcher: bool = false
+    owned: bool = false
+    shown: str = ""
+    tip: str = ""
+    badge: i64 = -1
+    texts: Map<str, str> = Map.new()
+    icon: str = ""
+    waiting: Map<str, V> = Map.new()
+    shortcuts: str = ""
+    place: str = ""
+    watcher_known: bool = false
+}
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const WATCHER: str = "org.kde.StatusNotifierWatcher"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+const MENU_PATH: str = "/MenuBar"
+const DAEMON: str = "org.freedesktop.DBus"
+
+/// Start desktop discovery alongside the session.
+pub fn Eng.desk_open(mut e: Eng) needs { All } {
+    if std.os.target() is .Windows { e.win_open(); return }
+    e.bus_open()
+    if !e.bus.live() { return }
+    e.bus_match("interface='org.freedesktop.Notifications',path='/org/freedesktop/Notifications'")
+    e.bus_match("interface='org.freedesktop.portal.Settings',member='SettingChanged'")
+    e.bus_match("interface='org.freedesktop.portal.GlobalShortcuts',member='Activated'")
+    e.bus_match("interface='org.freedesktop.portal.Location',member='LocationUpdated'")
+    e.bus_match("sender='$DAEMON',member='NameOwnerChanged',arg0='$WATCHER'")
+    e.bus_call(DAEMON, "/org/freedesktop/DBus", DAEMON, "NameHasOwner", "s", [txt(WATCHER)], job("desk.watcher"))
+    e.read_scheme()
+}
+pub fn Eng.read_scheme(mut e: Eng) needs { All } {
+    if std.os.target() is .Windows || !e.bus.live() || among(["Dark", "Light"], e.prefs.s("theme")) { return }
+    e.bus_call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.Settings", "Read", "ss", [txt("org.freedesktop.appearance"), txt("color-scheme")],
+        job("desk.scheme"))
+}
+/// Only a minimized launch needs a working tray before deciding to hide.
+/// A cold desktop portal must not hold up the inbox.
+pub fn Eng.desk_known(mut e: Eng) needs { All } {
+    if !e.on("minimized") || !e.on("tray") { return }
+    let until = now() + 1200
+    while e.bus.live() && now() < until {
+        if e.desk.watcher_known {
+            if e.desk.stale { e.desk_refresh() }
+            if !e.desk.shown.starts_with("pending:") { break }
+        }
+        wait_for([(e.bus.pipe.fd, false)], 50)
+        e.bus_work()
+    }
+}
+pub fn Eng.set_scheme(mut e: Eng, dark: bool) needs { All } {
+    if dark == e.desk.dark { return }
+    e.desk.dark = dark
+    if e.ui.live() { e.signal("nativeApp", "schemeChanged", [yes(dark)]) }
+}
+/// Calls a portal. Its answer comes as a signal of a request object.
+pub fn Eng.portal(mut e: Eng, iface: str, member: str, sig: str, args: Vec<V>, extra: Vec<(str, str, V)>, move done: V) needs { All } {
+    let token = "bleeper${uuid().replace("-", "")}"
+    let sender = skip_start(e.bus.name, 1).replace(".", "_")
+    let path = "$PORTAL_PATH/request/$sender/$token"
+    let all = [a.clone() for a in args]
+    let o = options(extra)
+    o.set("handle_token", variant("s", txt(token)))
+    all.push(move o)
+    if e.bus.live() { e.desk.waiting.insert(path.clone(), done.clone()); e.bus_match("interface='org.freedesktop.portal.Request',path='$path'") }
+    e.bus_call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.$iface", member, sig, all, job("desk.asked").ks("path", path).kv("done", move done))
+}
+pub fn Eng.bus_signal(mut e: Eng, m: V) needs { All } {
+    let args = m.list("args")
+    let n = args.len()
+    let iface = m.s("iface")
+    let path = m.s("path")
+    match m.s("member") {
+        "Response" => if e.desk.waiting.remove(path) is .Some(done) {
+            e.bus_call(DAEMON, "/org/freedesktop/DBus", DAEMON, "RemoveMatch", "s",
+                [txt("type='signal',interface='org.freedesktop.portal.Request',path='$path'")], quiet())
+            let code = if n > 0 { args[0].int() } else { 2 }
+            e.answer(done, if n > 1 { args[1].clone() } else { obj() }, if code == 0 { "" } else if code == 1 { "dismissed" } else { "failed" })
+        }
+        "ActionInvoked" => if n > 1 { e.note_action("${args[0].int()}", args[1].str()) }
+        "NotificationClosed" => if n > 0 { let k = "${args[0].int()}"; e.desk.notes.remove(k); let _ = e.desk.note_events.remove(k) }
+        "SettingChanged" => if n > 2 && args[0].str() == "org.freedesktop.appearance" && args[1].str() == "color-scheme" {
+            e.set_scheme(args[2].int() == 1)
+        }
+        "Activated" => if iface == "org.freedesktop.portal.GlobalShortcuts" && n > 1 && args[0].str() == e.desk.shortcuts
+                && among(["focus", "commands"], args[1].str()) {
+            e.show()
+            e.chat("globalShortcut", [args[1].clone()])
+        }
+        "UpdateAvailable" | "Progress" => if iface == "$FLATPAK.UpdateMonitor" && path == e.update.monitor && n > 0 { e.update_signal(m.s("member"), args[0]) }
+        "LocationUpdated" => if n > 1 && args[0].str() == e.desk.place { e.located(args[1].r("Latitude"), args[1].r("Longitude"), "") }
+        "NameOwnerChanged" => if n > 2 && args[0].str() == WATCHER { e.desk.watcher = !args[2].str().is_empty(); e.desk.shown = ""; e.desk.stale = true }
+        _ => {}
+    }
+}
+
+// Dialogs.
+
+priv fn filters_of(text: str) -> V {
+    let out = arr()
+    for f in text.split(";;") {
+        let name = before(f, " (")
+        let kinds = arr()
+        for g in before(after(f, "("), ")").split(" ") {
+            if g.is_empty() { continue }
+            // Endings match in any case.
+            let any = ""
+            for i in 0..g.len() { let c = low(g[i..i + 1].clone()); let u = std.text.upper(c); if c != u { any.push("[$c$u]") } else { any.push(c) } }
+            kinds.add(list_of([num(0), txt(any)]))
+        }
+        if !kinds.is_empty() { out.add(list_of([txt(name), move kinds])) }
+    }
+    out
+}
+priv fn folder_bytes(path: str) -> V { txt(std.enc.base64_str(cstr(path).view_of(), .Standard)) }
+pub fn Eng.choose(mut e: Eng, id: str, mode: str, title: str, filter: str, at: str) needs { All } {
+    if std.os.target() is .Windows {
+        e.tell(["choose", id.clone(), mode.clone(), title.clone(), filter.clone(), if mode == "save" { folder_of(at) } else { at.clone() }, if mode == "save" { file_name(at) } else { "" }])
+        return
+    }
+    let extra: Vec<(str, str, V)> = [("modal", "b", yes(true))]
+    if mode == "many" { extra.push(("multiple", "b", yes(true))) }
+    if mode == "folder" { extra.push(("directory", "b", yes(true))) }
+    let filters = if filter.is_empty() { arr() } else { filters_of(filter) }
+    if !filters.is_empty() { extra.push(("filters", "a(sa(us))", move filters)) }
+    let folder = if mode == "save" { folder_of(at) } else { at.clone() }
+    if folder.starts_with("/") { extra.push(("current_folder", "ay", folder_bytes(folder))) }
+    if mode == "save" { extra.push(("current_name", "s", txt(file_name(at)))) }
+    e.portal("FileChooser", if mode == "save" { "SaveFile" } else { "OpenFile" }, "ssa{sv}", [txt(""), txt(title)], extra, job("desk.chosen").ks("id", id))
+}
+pub fn Eng.choose_color(mut e: Eng, id: str, current: str) needs { All } {
+    if std.os.target() is .Windows { e.tell(["colour", id.clone(), if current.starts_with("#") { current.clone() } else { "" }]); return }
+    let start_ = if current.starts_with("#") { current.clone() } else { "#0c4dff" }
+    let argv: Vec<str> = if !program("kdialog").is_empty() {
+        ["kdialog", "--getcolor", "--default", start_]
+    } else if !program("zenity").is_empty() {
+        ["zenity", "--color-selection", "--color=$start_"]
+    } else {
+        []
+    }
+    if argv.is_empty() {
+        e.portal("Screenshot", "PickColor", "sa{sv}", [txt("")], [], job("desk.picked").ks("id", id))
+    } else {
+        let _ = e.run(argv, job("desk.colored").ks("id", id))
+    }
+}
+priv fn hex_color(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("#") && s.len() == 7 { return low(s) }
+    if !s.starts_with("rgb") { return "" }
+    let parts = before(after(s, "("), ")").split(",")
+    if parts.len() < 3 { return "" }
+    let b: Vec<u8> = [clamp(to_int(p.trim()), 0, 255).to_u8() for p in parts]
+    "#${hex_of(b.view_of()[0..3])}"
+}
+pub fn Eng.files_chosen(mut e: Eng, id: str, files: Vec<str>) needs { All } { e.signal("nativeApp", "filesChosen", [txt(id), texts(files)]) }
+
+// Location.
+
+pub fn Eng.locate(mut e: Eng) needs { All } {
+    e.after(15000, job("desk.lost"), "locate", true)
+    if std.os.target() is .Windows { e.tell(["locate"]); return }
+    let token = "bleeper${uuid().replace("-", "")}"
+    e.bus_call(PORTAL, PORTAL_PATH, "org.freedesktop.portal.Location", "CreateSession", "a{sv}",
+        [options([("session_handle_token", "s", txt(token)), ("accuracy", "u", num(5))])], job("desk.place"))
+}
+pub fn Eng.located(mut e: Eng, latitude: f64, longitude: f64, why: str) needs { All } {
+    if !e.waits("locate") { return }
+    e.cancel("locate")
+    if !e.desk.place.is_empty() {
+        let p = e.desk.place.clone()
+        e.desk.place = ""
+        e.bus_call(PORTAL, p, "org.freedesktop.portal.Session", "Close", "", [], quiet())
+    }
+    e.signal("nativeApp", "located", [real(latitude), real(longitude), txt(why)])
+}
+
+// Global shortcuts.
+
+pub fn Eng.bind_shortcuts(mut e: Eng, on: bool) needs { All } {
+    if std.os.target() is .Windows { e.tell(["hotkeys", if on { "1" } else { "0" }]); return }
+    if !e.desk.shortcuts.is_empty() {
+        let p = e.desk.shortcuts.clone()
+        e.desk.shortcuts = ""
+        e.bus_call(PORTAL, p, "org.freedesktop.portal.Session", "Close", "", [], quiet())
+    }
+    if !on { return }
+    let token = "bleeper${uuid().replace("-", "")}"
+    e.portal("GlobalShortcuts", "CreateSession", "a{sv}", [], [("session_handle_token", "s", txt(token))], job("desk.session"))
+}
+priv fn Eng.no_shortcuts(mut e: Eng) needs { All } {
+    if !e.on("globalShortcuts") { return }
+    e.preference("globalShortcuts", yes(false))
+    e.notice("Global shortcuts weren’t approved or aren’t available on this desktop.")
+}
+
+// The tray icon, a StatusNotifierItem with a small menu.
+
+pub fn Eng.has_tray(e: Eng) -> bool { e.on("tray") && e.desk.shown == "yes" && e.desk.watcher && e.bus.live() }
+priv fn item_name() -> str needs { All } { "$ITEM-${Sys.getpid()}-1" }
+pub fn Eng.desk_refresh(mut e: Eng) needs { All } {
+    e.desk.stale = false
+    if !e.bus.live() { return }
+    if std.os.target() is .Windows { e.win_refresh(); return }
+    let custom = e.prefs.s("appIcon")
+    let icon = if !custom.is_empty() && file_info(custom).regular { custom } else { if flatpak().is_empty() { asset("bleeper.svg") } else { flatpak() } }
+    let unread = e.s.totals.i("inbox")
+    let tip = if unread > 0 { e.t("Bleeper · $unread unread") } else { "Bleeper" }
+    let on = e.on("tray") && e.desk.watcher
+    if on && e.desk.shown.is_empty() {
+        let request = e.next()
+        e.desk.shown = "pending:$request"
+        e.desk.icon = icon.clone()
+        e.desk.tip = tip.clone()
+        if !e.desk.owned && flatpak().is_empty() { e.desk.owned = true; e.bus_call(DAEMON, "/org/freedesktop/DBus", DAEMON, "RequestName", "su", [txt(item_name()), num(4)], quiet()) }
+        e.bus_call(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", "s", [txt(if flatpak().is_empty() { item_name() } else { e.bus.name.clone() })], job("desk.registered").ki("request", request))
+    } else if !on && !e.desk.shown.is_empty() {
+        e.desk.shown = ""
+        if e.desk.owned { e.desk.owned = false; e.bus_call(DAEMON, "/org/freedesktop/DBus", DAEMON, "ReleaseName", "s", [txt(item_name())], quiet()) }
+    } else if on {
+        if icon != e.desk.icon { e.desk.icon = icon.clone(); e.bus_emit(ITEM_PATH, ITEM, "NewIcon", "", []) }
+        if tip != e.desk.tip { e.desk.tip = tip.clone(); e.bus_emit(ITEM_PATH, ITEM, "NewToolTip", "", []) }
+    }
+    let kind = e.prefs.s("badge")
+    let badge = if kind == "None" { 0 } else if kind == "Unread Messages" { unread } else { e.s.totals.i("unreadChats") }
+    if badge != e.desk.badge {
+        e.desk.badge = badge
+        e.bus_emit("/com/canonical/unity/launcherentry/bleeper", "com.canonical.Unity.LauncherEntry", "Update", "sa{sv}",
+            [txt("application://${desktop_name()}.desktop"), options([("count", "x", num(badge)), ("count-visible", "b", yes(badge > 0))])])
+    }
+}
+priv fn Eng.item_values(e: Eng) -> Vec<(str, str, V)> {
+    [("Category", "s", txt("Communications")), ("Id", "s", txt("bleeper")), ("Title", "s", txt("Bleeper")), ("Status", "s", txt("Active")),
+        ("WindowId", "i", num(0)), ("IconName", "s", txt(e.desk.icon)), ("IconThemePath", "s", txt("")), ("OverlayIconName", "s", txt("")),
+        ("AttentionIconName", "s", txt("")),
+        ("IconPixmap", "a(iiay)", arr()), ("ToolTip", "(sa(iiay)ss)", list_of([txt(e.desk.icon), arr(), txt(e.desk.tip), txt("")])), ("ItemIsMenu", "b",
+            yes(false)), ("Menu", "o", txt(MENU_PATH))]
+}
+priv fn menu_values() -> Vec<(str, str, V)> {
+    [("Version", "u", num(3)), ("Status", "s", txt("normal")), ("TextDirection", "s", txt("ltr")), ("IconThemePath", "as", arr())]
+}
+priv fn Eng.entry(e: Eng, id: i64) -> V {
+    if id == 0 {
+        options([("children-display", "s", txt("submenu"))])
+    } else {
+        options([("label", "s", txt(e.t(if id == 1 { "Show Bleeper" } else { "Quit" }))), ("enabled", "b", yes(true)), ("visible", "b", yes(true))])
+    }
+}
+priv fn Eng.menu_layout(e: Eng, id: i64, deep: bool) -> V {
+    let kids = arr()
+    if id == 0 && deep { for k in [1i64, 2] { kids.add(variant("(ia{sv}av)", e.menu_layout(k, false))) } }
+    list_of([num(id), e.entry(id), move kids])
+}
+pub fn Eng.menu_changed(mut e: Eng) needs { All } {
+    if std.os.target() is .Windows { e.desk.tip = ""; e.desk.stale = true; return }
+    e.bus_emit(MENU_PATH, MENU, "LayoutUpdated", "ui", [num(2), num(0)])
+}
+priv fn Eng.menu_event(mut e: Eng, id: i64, kind: str) needs { All } {
+    if kind != "clicked" { return }
+    if id == 1 { e.show() } else if id == 2 { e.alive = false }
+}
+pub fn Eng.bus_called(mut e: Eng, m: V) needs { All } {
+    let args = m.list("args")
+    let n = args.len()
+    let path = m.s("path")
+    let menu = path == MENU_PATH
+    match m.s("member") {
+        "Get" | "GetAll" => {
+            let all = if menu { menu_values() } else if path == ITEM_PATH { e.item_values() } else { [] }
+            if m.s("member") == "GetAll" { e.bus_reply(m, "a{sv}", [options(all)]); return }
+            for (k, s, v) in all { if n > 1 && k == args[1].str() { e.bus_reply(m, "v", [variant(s, v.clone())]); return } }
+            e.bus_reply(m, "s", [txt("No such property.")], "org.freedesktop.DBus.Error.UnknownProperty")
+        }
+        "Activate" | "SecondaryActivate" => { e.show(); e.bus_reply(m, "", []) }
+        "ContextMenu" | "Scroll" | "ProvideXdgActivationToken" | "Set" => e.bus_reply(m, "", [])
+        "GetLayout" => {
+            let id = if n > 0 { args[0].int() } else { 0 }
+            e.bus_reply(m, "u(ia{sv}av)", [num(1), e.menu_layout(id, n < 2 || args[1].int() != 0)])
+        }
+        "GetGroupProperties" => {
+            let ids = if n > 0 && !args[0].is_empty() { [x.int() for x in args[0].vals] } else { let all: Vec<i64> = [0, 1, 2]; all }
+            e.bus_reply(m, "a(ia{sv})", [list_of([list_of([num(i), e.entry(i)]) for i in ids])])
+        }
+        "GetProperty" => {
+            let x = if n > 1 { e.entry(args[0].int()).get(args[1].str()) } else { nil() }
+            e.bus_reply(m, "v", [if x.kind == 'o' { x } else { variant("s", txt("")) }])
+        }
+        "AboutToShow" => e.bus_reply(m, "b", [yes(false)])
+        "AboutToShowGroup" => e.bus_reply(m, "aiai", [arr(), arr()])
+        "Event" => { e.bus_reply(m, "", []); if n > 1 { e.menu_event(args[0].int(), args[1].str()) } }
+        "EventGroup" => {
+            e.bus_reply(m, "ai", [arr()])
+            if n > 0 { for x in args[0].items() { if x.len() > 1 { e.menu_event(x.vals[0].int(), x.vals[1].str()) } } }
+        }
+        "Ping" => e.bus_reply(m, "", [])
+        "Introspect" => e.bus_reply(m, "s", [txt(introspection(path))])
+        _ => e.bus_reply(m, "s", [txt("No such method.")], "org.freedesktop.DBus.Error.UnknownMethod")
+    }
+}
+priv fn introspection(path: str) -> str {
+    let inner = if path == ITEM_PATH {
+        "<interface name=\"$ITEM\"><property name=\"Category\" type=\"s\" access=\"read\"/><property name=\"Id\" type=\"s\" access=\"read\"/><property name=\"Title\" type=\"s\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><property name=\"WindowId\" type=\"i\" access=\"read\"/><property name=\"IconName\" type=\"s\" access=\"read\"/><property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/><property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/><property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/><property name=\"Menu\" type=\"o\" access=\"read\"/><method name=\"Activate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method><method name=\"SecondaryActivate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method><signal name=\"NewIcon\"/><signal name=\"NewToolTip\"/></interface>"
+    } else if path == MENU_PATH { "<interface name=\"$MENU\"><property name=\"Version\" type=\"u\" access=\"read\"/><property name=\"Status\" type=\"s\" access=\"read\"/><method name=\"GetLayout\"><arg type=\"i\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/><arg type=\"(ia{sv}av)\" direction=\"out\"/></method><method name=\"GetGroupProperties\"><arg type=\"ai\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/><arg type=\"a(ia{sv})\" direction=\"out\"/></method><method name=\"Event\"><arg type=\"i\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/></method><method name=\"AboutToShow\"><arg type=\"i\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method></interface>"
+    } else {
+        "<node name=\"StatusNotifierItem\"/><node name=\"MenuBar\"/>"
+    }
+    "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\"><node>$inner</node>"
+}
+
+pub fn Eng.desk_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let first = if v.kind == 'a' && !v.vals.is_empty() { v.vals[0].clone() } else { nil() }
+    match after(j.s("do"), ".") {
+        "hello" => { e.bus.name = first.str(); if e.on("globalShortcuts") { e.bind_shortcuts(true) } }
+        "watcher" => { e.desk.watcher_known = true; e.desk.watcher = first.bool(); e.desk.stale = true }
+        "registered" => if e.desk.shown == "pending:${j.i("request")}" { e.desk.shown = if why.is_empty() { "yes" } else { "failed" } }
+        "scheme" => if why.is_empty() { e.set_scheme(first.int() == 1) }
+        "asked" => if !why.is_empty() && (e.desk.waiting.contains(j.s("path")) || !e.bus.live()) {
+            e.desk.waiting.remove(j.s("path"))
+            e.answer(j.get("done"), nil(), "unavailable")
+        } else if first.str() != j.s("path") && why.is_empty() {
+            // An older portal names the request itself.
+            if e.desk.waiting.remove(j.s("path")) is .Some(d) {
+                e.desk.waiting.insert(first.str(), move d)
+                e.bus_match("interface='org.freedesktop.portal.Request',path='${first.str()}'")
+            }
+        }
+        "chosen" => {
+            if why == "unavailable" || why == "failed" { e.error("No file dialog is available. Install xdg-desktop-portal for your desktop.") }
+            e.files_chosen(j.s("id"), if why.is_empty() { [local_file(u) for u in v.strs("uris")] } else { [] })
+        }
+        "colored" => { let c = hex_color(v.s("out")); e.files_chosen(j.s("id"), if c.is_empty() { [] } else { one(c) }) }
+        "picked" => {
+            let c = v.list("color")
+            let files: Vec<str> = []
+            if c.len() == 3 { let b: Vec<u8> = [clamp((x.float() * 255.0).to_i64(), 0, 255).to_u8() for x in c]; files.push("#${hex_of(b.view_of())}") }
+            e.files_chosen(j.s("id"), files)
+        }
+        "place" => {
+            if !why.is_empty() { e.located(0.0, 0.0, UNKNOWN_PLACE); return }
+            e.desk.place = first.str()
+            e.portal("Location", "Start", "osa{sv}", [first.clone(), txt("")], [], job("desk.placed"))
+        }
+        "placed" => if !why.is_empty() { e.located(0.0, 0.0, if why == "dismissed" { "Location access was denied." } else { UNKNOWN_PLACE }) }
+        "lost" => { e.after(1000, job("desk.lost"), "locate", true); e.located(0.0, 0.0, UNKNOWN_PLACE) }
+        "session" => {
+            if !e.on("globalShortcuts") { return }
+            let at = v.s("session_handle")
+            if !why.is_empty() || at.is_empty() { e.no_shortcuts(); return }
+            e.desk.shortcuts = at.clone()
+            let keys = arr()
+            for (id, about, keys_) in [("focus", "Focus Bleeper", "CTRL+ALT+b"), ("commands", "Focus Bleeper and Command Bar", "CTRL+ALT+j")] {
+                keys.add(list_of([txt(id), options([("description", "s", txt(about)), ("preferred_trigger", "s", txt(keys_))])]))
+            }
+            e.portal("GlobalShortcuts", "BindShortcuts", "oa(sa{sv})sa{sv}", [txt(at), move keys, txt("")], [], job("desk.bound"))
+        }
+        "autostart" => {
+            // A Flatpak can't look at the login apps, so it keeps a note.
+            let on = why.is_empty() && v.b("autostart")
+            if !why.is_empty() || !(if on { make_folder(folder_of(autostart_file())) && write_private(autostart_file(), []) } else { !autostart() || delete_file(autostart_file()) }) {
+                e.error("Couldn’t update your login apps.")
+            }
+            e.touch("chat.autostart")
+        }
+        "bound" => if !why.is_empty() { e.no_shortcuts() }
+        _ => {}
+    }
+}
+pub const UNKNOWN_PLACE: str = "Couldn’t find your location. Paste coordinates instead."
+
+test "dialog filters and colours" {
+    assert filters_of("Images (*.jpg *.P1);;All files (*)").raw() == "[[\"Images\",[[0,\"*.[jJ][pP][gG]\"],[0,\"*.[pP]1\"]]],[\"All files\",[[0,\"*\"]]]]"
+    assert hex_color("rgb(12,77,255)\n") == "#0c4dff" && hex_color("#0C4DFF\n") == "#0c4dff" && hex_color("") == ""
+}

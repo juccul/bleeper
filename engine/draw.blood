@@ -1,0 +1,298 @@
+namespace engine
+
+// Pictures, drawn with cairo. Every surface holds premultiplied BGRA.
+
+extern service Cairo {
+    fn create(format: i32, w: i32, h: i32) -> u64 = "cairo_image_surface_create"
+    fn status(surface: u64) -> i32 = "cairo_surface_status"
+    fn data(surface: u64) -> u64 = "cairo_image_surface_get_data"
+    fn stride(surface: u64) -> i32 = "cairo_image_surface_get_stride"
+    fn touch(surface: u64) = "cairo_surface_mark_dirty"
+    fn flush(surface: u64) = "cairo_surface_flush"
+    fn drop_surface(surface: u64) = "cairo_surface_destroy"
+    fn save_png(surface: u64, @ptr path: [u8]) -> i32 = "cairo_surface_write_to_png"
+    fn begin(surface: u64) -> u64 = "cairo_create"
+    fn end(cr: u64) = "cairo_destroy"
+    fn scale(cr: u64, x: f64, y: f64) = "cairo_scale"
+    fn translate(cr: u64, x: f64, y: f64) = "cairo_translate"
+    fn rotate(cr: u64, angle: f64) = "cairo_rotate"
+    fn colour(cr: u64, r: f64, g: f64, b: f64, a: f64) = "cairo_set_source_rgba"
+    fn source(cr: u64, surface: u64, x: f64, y: f64) = "cairo_set_source_surface"
+    fn pattern(cr: u64) -> u64 = "cairo_get_source"
+    fn filter(pattern: u64, kind: i32) = "cairo_pattern_set_filter"
+    fn extend(pattern: u64, kind: i32) = "cairo_pattern_set_extend"
+    fn paint(cr: u64) = "cairo_paint"
+    fn fill(cr: u64) = "cairo_fill"
+    fn operator(cr: u64, kind: i32) = "cairo_set_operator"
+    fn clip(cr: u64) = "cairo_clip"
+    fn arc(cr: u64, x: f64, y: f64, r: f64, from: f64, to: f64) = "cairo_arc"
+    fn close(cr: u64) = "cairo_close_path"
+    fn rectangle(cr: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn move_to(cr: u64, x: f64, y: f64) = "cairo_move_to"
+    fn line_to(cr: u64, x: f64, y: f64) = "cairo_line_to"
+    fn line_width(cr: u64, w: f64) = "cairo_set_line_width"
+    fn line_cap(cr: u64, kind: i32) = "cairo_set_line_cap"
+    fn stroke(cr: u64) = "cairo_stroke"
+    fn stroke_keep(cr: u64) = "cairo_stroke_preserve"
+    fn fill_keep(cr: u64) = "cairo_fill_preserve"
+    fn layout(cr: u64) -> u64 = "pango_cairo_create_layout"
+    fn font(@ptr name: [u8]) -> u64 = "pango_font_description_from_string"
+    fn font_size(font: u64, size: f64) = "pango_font_description_set_absolute_size"
+    fn drop_font(font: u64) = "pango_font_description_free"
+    fn layout_font(layout: u64, font: u64) = "pango_layout_set_font_description"
+    fn layout_text(layout: u64, @ptr text: [u8], len: i32) = "pango_layout_set_text"
+    fn layout_size(layout: u64, @ptr mut ink: [i32], @ptr mut logical: [i32]) = "pango_layout_get_pixel_extents"
+    fn show(cr: u64, layout: u64) = "pango_cairo_show_layout"
+    fn unref(object: u64) = "g_object_unref"
+    fn svg_open(data: [u8], error: u64) -> u64 = "rsvg_handle_new_from_data"
+    fn svg_size(svg: u64, @ptr mut w: [f64], @ptr mut h: [f64]) -> i32 = "rsvg_handle_get_intrinsic_size_in_pixels"
+    fn svg_draw(svg: u64, cr: u64, @ptr area: [f64], error: u64) -> i32 = "rsvg_handle_render_document"
+    fn put(to: u64, from: [u8]) -> u64 = "memcpy"
+    fn take(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn qr_bytes(size: i32, @ptr data: [u8], version: i32, level: i32) -> u64 = "QRcode_encodeData"
+    fn qr_drop(code: u64) = "QRcode_free"
+}
+pub bundle Draw = { std.sys.Host, Sys, Enchant, lean.Mem, Cairo }
+
+/// A picture in memory; 0 when there is none.
+@derive(Copy)
+pub struct Pic { at: u64 = 0, w: i64 = 0, h: i64 = 0 }
+pub fn Pic.ok(p: Pic) -> bool { p.at != 0 }
+pub fn blank(w: i64, h: i64) -> Pic needs { Draw } {
+    if w < 1 || h < 1 || w > 32000 || h > 32000 { return Pic {} }
+    let at = Cairo.create(0, w.to_i32(), h.to_i32())
+    if Cairo.status(at) != 0 { Cairo.drop_surface(at); return Pic {} }
+    Pic { at, w, h }
+}
+pub fn Pic.free(p: Pic) needs { Draw } { if p.at != 0 { Cairo.drop_surface(p.at) } }
+
+/// Takes over straight RGBA pixels.
+pub fn from_rgba(w: i64, h: i64, pixels: [u8]) -> Pic needs { Draw } {
+    let p = blank(w, h)
+    if !p.ok() { return p }
+    let n = (w * h * 4).to_u64()
+    if pixels.len() < n { p.free(); return Pic {} }
+    let out = std.bytes.Bytes.zeroed(n)
+    let o = out.slice_mut(0, n)
+    let i: u64 = 0
+    while i < n {
+        let a = pixels[i + 3].to_u32()
+        if a == 255 { o[i] = pixels[i + 2]; o[i + 1] = pixels[i + 1]; o[i + 2] = pixels[i]; o[i + 3] = 255 }
+        else if a > 0 {
+            o[i] = ((pixels[i + 2].to_u32() * a + 127) / 255).to_u8()
+            o[i + 1] = ((pixels[i + 1].to_u32() * a + 127) / 255).to_u8()
+            o[i + 2] = ((pixels[i].to_u32() * a + 127) / 255).to_u8()
+            o[i + 3] = a.to_u8()
+        }
+        i += 4
+    }
+    // A row of 32-bit pixels has no padding.
+    Cairo.flush(p.at)
+    Cairo.put(Cairo.data(p.at), out.view_of())
+    Cairo.touch(p.at)
+    p
+}
+/// The straight RGBA pixels the interface expects.
+pub fn Pic.rgba(p: Pic) -> std.bytes.Bytes needs { Draw } {
+    let n = (p.w * p.h * 4).to_u64()
+    let out = std.bytes.Bytes.zeroed(n)
+    Cairo.flush(p.at)
+    Cairo.take(mut out.slice_mut(0, n), Cairo.data(p.at), n)
+    let o = out.slice_mut(0, n)
+    let i: u64 = 0
+    while i < n {
+        let a = o[i + 3].to_u32()
+        let b = o[i]
+        if a == 255 { o[i] = o[i + 2]; o[i + 2] = b }
+        else if a > 0 {
+            o[i] = min((o[i + 2].to_u32() * 255 + a / 2) / a, 255).to_u8()
+            o[i + 1] = min((o[i + 1].to_u32() * 255 + a / 2) / a, 255).to_u8()
+            o[i + 2] = min((b.to_u32() * 255 + a / 2) / a, 255).to_u8()
+        }
+        i += 4
+    }
+    out
+}
+priv fn rounded(cr: u64, x: f64, y: f64, w: f64, h: f64, r: f64) needs { Draw } {
+    let q = 1.5707963267948966
+    Cairo.arc(cr, x + w - r, y + r, r, -q, 0.0)
+    Cairo.arc(cr, x + w - r, y + h - r, r, 0.0, q)
+    Cairo.arc(cr, x + r, y + h - r, r, q, q * 2.0)
+    Cairo.arc(cr, x + r, y + r, r, q * 2.0, q * 3.0)
+    Cairo.close(cr)
+}
+/// Part of a picture at another size, with round corners when asked for.
+/// Gives the original back to the system.
+pub fn Pic.placed(p: Pic, x: f64, y: f64, w: f64, h: f64, tw: i64, th: i64, radius: f64 = 0.0, sharp: bool = false) -> Pic needs { Draw } {
+    if x == 0.0 && y == 0.0 && w == p.w.to_f64() && h == p.h.to_f64() && tw == p.w && th == p.h && radius <= 0.0 { return p }
+    let out = blank(tw, th)
+    if out.ok() {
+        let cr = Cairo.begin(out.at)
+        if radius > 0.0 { rounded(cr, 0.0, 0.0, tw.to_f64(), th.to_f64(), min(radius, min(tw, th).to_f64() / 2.0)); Cairo.clip(cr) }
+        Cairo.scale(cr, tw.to_f64() / w, th.to_f64() / h)
+        Cairo.source(cr, p.at, -x, -y)
+        let pattern = Cairo.pattern(cr)
+        Cairo.filter(pattern, if sharp { 3 } else { 1 })
+        Cairo.extend(pattern, 3)
+        Cairo.paint(cr)
+        Cairo.end(cr)
+    }
+    p.free()
+    out
+}
+/// The size a picture gets in a box.
+pub fn fitting(w: i64, h: i64, bw: i64, bh: i64, cover: bool, grow: bool) -> (i64, i64) {
+    if cover { return (bw, bh) }
+    let r = min(bw.to_f64() / w.to_f64(), bh.to_f64() / h.to_f64())
+    if r >= 1.0 && !grow { return (w, h) }
+    (max(std.f64.round(w.to_f64() * r).to_i64(), 1), max(std.f64.round(h.to_f64() * r).to_i64(), 1))
+}
+pub fn Pic.fit(p: Pic, bw: i64, bh: i64, cover: bool, radius: f64) -> Pic needs { Draw } {
+    if !p.ok() { return p }
+    let (tw, th) = fitting(p.w, p.h, bw, bh, cover, false)
+    let r = min(p.w.to_f64() / tw.to_f64(), p.h.to_f64() / th.to_f64())
+    let w = if cover { tw.to_f64() * r } else { p.w.to_f64() }
+    let h = if cover { th.to_f64() * r } else { p.h.to_f64() }
+    p.placed((p.w.to_f64() - w) / 2.0, (p.h.to_f64() - h) / 2.0, w, h, tw, th, radius)
+}
+/// Turned to the right by quarters, mirrored first when asked for.
+pub fn Pic.turned(p: Pic, degrees: i64, mirror: bool = false) -> Pic needs { Draw } {
+    let turn = ((degrees % 360) + 360) % 360
+    if !p.ok() || turn == 0 && !mirror { return p }
+    let side = turn % 180 != 0
+    let out = if side { blank(p.h, p.w) } else { blank(p.w, p.h) }
+    if out.ok() {
+        let cr = Cairo.begin(out.at)
+        Cairo.translate(cr, out.w.to_f64() / 2.0, out.h.to_f64() / 2.0)
+        Cairo.rotate(cr, turn.to_f64() * 0.017453292519943295)
+        if mirror { Cairo.scale(cr, -1.0, 1.0) }
+        Cairo.source(cr, p.at, -p.w.to_f64() / 2.0, -p.h.to_f64() / 2.0)
+        Cairo.filter(Cairo.pattern(cr), 3)
+        Cairo.paint(cr)
+        Cairo.end(cr)
+    }
+    p.free()
+    out
+}
+/// Upright, for a photo whose camera was held as `way` says.
+pub fn Pic.upright(p: Pic, way: i64) -> Pic needs { Draw } {
+    match way {
+        2 => p.turned(0, true)
+        3 => p.turned(180)
+        4 => p.turned(180, true)
+        5 => p.turned(270, true)
+        6 => p.turned(90)
+        7 => p.turned(90, true)
+        8 => p.turned(270)
+        _ => p
+    }
+}
+pub fn Pic.save(p: Pic, path: str) -> bool needs { Draw } {
+    if !p.ok() { return false }
+    let name = cstr(path)
+    Cairo.save_png(p.at, name.view_of()) == 0 && Sys.chmod(name.view_of(), 0o600) == 0
+}
+
+/// Draws an SVG in a box.
+pub fn from_svg(data: [u8], bw: i64, bh: i64, cover: bool) -> Pic needs { Draw } {
+    let svg = Cairo.svg_open(data, 0)
+    if svg == 0 { return Pic {} }
+    let w: Vec<f64> = [0.0]
+    let h: Vec<f64> = [0.0]
+    let known = Cairo.svg_size(svg, mut w.slice_mut(0, 1), mut h.slice_mut(0, 1)) != 0 && w[0] >= 0.5 && h[0] >= 0.5
+    let (iw, ih) = if known { (w[0], h[0]) } else { (bw.to_f64(), bh.to_f64()) }
+    let r = if cover { max(bw.to_f64() / iw, bh.to_f64() / ih) } else { min(bw.to_f64() / iw, bh.to_f64() / ih) }
+    let out = blank(if cover { bw } else { max(std.f64.round(iw * r).to_i64(), 1) }, if cover { bh } else { max(std.f64.round(ih * r).to_i64(), 1) })
+    if out.ok() {
+        let cr = Cairo.begin(out.at)
+        let area: Vec<f64> = [(out.w.to_f64() - iw * r) / 2.0, (out.h.to_f64() - ih * r) / 2.0, iw * r, ih * r]
+        Cairo.svg_draw(svg, cr, area.view_of(), 0)
+        Cairo.end(cr)
+    }
+    Cairo.unref(svg)
+    out
+}
+/// A colour emoji, centred in a square.
+pub fn from_emoji(text: str, side: i64) -> Pic needs { Draw } {
+    let out = blank(side, side)
+    if !out.ok() { return out }
+    let s = side.to_f64()
+    let cr = Cairo.begin(out.at)
+    let layout = Cairo.layout(cr)
+    let name = cstr(if std.os.target() is .Windows { "Segoe UI Emoji" } else { "Noto Color Emoji" })
+    let font = Cairo.font(name.view_of())
+    Cairo.font_size(font, max(8.0, std.f64.round(s * 0.84)) * 1024.0)
+    Cairo.layout_font(layout, font)
+    let bytes = std.bytes.of_str(text)
+    Cairo.layout_text(layout, bytes.view_of(), bytes.len().to_i32())
+    let ink: Vec<i32> = [0, 0, 0, 0]
+    let logical: Vec<i32> = [0, 0, 0, 0]
+    Cairo.layout_size(layout, mut ink.slice_mut(0, 4), mut logical.slice_mut(0, 4))
+    if ink[2] > 0 && ink[3] > 0 {
+        let wide = max(1.0, max(ink[2], ink[3]).to_f64() / s)
+        Cairo.translate(cr, s / 2.0, s / 2.0)
+        Cairo.scale(cr, 1.0 / wide, 1.0 / wide)
+        Cairo.colour(cr, 0.0, 0.0, 0.0, 1.0)
+        Cairo.move_to(cr, -(ink[0].to_f64() + ink[2].to_f64() / 2.0), -(ink[1].to_f64() + ink[3].to_f64() / 2.0))
+        Cairo.show(cr, layout)
+    }
+    Cairo.drop_font(font)
+    Cairo.unref(layout)
+    Cairo.end(cr)
+    out
+}
+/// A QR code of text or bytes, black on white with its quiet edge.
+pub fn from_qr(data: [u8], box: i64) -> Pic needs { Draw } {
+    let code = Cairo.qr_bytes(data.len().to_i32(), data, 0, 0)
+    if code == 0 { return Pic {} }
+    // struct { int version; int width; unsigned char *data; }
+    let head = std.bytes.Bytes.zeroed(16)
+    Cairo.take(mut head.slice_mut(0, 16), code, 16)
+    let w = le(head.view_of(), 4, 4)
+    let modules = std.bytes.Bytes.zeroed((w * w).to_u64())
+    Cairo.take(mut modules.slice_mut(0, (w * w).to_u64()), le(head.view_of(), 8, 8).to_u64(), (w * w).to_u64())
+    Cairo.qr_drop(code)
+    let edge = w + 8
+    let each = max(box / edge, 1)
+    let out = blank(edge * each, edge * each)
+    if !out.ok() { return out }
+    let cr = Cairo.begin(out.at)
+    Cairo.colour(cr, 1.0, 1.0, 1.0, 1.0)
+    Cairo.paint(cr)
+    Cairo.colour(cr, 0.0, 0.0, 0.0, 1.0)
+    for y in 0..w {
+        for x in 0..w {
+            if modules.view_of()[(y * w + x).to_u64()] & 1 == 1 {
+                Cairo.rectangle(cr, ((x + 4) * each).to_f64(), ((y + 4) * each).to_f64(), each.to_f64(), each.to_f64())
+            }
+        }
+    }
+    Cairo.fill(cr)
+    Cairo.end(cr)
+    out
+}
+pub fn le(b: [u8], at: u64, n: u64) -> i64 { let v: i64 = 0; for i in 0..n { v = v * 256 + b[at + n - 1 - i].to_i64() }; v }
+
+/// The cover of a notebook.
+pub fn notebook_cover(color: str) -> Pic needs { Draw } {
+    if color.len() != 7 || !color.starts_with("#") { return Pic {} }
+    let out = blank(512, 512)
+    if !out.ok() { return out }
+    let part: Vec<f64> = [hex_byte(color, 1), hex_byte(color, 3), hex_byte(color, 5)]
+    let cr = Cairo.begin(out.at)
+    Cairo.colour(cr, part[0], part[1], part[2], 1.0)
+    Cairo.paint(cr)
+    rounded(cr, 151.0, 115.0, 221.0, 282.0, 29.0)
+    Cairo.colour(cr, min(part[0] * 1.11, 1.0), min(part[1] * 1.11, 1.0), min(part[2] * 1.11, 1.0), 1.0)
+    Cairo.fill_keep(cr)
+    Cairo.colour(cr, part[0] / 1.85, part[1] / 1.85, part[2] / 1.85, 1.0)
+    Cairo.line_width(cr, 15.0)
+    Cairo.line_cap(cr, 1)
+    Cairo.stroke(cr)
+    let lines: Vec<(f64, f64, f64)> = [(130.0, 170.0, 175.0), (130.0, 228.0, 175.0), (130.0, 286.0, 175.0), (130.0, 344.0, 175.0), (232.0, 193.0, 318.0),
+        (232.0, 239.0, 288.0)]
+    for (x, y, to) in lines { Cairo.move_to(cr, x, y); Cairo.line_to(cr, to, y); Cairo.stroke(cr) }
+    Cairo.end(cr)
+    out
+}
+priv fn hex_byte(s: str, at: u64) -> f64 { (nibble(s.byte(at)).to_i64() * 16 + nibble(s.byte(at + 1)).to_i64()).to_f64() / 255.0 }

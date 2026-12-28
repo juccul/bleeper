@@ -1,0 +1,414 @@
+namespace bleeper
+
+// All photos, videos, links and documents of the account in one window.
+// Its form is `album`: tab, by, order, picking, finding and how many rows to ask for.
+
+/// One line of the list: a heading (`from` to `to` are its items), a row of tiles, or one item.
+pub struct AlbumLine { head: str = "", span: str = "", from: u64 = 0, to: u64 = 0 }
+pub struct Album { items: Vec<J> = [], lines: Vec<AlbumLine> = [], tall: Vec<f32> = [], made: str = "", more: bool = false, picks: Vec<str> = [] }
+priv const ALBUM_PAGE: i64 = 150
+priv const STRIP_H: f32 = 60.0
+
+priv fn album_tab(s: State) -> str { or(s.var("album:tab"), "media") }
+priv fn album_most(s: State) -> i64 { max(ALBUM_PAGE, s.num("album:n")) }
+priv fn album_args(s: State) -> str {
+    let kind = match album_tab(s) { "links" => "links", "docs" => "file", _ => "media" }
+    let by = s.var("album:by")
+    "${q(s.edit("album:query").trim())},{\"kind\":${q(kind)},\"mine\":${by == "me"},\"others\":${by == "others"},\"oldest\":${s.on("album:oldest")}},${album_most(s)}"
+}
+priv fn album_cols(s: State) -> u64 { max(3, ((s.shape("album").w - 24.0) / 160.0).to_u64()) }
+priv fn album_side(s: State) -> f32 { std.f32.floor((s.shape("album").w - 24.0) / album_cols(s).to_f32()) }
+priv fn album_key(m: J) -> str { "${m.s("room")} ${m.s("id")}${if m.has("href") { " ${m.i("nth")}" } else { "" }}" }
+/// The heading an item's day falls under.
+priv fn album_day(c: Clock, ms: i64) -> str {
+    let n = c.days(ms)
+    let now = date_of(c.now, c.at(c.now))
+    let d = date_of(ms, c.at(ms))
+    // Weeks begin on Monday.
+    let monday = floor_mod(now.week + 6, 7)
+    if n <= 0 { return "Today" }
+    if n == 1 { return "Yesterday" }
+    if n <= monday { return "This week" }
+    if n <= monday + 7 { return "Last week" }
+    if d.y == now.y { c.month(d.m) } else { c.month_year(d.y, d.m) }
+}
+priv fn full_date(c: Clock, ms: i64) -> str { let d = date_of(ms, c.at(ms)); c.date(d.y, d.m, d.d) }
+priv fn album_lines(items: Vec<J>, c: Clock, cols: u64) -> Vec<AlbumLine> {
+    let out: Vec<AlbumLine> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let head = album_day(c, items[i].i("time"))
+        let end = i + 1
+        while end < items.len() && album_day(c, items[end].i("time")) == head { end += 1 }
+        let a = items[i].i("time")
+        let b = items[end - 1].i("time")
+        let one = full_date(c, min(a, b))
+        let two = full_date(c, max(a, b))
+        out.push(AlbumLine { head, span: if one == two { one } else { "$one – $two" }, from: i, to: end })
+        while i < end { let to = min(end, i + cols); out.push(AlbumLine { from: i, to }); i = to }
+    }
+    out
+}
+/// Every address in a message is an item of its own.
+priv fn album_links(list: Vec<J>) -> Vec<J> {
+    let out: Vec<J> = []
+    for m in list {
+        let rest = m.s("body")
+        let n = 0i64
+        loop {
+            let url = first_url(rest)
+            if url.is_empty() { break }
+            out.push(joined(m, "\"href\":${q(url)},\"nth\":$n"))
+            n += 1
+            match spot(rest, url) { .Some(at) => { rest = rest[at + url.len()..rest.len()].clone() }, .None => break }
+        }
+    }
+    out
+}
+/// Takes over the answer to what the window asks for, once per answer.
+priv fn album_sync(mut s: State) {
+    if !s.on("album") { return }
+    let args = album_args(s)
+    let made = ""
+    let raw = J {}
+    if s.answers.get_view("album $args") is .Some(a) {
+        if a.wait { return }
+        made = "$args ${a.at} ${a.rev} ${album_cols(s)} ${album_side(s)} ${s.clock().days(0)}"
+        if made == s.album.made { return }
+        raw = a.value.clone()
+    } else { return }
+    let tab = album_tab(s)
+    let list = raw.items()
+    s.album.more = list.len().to_i64() >= album_most(s)
+    s.album.items = if tab == "links" { album_links(list) } else { list }
+    s.album.lines = album_lines(s.album.items, s.clock(), if tab == "media" { album_cols(s) } else { 1 })
+    let side = album_side(s)
+    s.album.tall = [if !l.head.is_empty() { 46.0f32 } else if tab == "media" { side } else { 60.0f32 } for l in s.album.lines]
+    s.album.made = made
+    s.set("album:ready", "1")
+}
+priv fn album_reset(mut s: State) {
+    s.album = Album {}
+    s.set("album:n", "")
+    s.set("album:ready", "")
+    to_top(mut s, "album")
+}
+priv fn album_picked(s: State) -> Vec<J> { [m.clone() for m in s.album.items if s.album.picks.contains(album_key(m))] }
+priv fn album_can_delete(s: State, m: J) -> bool { m.b("mine") && !m.s("id").starts_with("~") && available(s, room_of(s, m.s("room")).to_owned(), m, "delete") }
+/// Unsends what can be unsent and says how many could not.
+priv fn album_delete(mut s: State, list: Vec<J>) {
+    let ids: Vec<str> = []
+    let all: Vec<Msg> = []
+    let skipped = 0i64
+    for m in list {
+        if !album_can_delete(s, m) { skipped += 1; continue }
+        let id = "${m.s("room")} ${m.s("id")}"
+        if ids.contains(id) { continue }
+        ids.push(id)
+        all.push(push("delete", m.s("room"), m.s("id")))
+    }
+    if all.is_empty() { toast(mut s, "You can’t delete these messages"); return }
+    let n = all.len()
+    all.push(act("albumGone", "$skipped"))
+    confirm(mut s, if n == 1 { "Delete message" } else { "Delete messages" },
+        if n == 1 { "Delete this message?" } else { "Delete $n messages?" }, "Delete",
+        .Many { list: all }, true)
+}
+priv fn album_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "album" => { if !s.on("album") { form_clear(mut s, "album"); put(mut s, "album:query", ""); album_reset(mut s); s.set("album", "1") } }
+        "albumTab" => if album_tab(s) != a { s.set("album:tab", a); album_reset(mut s) }
+        "albumBy" => if s.var("album:by") != a { s.set("album:by", a); album_reset(mut s) }
+        "albumOrder" => if s.var("album:oldest") != a { s.set("album:oldest", a); album_reset(mut s) }
+        "albumPick" => { s.set("album:picking", if s.on("album:picking") { "" } else { "1" }); s.album.picks.clear() }
+        "albumFind" => {
+            if s.on("album:finding") {
+                s.set("album:finding", "")
+                if !s.edit("album:query").is_empty() { put(mut s, "album:query", ""); album_reset(mut s) }
+                s.want_focus = "root:album"
+            } else {
+                s.set("album:finding", "1")
+                s.want_focus = "album:query"
+            }
+        }
+        "albumFlip" => {
+            s.set("album:picking", "1")
+            if s.album.picks.contains(a) { s.album.picks = [k.clone() for k in s.album.picks if k != a] } else { s.album.picks.push(a.clone()) }
+        }
+        "albumAll" => s.album.picks = [album_key(m) for m in s.album.items]
+        "albumOpen" => {
+            let at = (number(a)).to_u64()
+            if at >= s.album.items.len() { return true }
+            let m = s.album.items[at].clone()
+            if m.has("href") { s.link.tell("chat", "openLink", q(m.s("href"))) }
+            else if album_tab(s) == "docs" && !is_pdf(m) { save_media(mut s, m.s("room"), m.s("id")) }
+            else { perform(mut s, "gallery", "${m.s("room")} ${m.s("id")}", "album") }
+        }
+        "albumSave" => { for m in album_picked(s) { if !m.s("src").is_empty() { save_media(mut s, m.s("room"), m.s("id")) } } }
+        "albumDelete" => { let list = album_picked(s); album_delete(mut s, list) }
+        "albumDeleteOne" => { let list: Vec<J> = [json(a)]; album_delete(mut s, list) }
+        "albumGone" => {
+            s.album.picks.clear(); s.set("album:picking", "")
+            if s.on("gallery") && s.var("gal:k") == "album" { gal_close(mut s) }
+            let n = number(a)
+            if n > 0 { toast(mut s, if n == 1 { "Skipped 1 item that can’t be deleted" } else { "Skipped $n items that can’t be deleted" }) }
+        }
+        _ => return false
+    }
+    let _ = b
+    true
+}
+priv fn album_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    match op {
+        "albumFilter" => {
+            let by = s.var("album:by")
+            let old = s.on("album:oldest")
+            show_menu(mut s, [heading("Sent By"), option("All", by.is_empty(), act("albumBy", "")), option("You", by == "me", act("albumBy", "me")),
+                option("Others", by == "others", act("albumBy", "others")), line(), heading("Sort by"), option("Newest", !old, act("albumOrder", "")),
+                option("Oldest", old, act("albumOrder", "1"))], x + w - 170.0, y + h + 3.0, 170.0, y)
+        }
+        "albumItem" => {
+            let m = json(a)
+            let at = "${m.s("room")} ${m.s("id")}"
+            let list: Vec<Entry> = [item("Go to Message", act("open", m.s("room"), m.s("id")), "", "message-square"), line()]
+            if !m.s("src").is_empty() { list.push(item("Download", act("saveMedia", at), "", "download")) }
+            if among(m.s("kind"), "image sticker") { list.push(item("Copy Image", tell("copyImage", "${q(m.s("room"))},${q(m.s("id"))}"), "", "copy")) }
+            if m.has("href") { list.push(item("Copy Link", act("copy", m.s("href")), "", "link")) }
+            if album_can_delete(s, m) { list.push(item("Delete…", act("albumDeleteOne", m.raw), "", "trash", true)) }
+            show_menu(mut s, move list, x, y + h, 200.0, y)
+        }
+        _ => return false
+    }
+    true
+}
+/// Leaves the innermost mode. False when the window itself should close.
+priv fn album_back(mut s: State) -> bool needs { Wire } {
+    if s.here != "album" { return false }
+    if s.on("album:picking") { return album_act(mut s, "albumPick", "", "") }
+    if s.on("album:finding") {
+        if s.edit("album:query").is_empty() { return album_act(mut s, "albumFind", "", "") }
+        put(mut s, "album:query", "")
+        album_reset(mut s)
+        return true
+    }
+    false
+}
+priv fn check_mark(mut v: ui.View<Msg>, l: Look, key: str, on: bool) {
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(if on { l.blue } else { hex(0, 0.28) }), border_w: 1.5, border: .Some(WHITE) })
+    v.row(key, ui.Box { style: st, ..centred(20.0, 20.0) }) { mut v => if on { glyph(mut v, "g", "check", 13.0, WHITE) } }
+}
+priv fn album_sender(s: State, m: J) -> str {
+    let r = room_of(s, m.s("room"))
+    let who = if m.b("mine") { s.t("You") } else { m.s("name") }
+    if r.b("group") || m.b("mine") { "$who · ${r.s("title")}" } else { who }
+}
+priv fn album_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let w = p.w
+    let tab = album_tab(s)
+    let picking = s.on("album:picking")
+    let finding = s.on("album:finding")
+    ask_later(s, mut p, "album", album_args(s))
+    window(s, mut v, mut p, l.paper) { mut v, mut p =>
+        v.col("c", ui.Box { h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(52.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                tabs(s, mut v, mut p, "tabs", [("media", "Media"), ("links", "Links"), ("docs", "Docs")], tab, 84.0, .Hug) { id => act("albumTab", id) }
+                v.space()
+                icon_button(s, mut v, mut p, "pick", "circle-check", IconLook { hint: "Select", on: picking, fill: CLEAR }, act("albumPick"))
+                menu_button(s, mut v, mut p, "filter", "list-filter",
+                    IconLook { hint: "Filter", ink: if s.on("album:by") || s.on("album:oldest") { l.blue } else { l.ink } }, "albumFilter")
+                icon_button(s, mut v, mut p, "find", "search", IconLook { hint: "Search", on: finding }, act("albumFind"))
+            }
+            let h = p.h - 52.0
+            if finding {
+                h -= 46.0
+                v.row("find", ui.Box { h: .Fixed(46.0), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+                    input(s, mut v, mut p, "album:query", FieldBox { w: w - 24.0, glyph: "search", clear: true, round: 10.0, hint: "Search by caption" })
+                }
+            }
+            if picking { h -= 52.0 }
+            if s.album.items.is_empty() {
+                v.col("none", ui.Box { h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+                    if s.on("album:ready") {
+                        say(s, mut v, mut p, "t", "Nothing here", 14.0, MEDIUM, l.hint)
+                    } else {
+                        spinner(s, mut v, mut p, "s", 24.0, l.hint)
+                    }
+                }
+            } else {
+                let side = album_side(s)
+                let cols = album_cols(s).to_f32()
+                v.col("rows", ui.Box { h: .Fixed(h), pad: ui.Insets { left: 12.0 } }) { mut v =>
+                    vlist(s, mut v, mut p, "album", w - 14.0, h, s.album.tall) { mut v, mut p, i =>
+                        let e = s.album.lines[i]
+                        if i + 6 >= s.album.lines.len() && s.album.more { p.album_end = true }
+                        if !e.head.is_empty() {
+                            v.row("h", ui.Box { h: .Fixed(46.0), align: .End, gap: 8.0, pad: ui.Insets { left: 3.0, bottom: 9.0 } }) { mut v =>
+                                say(s, mut v, mut p, "a", e.head, 15.0, SEMIBOLD, l.ink)
+                                say(s, mut v, mut p, "b", e.span, 12.0, REGULAR, l.hint)
+                            }
+                        } else if tab == "media" {
+                            v.row("r", ui.Box { h: .Fixed(side) }) { mut v =>
+                                for k in e.from..e.to {
+                                    v.col_ix(k, fixed(side, side)) { mut v => album_tile(s, mut v, mut p, s.album.items[k], k, side - 4.0, picking) }
+                                }
+                            }
+                        } else { album_row(s, mut v, mut p, s.album.items[e.from], e.from, cols * side - 6.0, picking) }
+                    }
+                }
+            }
+            if picking { album_bar(s, mut v, mut p, w) }
+        }
+        viewer(s, mut v, mut p)
+        picker(s, mut v, mut p)
+    }
+}
+/// Holding Ctrl or picking already chooses an item; otherwise it opens.
+priv fn album_hit(mut v: ui.View<Msg>, roll: str, m: J, at: u64, picking: bool) {
+    let key = album_key(m)
+    let raw = m.raw.clone()
+    v.on_input() { move e => match e.kind {
+        .Down { button, .. } => if button is .Right { .Send(at_pointer("albumItem", raw, e)) }
+            else if !(button is .Left) { .Pass } else if picking || e.mods.cmd { .Send(act("albumFlip", key)) } else { .Send(act("albumOpen", "$at")) }
+        _ => rolled(roll, e.kind)
+    } }
+}
+priv fn album_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, m: J, at: u64, side: f32, picking: bool) {
+    let on = s.album.picks.contains(album_key(m))
+    let node = v.scope_id().child("tile")
+    v.stack("tile", fixed(side, side)) { mut v =>
+        p.redact = s.on("redacted")
+        media_tile(s, mut v, mut p, m, side, .Tick, on)
+        p.redact = false
+        let gif = m.s("mime") == "image/gif"
+        let video = m.s("kind") == "video"
+        if gif || video && m.i("duration") > 0 {
+            let text = if gif { "GIF" } else { duration(m.i("duration")) }
+            let st = v.style(ui.Style { radius: 7.0, bg: .Some(hex(0, 0.55)) })
+            v.row("badge", ui.Box { h: .Fixed(24.0), justify: .End, pad: ui.Insets { top: 6.0, right: 6.0 } }) { mut v =>
+                v.row("b", ui.Box { w: .Hug, h: .Fixed(18.0), style: st, align: .Center, gap: 4.0, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                    say(s, mut v, mut p, "t", text, 11.0, MEDIUM, WHITE)
+                }
+            }
+        }
+        if v.hover_within(node) || picking {
+            let st = v.style(ui.Style { fade_enter: true, transition: .Curve(M_FAST),
+                gradient: .Some(ui.Gradient { from: hex(0, 0.0), to: hex(0, 0.6), vertical: true }), radius: 7.0 })
+            place(mut v, "who", 0.0, side - 38.0, side, 38.0) { mut v =>
+                v.col("c", ui.Box { h: .Fill, style: st, justify: .End, pad: ui.Insets { left: 8.0, bottom: 7.0 } }) { mut v =>
+                    say_own(s, mut v, mut p, "t", album_sender(s, m), 11.0, MEDIUM, WHITE, side - 16.0)
+                }
+            }
+        }
+        if picking { place(mut v, "check", 7.0, 7.0, 20.0, 20.0) { mut v => check_mark(mut v, p.look, "c", on) } }
+        let roll = p.roll.clone()
+        v.stack("hit", fixed(side, side)) { mut _v => {} }
+        album_hit(mut v, roll, m, at, picking)
+    }
+}
+priv fn album_row(s: State, mut v: ui.View<Msg>, mut p: Pen, m: J, at: u64, w: f32, picking: bool) {
+    let l = p.look
+    let on = s.album.picks.contains(album_key(m))
+    let link = m.has("href")
+    let card = m.get("link")
+    let mine = link && card.s("url") == m.s("href")
+    let title = if link { if mine { or(card.s("title"), host_of(m.s("href"))) } else { host_of(m.s("href")) } } else { or(m.s("fileName"), "Attachment") }
+    let kind = { let name = m.s("fileName"); match last_dot(name) { .Some(i) => upper(name[i + 1..name.len()].clone()), .None => "" } }
+    let about = if link { m.s("href") } else { joined_dots([kind, if m.i("bytes") > 0 { file_size(m.i("bytes")) } else { "" }]) }
+    let st = v.style(ui.Style { radius: 9.0, bg: .Some(if on { l.selected } else { CLEAR }), hover_bg: .Some(if on { l.selected } else { l.hover }) })
+    let roll = p.roll.clone()
+    v.stack("r", ui.Box { style: st, ..fixed(w, 58.0) }) { mut v =>
+        v.row("c", ui.Box { h: .Fill, align: .Center, gap: 11.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            let box = v.style(ui.Style { radius: 8.0, bg: .Some(l.input), clip_children: true })
+            v.stack("thumb", ui.Box { style: box, ..fixed(42.0, 42.0) }) { mut v =>
+                let image = if mine { card.s("image") } else { "" }
+                let file = if image.is_empty() { "" } else { s.files.lookup("m:$image") ?? "" }
+                if !image.is_empty() && file.is_empty() { p.wants.push(.Card { room: m.s("room"), id: m.s("id"), key: image }) }
+                let n = px(s, 42.0)
+                if !file.is_empty() && picture(s, mut p, "al|$n|$file",
+                        "\"file\":${q(file)},\"w\":$n,\"h\":$n,\"cover\":true,\"radius\":${px(s, 8.0)}") is .Some(im) {
+                    v.image("p", ui.Size { w: 42.0, h: 42.0 }, im.0)
+                }
+                else { v.row("g", amid()) { mut v => glyph(mut v, "g", if link { "link" } else { "file-text" }, 19.0, l.hint) } }
+            }
+            let side: f32 = min(210.0, w * 0.3)
+            let tw = w - 42.0 - side - 40.0 - (if picking { 31.0 } else { 0.0 })
+            v.col("t", ui.Box { w: .Fixed(tw), gap: 3.0 }) { mut v =>
+                say_own(s, mut v, mut p, "a", flat(title), 13.0, SEMIBOLD, l.ink, tw)
+                say(s, mut v, mut p, "b", about, 12.0, REGULAR, l.hint, tw)
+            }
+            v.col("m", ui.Box { w: .Fixed(side), align: .End, gap: 3.0 }) { mut v =>
+                say_own(s, mut v, mut p, "a", album_sender(s, m), 12.0, REGULAR, l.sub, side)
+                say(s, mut v, mut p, "b", s.clock().stamp(m.i("time")), 11.0, REGULAR, l.hint, side)
+            }
+            if picking { check_mark(mut v, l, "check", on) }
+        }
+        v.stack("hit", fixed(w, 58.0)) { mut _v => {} }
+        album_hit(mut v, roll, m, at, picking)
+    }
+}
+priv fn host_of(url: str) -> str {
+    let rest = match spot(url, "://") { .Some(i) => url[i + 3..url.len()].clone(), .None => url.clone() }
+    if rest.starts_with("www.") { rest = rest[4..rest.len()].clone() }
+    for (i, c) in rest.char_indices() { if c == '/' || c == '?' || c == '#' { return rest[0..i].clone() } }
+    rest
+}
+priv fn last_dot(t: str) -> Option<u64> { let out: Option<u64> = .None; for (i, c) in t.char_indices() { if c == '.' { out = .Some(i) } }; out }
+/// What is chosen, how much it weighs, and what can be done with it.
+priv fn album_bar(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let bytes = 0i64
+    let files = false
+    for m in album_picked(s) { if !m.s("src").is_empty() { files = true; bytes += m.i("bytes") } }
+    let n = s.album.picks.len()
+    v.row("bar", ui.Box { h: .Fixed(52.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(l.slot) }) }) { mut v =>
+        say(s, mut v, mut p, "n", if bytes > 0 { "$n selected (${file_size(bytes)})" } else { "$n selected" }, 13.0, SEMIBOLD, l.ink, w - 360.0)
+        v.space()
+        button(s, mut v, mut p, "d", "Delete", ButtonLook { kind: .Danger, off: n == 0 }, act("albumDelete"))
+        button(s, mut v, mut p, "s", "Save", ButtonLook { off: !files }, act("albumSave"))
+        button(s, mut v, mut p, "a", "Select all", ButtonLook {}, act("albumAll"))
+        button(s, mut v, mut p, "c", "Cancel", ButtonLook {}, act("albumPick"))
+    }
+}
+/// The neighbours of what is open, along the bottom of the viewer.
+priv fn film_strip(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let now = gal_msg(s)
+    let at: u64 = 0
+    for i in 0..s.album.items.len() { if s.album.items[i].s("id") == now.s("id") && s.album.items[i].s("room") == now.s("room") { at = i; break } }
+    let step: f32 = 48.0
+    let x = v.spring("strip", at.to_f32() * step, T_VIEW)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("strip", ui.Box { style: clip, ..fixed(w, STRIP_H) }) { mut v =>
+        let first = max(0.0, (x - w / 2.0) / step - 1.0).to_u64()
+        let end = min(s.album.items.len(), ((x + w / 2.0) / step + 2.0).to_u64())
+        if end + 8 >= s.album.items.len() && s.album.more { p.album_end = true }
+        for i in first..end {
+            let left = w / 2.0 - 22.0 + i.to_f32() * step - x
+            v.stack_ix(i, ui.Box { pad: ui.Insets { left: max(0.0, left), top: 8.0 } }) { mut v =>
+                if left >= 0.0 {
+                    v.stack("t", fixed(44.0, 44.0)) { mut v => media_tile(s, mut v, mut p, s.album.items[i], 44.0, act("albumOpen", "$i"), i == at) }
+                }
+            }
+        }
+    }
+}
+
+test "the album groups what was shared by day, week and month" {
+    // Wednesday, 16 December 2026, noon UTC.
+    let c = Clock { now: 1797422400000 }
+    let day: i64 = 86400000
+    assert album_day(c, c.now) == "Today"
+    assert album_day(c, c.now - day) == "Yesterday"
+    assert album_day(c, c.now - 2 * day) == "This week"
+    assert album_day(c, c.now - 3 * day) == "Last week"
+    assert album_day(c, c.now - 9 * day) == "Last week"
+    assert album_day(c, c.now - 10 * day) == "December"
+    assert album_day(c, c.now - 40 * day) == "November"
+    assert album_day(c, c.now - 400 * day) == "November 2025"
+    let items: Vec<J> = [json("{\"time\":${c.now - i * 3600000}}") for i in 0..20i64]
+    let lines = album_lines(items, c, 4)
+    assert lines.len() == 2 + 4 + 2
+    assert lines[0].to == 13 && lines[4].to == 13 && lines[5].head == "Yesterday" && lines[7].to == 20
+    let links = album_links([json("{\"id\":\"a\",\"body\":\"see https://a.test/x and http://b.test\"}")])
+    assert links.len() == 2 && links[1].s("href") == "http://b.test" && host_of("https://www.a.test/x") == "a.test"
+}

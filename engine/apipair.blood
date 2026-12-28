@@ -1,0 +1,315 @@
+namespace engine
+
+// The API's contacts, new chats and network sign-ins.
+
+pub fn Eng.api_contacts(mut e: Eng, r: V) needs { All } {
+    let p = r.get("params")
+    let a = e.account(p.s("accountID"))
+    if a.is_empty() { e.api_fail(r, 404, "Account not found."); return }
+    let search = r.s("op") == "searchContacts"
+    e.query_contacts(a, p.s("query").trim(), search, search, job("api.people").kv("r", r.clone()))
+}
+pub fn Eng.api_people(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let r = j.get("r")
+    if !e.api_current(r) { return }
+    let p = r.get("params")
+    let term = p.s("query").trim()
+    let id = p.s("accountID")
+    let search = r.s("op") == "searchContacts"
+    let seen: Map<str, bool> = Map.new()
+    let entries: Vec<V> = []
+    for o in v.items() {
+        let user = o.s("id")
+        let name = o.s("name")
+        if user.is_empty() || user == e.h.me || seen.contains(user) || !search && !term.is_empty() && !has_fold(user, term) && !has_fold(name, term) {
+            continue
+        }
+        let x = obj().ks("id", user).ks("fullName", name).kb("isSelf", false)
+        if !o.s("existing").is_empty() { x.sets("dmChatID", o.s("existing")) }
+        if !o.s("avatar").is_empty() { x.sets("imgURL", o.s("avatar")) }
+        for (from, to) in [("username", "username"), ("email", "email"), ("phone", "phoneNumber")] { if o.is(from, 's') { x.sets(to, o.s(from)) } }
+        seen.insert(user, true)
+        entries.push(move x)
+    }
+    // Local search stays useful where a network only offers a contact list.
+    for c in e.h.contacts(term, 5000) {
+        let user = c.s("id")
+        if seen.contains(user) { continue }
+        let row = e.room(c.s("room"))
+        if e.api_account_id(row) != id { continue }
+        seen.insert(user, true)
+        entries.push(e.api_person(c))
+    }
+    if entries.is_empty() && !why.is_empty() { e.api_fail(r, 422, why); return }
+    if search { e.api_result(r, obj().kv("items", list_of(move entries))); return }
+    let total = entries.len().to_i64()
+    let limit = clamp(p.ior("limit", 100), 1, 500)
+    let from = clamp(to_int(p.s("cursor")), 0, total)
+    if newer_first(p) { from = max(0, from - limit) }
+    let end = min(from + limit, total)
+    let page = [entries[k].clone() for k in from.to_u64()..end.to_u64()]
+    e.api_result(r, obj().kv("items", list_of(move page)).kb("hasMore", end < total).ks("oldestCursor", "$end").ks("newestCursor", "$from"))
+}
+pub fn Eng.api_create(mut e: Eng, r: V) needs { All } {
+    let p = r.get("params")
+    let id = p.s("accountID")
+    let a = e.account(id)
+    if a.is_empty() { e.api_fail(r, 404, "Account not found."); return }
+    let begin = r.s("op") == "startChat"
+    let group = p.s("type") == "group"
+    if !begin && !group && p.s("type") != "single" { e.api_fail(r, 400, "Choose single or group."); return }
+    let people = p.strs("participantIDs")
+    let user = p.get("user")
+    let label = p.s("title")
+    let me = e.me()
+    if begin {
+        let value = or(user.s("id"), or(user.s("phoneNumber"), or(user.s("username"), user.s("email"))))
+        if value.is_empty() { e.api_fail(r, 400, "Identify the recipient."); return }
+        if id == me && !value.starts_with("@") {
+            if !user.is("username", 's') { e.api_fail(r, 400, "Choose a Beeper username or Matrix ID."); return }
+            value = "@$value:beeper.com"
+        }
+        label = or(user.s("fullName"), localpart(value))
+        people = one(value)
+    }
+    if !group && people.len() != 1 || group && people.is_empty() && label.trim().is_empty() { e.api_fail(r, 400, "Choose participants for the chat."); return }
+    for x in people { if x.trim().is_empty() { e.api_fail(r, 400, "Invalid recipient."); return } }
+    let done = job("api.opened").kv("r", r.clone())
+    let chat = obj().ks("account", id).ks("name", label).kv("participants", texts(people)).kb("group", group).kb("encrypted", true)
+    if !group {
+        for k in e.s.all.ids.clone() {
+            let row = e.s.all.get(k)
+            if !row.b("group") && row.s("peer") == people[0] && e.api_account_id(row) == id {
+                e.resume(done, obj().ks("id", k).kb("existing", true), "")
+                return
+            }
+        }
+    }
+    if begin && user.s("id").is_empty() && id != me && !(a.get("capabilities").b2("resolve_identifier", "any_phone") && user.has("phoneNumber")) {
+        e.call("resolveIdentifier", [txt(a.s("bridge")), txt(login_id(a)), txt(people[0])], job("api.resolved").kv("r", r.clone()).kv("chat", move chat))
+        return
+    }
+    e.new_chat(chat, done)
+}
+
+pub fn Eng.close_pairing(mut e: Eng, id: str) needs { All } {
+    let x = e.api.pairings.remove(id) ?? obj()
+    if !x.s("process").is_empty() && x.get("step").s("type") != "complete" && e.h.is_open() {
+        e.call("bridgeLoginCancelProcess", [txt(x.s("bridge")), txt(x.s("process")), yes(false)], quiet())
+    }
+}
+priv fn either(v: V, a: str, b: str) -> str { or(v.s(a), v.s(b)) }
+pub fn Eng.pairing_info(e: Eng, id: str) -> V {
+    let x = e.api.pairings.get_cloned(id) ?? obj()
+    let step = x.get("step")
+    let kind = step.s("type")
+    let bridge = x.s("bridge")
+    let data = obj().ks("type", kind).ks("stepID", step.s("step_id")).ks("instructions", step.s("instructions"))
+    let info = obj().ks("loginSessionID", id).ks("bridgeID", bridge)
+    match kind {
+        "user_input" => {
+            data.set("fields", list_of([obj().ks("id", f.s("id")).ks("label", f.s("name")).ks("placeholder", either(f, "placeholder", "description"))
+                .ks("type", f.s("type")).kb("optional", f.b("optional")).kv("options", if f.is("options", 'a') { f.get("options") } else { arr() })
+                .ks("initialValue", either(f, "default_value", "initial_value")) for f in step.get("user_input").list("fields")]))
+            info.sets("status", "waiting_for_input")
+        }
+        "display_and_wait" => {
+            let d = step.get("display_and_wait")
+            data.set("display", obj().ks("type", d.s("type")).ks("data", d.s("data")).ks("imageURL", d.s("image_url")))
+            info.sets("status", "waiting_for_display")
+        }
+        "cookies" => {
+            let schema = step.get("cookies")
+            let fields = arr()
+            for f in schema.list("fields") {
+                let from = f.list("sources")
+                let src = if from.is_empty() { obj() } else { from[0].clone() }
+                fields.add(obj().ks("id", f.s("id")).ks("name", src.s("name")).ks("type", src.s("type")))
+            }
+            data = data.ks("url", schema.s("url")).ks("userAgent", schema.s("user_agent"))
+                .ks("expectedFinalURLRegex", either(schema, "wait_for_url_pattern", "expected_final_url_regex")).kv("fields", move fields)
+                .ks("instructions", "Sign in with the network to connect this account.")
+            info.sets("status", "waiting_for_cookies")
+        }
+        "complete" => {
+            info.sets("status", "complete")
+            let c = step.get("complete")
+            let login = or(c.s("account_id"), either(c, "login_id", "id"))
+            if !login.is_empty() {
+                let key = desktop_id(bridge, login, "")
+                info = info.ks("accountID", key).ks("loginID", login)
+                let a = e.account(key)
+                if !a.is_empty() { info.set("account", e.api_account(a)) }
+            }
+        }
+        _ => {
+            info.sets("status", "failed")
+            info.set("error", obj().ks("code", "login_failed").ks("message", "The network could not complete sign-in."))
+            return info
+        }
+    }
+    info.set("currentStep", move data)
+    info
+}
+pub fn Eng.pairing_step(mut e: Eng, id: str, step: V) needs { All } {
+    let Some(x) = e.api.pairings.remove(id) else { return }
+    let x = (move x).kb("busy", false).kv("step", step.clone()).ki("expires", now() + 600000)
+    e.api.pairings.insert(id.clone(), move x)
+    if step.s("type") == "complete" { e.refresh_accounts() }
+    e.api_expiry()
+}
+pub fn Eng.api_bridge(mut e: Eng, r: V) needs { All } {
+    let p = r.get("params")
+    let op = r.s("op")
+    let id = p.s("bridgeID")
+    let login = p.s("loginID")
+    let list = arr()
+    let logins = arr()
+    let selected = obj()
+    for n in e.s.networks.items() {
+        for key in ["id", "cloud"] {
+            let code = n.s(key)
+            if code.is_empty() || !id.is_empty() && id != code { continue }
+            let local = code.starts_with("local-")
+            let accounts = arr()
+            for row in e.s.accounts.items() {
+                if row.s("bridge") != code { continue }
+                let a = e.api_account(row)
+                accounts.add(a.clone())
+                let remote = login_id(row)
+                if !login.is_empty() && login != remote { continue }
+                let status = a.s("status")
+                logins.add(obj().ks("bridgeID", code).ks("loginID", remote).kv("accountIDs", texts(one(a.s("accountID")))).kv("user", a.get("user"))
+                    .kv("removeScopes", if local { texts(["current-device", "all-devices"]) } else { texts(["all-devices"]) })
+                    .ks("status", match status { "connection_required" => "needs_login", "disconnected" => "logged_out", _ => status.clone() }))
+            }
+            let count = accounts.len().to_i64()
+            let b = obj().ks("id", code).ks("type", "beeper.com/${n.s("network")}").ks("displayName", n.s("name")).ks("network", n.s("network"))
+                .ks("provider", if local { "local" } else { "cloud" }).kv("accounts", move accounts)
+                .ki("activeAccountCount", count).kb("supportsMultipleAccounts", true).ks("status", if count == 0 { "available" } else { "connected" })
+            if id == code { selected = b.clone() }
+            list.add(move b)
+        }
+    }
+    if op == "bridges" { e.api_result(r, obj().kv("items", move list)); return }
+    if selected.is_empty() { e.api_fail(r, 404, "Network not found."); return }
+    if op == "bridge" { e.api_result(r, move selected); return }
+    if op == "logins" { e.api_result(r, obj().kv("items", move logins)); return }
+    if op == "login" { if logins.is_empty() { e.api_fail(r, 404, "Login not found.") } else { e.api_result(r, logins.vals[0].clone()) }; return }
+    if op != "capabilities" && op != "flows" && !e.api.config.b("accountAccess") {
+        e.api_fail(r, 403, "Enable account management in Settings → Integrations.", "sensitive_action_disabled")
+        return
+    }
+    if op == "removeLogin" {
+        let scope_ = p.s("scope")
+        if logins.is_empty() { e.api_fail(r, 404, "Login not found."); return }
+        if !logins.vals[0].lists("removeScopes", scope_) { e.api_fail(r, 400, "Unsupported removal scope."); return }
+        e.call(if scope_ == "all-devices" { "deleteBridgeAccount" } else { "disconnectBridgeAccount" }, [txt(id), txt(login)],
+            job("api.removed").kv("r", r.clone()))
+        return
+    }
+    if op == "loginSession" || op == "cancelSession" || op == "loginStep" {
+        let sid = p.s("loginSessionID")
+        let x = e.api.pairings.get_cloned(sid) ?? obj()
+        if x.is_empty() || x.s("owner") != r.s("connection") || x.s("bridge") != id || x.i("expires") < now() {
+            e.api_fail(r, 404, "Pairing session not found.")
+            return
+        }
+        if op == "loginSession" { let i = e.pairing_info(sid); e.api_result(r, move i); return }
+        if op == "cancelSession" { e.close_pairing(sid); e.api_result(r, obj().ks("bridgeID", id).ks("loginSessionID", sid).ks("status", "cancelled")); return }
+        let kind = p.s("type")
+        let step = p.s("stepID")
+        let now_ = x.get("step")
+        if x.b("busy") || now_.s("step_id") != step || now_.s("type") != kind || kind == "complete" {
+            e.api_fail(r, 409, "This step is no longer active.")
+            return
+        }
+        let args: Vec<V> = [txt(id), txt(x.s("process")), txt(step)]
+        let method = match kind {
+            "display_and_wait" => "bridgeLoginProcessWaitAndBlock"
+            "user_input" => "bridgeLoginProcessSubmitUserInput"
+            "cookies" => "bridgeLoginProcessSubmitCookies"
+            _ => ""
+        }
+        if method.is_empty() { e.api_fail(r, 400, "Unsupported sign-in step."); return }
+        if kind != "display_and_wait" {
+            let given = p.get("fields")
+            let values = obj()
+            for f in now_.get(kind).list("fields") { let k = f.s("id"); if given.is(k, 's') { values.sets(k, given.s(k)) } }
+            args.push(txt(values.raw()))
+            if kind == "cookies" { args.push(txt("api")) }
+        }
+        e.api.pairings.insert(sid.clone(), x.clone().kb("busy", true))
+        e.call(method, args, job("api.stepped").kv("r", r.clone()).ks("sid", sid))
+        return
+    }
+    let j = job("api.bridge").kv("r", r.clone())
+    if e.s.bridges_started.contains(id) { e.resume(j, nil(), "") } else { e.call("startBridge", [txt(id)], j) }
+}
+pub fn Eng.api_pairing(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let r = j.get("r")
+    let p = r.get("params")
+    let id = p.s("bridgeID")
+    match after(j.s("do"), ".") {
+        "bridge" => {
+            if !e.api_current(r) { return }
+            if !why.is_empty() { e.api_fail(r, 409, why); return }
+            if id.starts_with("local-") { e.s.bridges_started.insert(id.clone(), true) }
+            if r.s("op") == "capabilities" {
+                e.call("getProvisioningCapabilities", [txt(id)], j.clone().ks("do", "api.caps"))
+            } else {
+                e.call("getBridgeLoginFlows", [txt(id)], j.clone().ks("do", "api.flows"))
+            }
+        }
+        "caps" => if !why.is_empty() { e.api_fail(r, 422, why) } else {
+            let or_none = fn_object(v, "group_creation")
+            e.api_result(r, obj().kv("group_creation", move or_none).kv("resolve_identifier", fn_object(v, "resolve_identifier"))
+                .kb("image_pack_import", v.b("image_pack_import")))
+        }
+        "flows" => {
+            if !e.api_current(r) { return }
+            if !why.is_empty() { e.api_fail(r, 422, why); return }
+            let flows = arr()
+            let flow = ""
+            let want = p.s("flowID")
+            for f in v.items() {
+                let code = f.s("id")
+                if code.is_empty() || code.starts_with("DEBUG_") { continue }
+                flows.add(obj().ks("id", code).ks("name", f.s("name")).ks("description", f.s("description")))
+                if want == code || flow.is_empty() && want.is_empty() { flow = code.clone() }
+            }
+            if r.s("op") == "flows" { e.api_result(r, obj().kv("items", move flows)); return }
+            if !e.api.config.b("accountAccess") || flow.is_empty() || e.api.pairings.len() >= 10 { e.api_fail(r, 409, "Sign-in is unavailable."); return }
+            let login = p.s("loginID")
+            let key = or(p.s("accountID"), if login.is_empty() { "" } else { desktop_id(id, login, "") })
+            let a = e.account(key)
+            let remote = login_id(a)
+            if !key.is_empty() && a.s("bridge") != id || !login.is_empty() && remote != login {
+                e.api_fail(r, 404, "Account not found on this network.")
+                return
+            }
+            e.call("bridgeLoginStartProcess", [txt(id), txt(flow), txt(remote), yes(false)], j.clone().ks("do", "api.begun"))
+        }
+        "begun" => {
+            let process = v.s("login_process_id")
+            if !why.is_empty() || process.is_empty() { e.api_fail(r, 409, or(why, "The network did not start sign-in.")); return }
+            let sid = uuid()
+            e.api.pairings.insert(sid.clone(),
+                obj().ks("owner", r.s("connection")).ks("bridge", id).ks("process", process).kv("step", obj()).ki("expires", now() + 600000))
+            if !e.api_current(r) || !e.api.config.b("accountAccess") { e.close_pairing(sid); return }
+            e.pairing_step(sid, v.get("next_step"))
+            let i = e.pairing_info(sid)
+            e.api_result(r, move i)
+        }
+        "stepped" => {
+            let sid = j.s("sid")
+            let Some(x) = e.api.pairings.get_cloned(sid) else { e.api_fail(r, 409, "Sign-in was cancelled."); return }
+            if !why.is_empty() { e.api.pairings.insert(sid.clone(), (move x).kb("busy", false)); e.api_fail(r, 422, why); return }
+            e.pairing_step(sid, v)
+            let i = e.pairing_info(sid)
+            e.api_result(r, move i)
+        }
+        _ => {}
+    }
+}
+priv fn fn_object(v: V, key: str) -> V { if v.is(key, 'o') { v.get(key) } else { obj() } }

@@ -1,0 +1,556 @@
+namespace engine
+
+// Slow work happens in other processes: programs of the system, and helpers,
+// which are this program again, taking one request per line.
+
+pub struct Kid {
+    pipe: Pipe = Pipe {}
+    done: V = V {}
+    until: i64 = 0
+    reap_by: i64 = 0
+}
+pub struct Hand {
+    pipe: Pipe = Pipe {}
+    job: V = V {}
+    busy: bool = false
+    /// When it last had work.
+    at: i64 = 0
+}
+priv fn child_status(pid: i32) -> Option<i64> needs { Sys } {
+    if pid <= 0 { return .Some(-1) }
+    let status: Vec<i32> = [0]
+    let got = Sys.wait(pid, mut status.slice_mut(0, 1), 1)
+    if got == 0 { return .None }
+    if got < 0 { return .Some(-1) }
+    .Some(if status[0] & 127 == 0 { (status[0] / 256 & 255).to_i64() } else { 128 })
+}
+/// Only synchronous helpers wait here. The engine polls its children between requests.
+pub fn exit_code(pid: i32) -> i64 needs { All } {
+    for _k in 0..100 {
+        if child_status(pid) is .Some(code) { return code }
+        let _ = wait_for([], 10)
+    }
+    let status: Vec<i32> = [0]
+    Sys.kill(pid, 9)
+    Sys.wait(pid, mut status.slice_mut(0, 1), 0)
+    -1
+}
+/// Runs a program to its end and answers its exit code and output.
+pub fn finish(argv: Vec<str>, ms: i64, input: str = "") -> (i64, str) needs { All } {
+    let kid = start(argv, environment([]))
+    if kid.fd < 0 { return (-1, "") }
+    if !input.is_empty() { kid.push(std.bytes.of_str(input).view_of()) }
+    let until = now() + ms
+    let shut = false
+    while now() < until && !kid.ended {
+        kid.drain()
+        if !shut && !kid.pending() { Sys.shutdown(kid.fd, 1); shut = true }
+        wait_for([(kid.fd, false)], if shut { max(until - now(), 0).to_i32() } else { 10 })
+        kid.fill()
+    }
+    if !kid.ended { let _ = Sys.kill(kid.pid, 9) }
+    let text = utf8(kid.inbox.view_of())
+    let pid = kid.pid
+    kid.shut()
+    (exit_code(pid), text)
+}
+/// Starts a program and answers its process; the job gets {code, out}, and a
+/// reason if it failed.
+pub fn Eng.run(mut e: Eng, argv: Vec<str>, move done: V, input: str = "", ms: i64 = 0) -> i32 needs { All } {
+    let kid = start(argv, environment([]))
+    if kid.fd < 0 { e.answer(done, obj().ki("code", -1), "${argv[0]} could not be started."); return 0 }
+    let pid = kid.pid
+    if !input.is_empty() { kid.push(std.bytes.of_str(input).view_of()) }
+    if !kid.pending() { let _ = Sys.shutdown(kid.fd, 1) }
+    e.kids.push(Kid { pipe: move kid, done: move done, until: if ms > 0 { now() + ms } else { 0 } })
+    pid
+}
+/// Flush the complete input before EOF. A child may close its output well before exiting.
+priv fn Kid.progress(mut k: Kid, ready: bool, time: i64) -> Option<i64> needs { Sys } {
+    if ready && k.pipe.live() {
+        if k.pipe.pending() {
+            k.pipe.drain()
+            if !k.pipe.pending() { let _ = Sys.shutdown(k.pipe.fd, 1) }
+        }
+        k.pipe.fill()
+    }
+    if !k.pipe.ended {
+        if k.until == 0 || time < k.until { return .None }
+        Sys.kill(k.pipe.pid, 9)
+        k.pipe.ended = true
+    }
+    if child_status(k.pipe.pid) is .Some(code) { return .Some(code) }
+    if k.reap_by == 0 { k.reap_by = time + 1000 }
+    if time < k.reap_by { return .None }
+    Sys.kill(k.pipe.pid, 9)
+    .Some(-1)
+}
+pub fn Eng.kids_work(mut e: Eng, ready: [bool]) needs { All } {
+    if e.kids.is_empty() { return }
+    let ended: Vec<(V, i64, str)> = []
+    let time = now()
+    let at: u64 = 0
+    for i in 0..ready.len() {
+        let .Some(code) = e.kids[at].progress(ready[i], time) else { at += 1; continue }
+        let k = e.kids.remove(at) ?? Kid {}
+        if k.pipe.pid == e.sign_in { e.sign_in = 0 }
+        let text = utf8(k.pipe.inbox.view_of())
+        k.pipe.shut()
+        if code < 0 { e.bury(k.pipe.pid) }
+        ended.push((k.done.clone(), code, move text))
+    }
+    for (done, code, text) in ended { e.answer(done, obj().ki("code", code).ks("out", text), if code == 0 { "" } else { "The program failed." }) }
+}
+
+const HANDS: u64 = 4
+/// Gives a request to a helper; the job gets its answer.
+pub fn Eng.work(mut e: Eng, request: V, move done: V) needs { All } {
+    e.queue.push(obj().kv("ask", request.clone()).kv("done", move done))
+    e.assign()
+}
+priv fn Eng.assign(mut e: Eng) needs { All } {
+    while !e.queue.is_empty() {
+        let at: Option<u64> = .None
+        for i in 0..e.hands.len() { if !e.hands[i].busy { at = .Some(i); break } }
+        if at is .None && e.hands.len() < HANDS {
+            let pipe = start([own_program(), "--hand"], environment([]))
+            if pipe.fd < 0 { let x = e.queue.remove(0) ?? nil(); e.answer(x.get("done"), nil(), "This couldn’t be prepared."); continue }
+            e.hands.push(Hand { pipe: move pipe })
+            at = .Some(e.hands.len() - 1)
+        }
+        let .Some(k) = at else { return }
+        let x = e.queue.remove(0) ?? nil()
+        e.hands[k].busy = true
+        e.hands[k].job = x.get("done")
+        e.hands[k].pipe.line(x.get("ask").raw())
+    }
+}
+pub fn Eng.hands_work(mut e: Eng, active: [bool]) needs { All } {
+    let ready: Vec<(V, V, bool)> = []
+    let lost = false
+    for i in 0..active.len() {
+        if !active[i] && !e.hands[i].pipe.ended { continue }
+        if e.hands[i].pipe.pending() { e.hands[i].pipe.drain() }
+        e.hands[i].pipe.fill()
+        for l in e.hands[i].pipe.lines() {
+            if e.hands[i].busy { ready.push((e.hands[i].job.clone(), parse_bytes(l.view_of()), true)); e.hands[i].busy = false; e.hands[i].at = now() }
+        }
+        if e.hands[i].pipe.ended {
+            lost = true
+            if e.hands[i].busy { ready.push((e.hands[i].job.clone(), nil(), false)) }
+            let pid = e.hands[i].pipe.pid
+            e.hands[i].pipe.shut()
+            e.bury(pid)
+        }
+    }
+    if lost { e.hands.retain() { h => h.pipe.live() } }
+    for (j, v, ok) in ready { e.answer(j, v, if ok { "" } else { "This couldn’t be prepared." }) }
+    e.assign()
+}
+
+/// Lets helpers go that had nothing to do for a while. They start again within milliseconds.
+pub fn Eng.rest_hands(mut e: Eng) needs { All } {
+    if !e.queue.is_empty() { return }
+    let rest: Vec<Hand> = []
+    for h in std.mem.replace(mut e.hands, []) {
+        let h = h.clone()
+        if h.busy || now() - h.at < 20000 { rest.push(move h); continue }
+        let pid = h.pipe.pid
+        h.pipe.shut()
+        e.bury(pid)
+    }
+    e.hands = move rest
+}
+
+/// What a helper does until its engine goes away.
+pub fn helper() needs { Draw } {
+    let pipe = Pipe { fd: 0 }
+    let icons = nil()
+    let serial: i64 = 0
+    loop {
+        for l in pipe.lines() {
+            let ask = parse_bytes(l.view_of())
+            serial += 1
+            if ask.has("icon") && icons.kind == 'z' { icons = parse(read_text(asset("icons.json"))); if icons.kind != 'o' { icons = obj() } }
+            let v = match ask.s("task") {
+                "prune" => num(prune(ask.s("root"), ask.i("days"), ask.strs("kinds")))
+                "size" => sizes(ask.s("root"))
+                "stage" => stage(ask.s("dir"), ask.list("files"))
+                "save" => txt(save_copy(ask.s("from"), ask.s("to")))
+                "png" | "photo" => {
+                    let p = if ask.s("task") == "photo" { photo(ask) } else { decode_file(ask.s("from"), 0, 0, false) }
+                    let ok = p.save(ask.s("to"))
+                    p.free()
+                    txt(if ok { ask.s("to") } else { "" })
+                }
+                _ => picture(ask, icons, "${Sys.getpid()}-$serial")
+            }
+            pipe.line(v.raw())
+            while pipe.pending() && !pipe.ended { wait_for([(0, true)], 1000); pipe.drain() }
+        }
+        if pipe.ended { return }
+        wait_for([(0, false)], -1)
+        pipe.fill()
+    }
+}
+
+priv fn stored_name(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for i in 0..64 { let c = name.byte(i); if !hex_digit(c) { return false } }
+    true
+}
+/// Only a completed download is disposable. Outgoing files, attachments kept
+/// on this device and what is still arriving are not.
+priv fn prune(root: str, days: i64, kinds: Vec<str>) -> i64 needs { Draw } {
+    if root.is_empty() || real_path(root).is_empty() { return 0 }
+    let limit = now() - max(days, 0) * 86400000
+    let gone: i64 = 0
+    for part in list_folder(root) {
+        if part.len() != 2 { continue }
+        for name in list_folder("$root/$part") {
+            let path = "$root/$part/$name"
+            if !stored_name(name) || left(name, 2) != part || !plain_file(path) || file_info(path).changed > limit { continue }
+            if !kinds.is_empty() && !among(kinds, media_type(mime_of(path))) { continue }
+            if delete_file(path) { gone += 1 }
+        }
+    }
+    gone
+}
+/// A regular file itself, not a link to one.
+pub fn plain_file(path: str) -> bool needs { std.sys.Host } {
+    let at: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    match at { .Some(s) => s.kind is .File, .None => false }
+}
+priv fn sizes(root: str) -> V needs { Draw } {
+    let total: i64 = 0
+    let media: i64 = 0
+    let folders: Vec<(str, bool)> = [(root.clone(), false)]
+    loop {
+        let next: Option<(str, bool)> = try folders.pop()
+        let .Some(at) = next else { break }
+        let (dir, kept) = at
+        let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+        for x in all ?? [] {
+            let path = "$dir/${x.name}"
+            let s: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+            if s is .Some(s) {
+                if s.kind is .Dir { folders.push((path.clone(), kept || dir == root && x.name == "media")) }
+                else if s.kind is .File { total += s.len.to_i64(); if kept { media += s.len.to_i64() } }
+            }
+        }
+    }
+    obj().ki("total", total).ki("media", media)
+}
+/// Copies the files of a scheduled message, so that later changes to the
+/// originals don't matter. Answers nothing unless all of them were kept.
+priv fn stage(dir: str, files: Vec<V>) -> V needs { Draw } {
+    let out = arr()
+    let i: i64 = 0
+    for f in files {
+        let to = "$dir/$i-${file_name(f.s("file"))}"
+        if !unchanged(f) || !copy_private(f.s("file"), to) || !unchanged(f) {
+            for x in out.items() { let _ = delete_file(x.s("file")) }
+            delete_file(to)
+            return arr()
+        }
+        let x = f.clone().ks("file", real_path(to)).ki("mtime", file_info(to).changed)
+        x.drop("uploading"); x.drop("unavailable")
+        out.add(move x)
+        i += 1
+    }
+    out
+}
+priv fn save_copy(from: str, to: str) -> str needs { Draw } {
+    let name = file_name(to)
+    if !rooted(to) || name.is_empty() { return "" }
+    let base = before(name, ".")
+    let ext = if name.contains(".") { ".${after(name, ".")}" } else { "" }
+    let path = to.clone()
+    for i in 1..10001 {
+        if !(std.sys.Fs.exists(path) ?? true) { let n: Option<u64> = try std.sys.Fs.copy_file(from, path); return if n is .Some(_) { path } else { "" } }
+        path = "${folder_of(to)}/$base ($i)$ext"
+    }
+    ""
+}
+
+// Pictures.
+
+priv fn whole_jpeg(data: [u8], w: i64, h: i64, bw: i64, bh: i64) -> Option<image.Image> {
+    // Decode near the drawn size, so a large photo never needs its full bitmap.
+    let eighths: u32 = 8
+    if bw > 0 && w > 0 && h > 0 {
+        let need = max(bw.to_f64() / w.to_f64(), bh.to_f64() / h.to_f64()) * 8.0
+        eighths = clamp(std.f64.ceil(need), 1.0, 8.0).to_u32()
+        if eighths == 3 { eighths = 4 }
+        if eighths > 4 { eighths = 8 }
+    }
+    let got: Option<image.Image> = try image.jpeg_decode(data, image.Caps { max_pixels: 130000000 }, eighths)
+    got
+}
+/// A picture file upright, near the size of a box that it has to fill.
+pub fn decode_file(path: str, bw: i64, bh: i64, cover: bool) -> Pic needs { Draw } {
+    match read_file(path, 134217728) { .Some(data) => decode(data.view_of(), path, bw, bh, cover), .None => Pic {} }
+}
+/// A picture in one of the formats read without help.
+priv fn plain_picture(data: [u8]) -> Pic needs { Draw } {
+    let got: Option<image.Image> = try image.decode(data, image.Caps { max_pixels: 130000000 })
+    if got is .Some(im) { from_rgba(im.w.to_i64(), im.h.to_i64(), im.pixels.view_of()) } else { Pic {} }
+}
+priv fn decode(data: [u8], path: str, bw: i64, bh: i64, cover: bool) -> Pic needs { Draw } {
+    if data.len() < 8 { return Pic {} }
+    if is_svg(data) { return from_svg(data, if bw > 0 { bw } else { 512 }, if bh > 0 { bh } else { 512 }, cover) }
+    if data[0] == 0xff && data[1] == 0xd8 {
+        let (w, h) = image_size(path)
+        let way = photo_way(data)
+        if whole_jpeg(data, if way >= 5 { h } else { w }, if way >= 5 { w } else { h }, if way >= 5 { bh } else { bw },
+                if way >= 5 { bw } else { bh }) is .Some(im) {
+            return from_rgba(im.w.to_i64(), im.h.to_i64(), im.pixels.view_of()).upright(way)
+        }
+        return Pic {}
+    }
+    let plain = plain_picture(data)
+    if plain.ok() { return plain }
+    // Other formats, such as AVIF, HEIC and TIFF.
+    let to = "${runtime_folder()}/bleeper-decode-${uuid()}.png"
+    let (code, _) = finish(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", path.clone(), "-frames:v", "1", "-y", to.clone()], 15000)
+    let out = Pic {}
+    if code == 0 {
+        if read_file(to) is .Some(png) {
+            out = plain_picture(png.view_of())
+        }
+    }
+    delete_file(to)
+    out
+}
+priv fn is_svg(data: [u8]) -> bool {
+    let start = data[0..min(data.len(), 2048)]
+    let i: u64 = 0
+    while i < start.len() && (start[i] <= 32 || start[i] >= 0xef) { i += 1 }
+    i < start.len() && start[i] == '<' && contains_bytes(start, "<svg")
+}
+/// How the camera was held, from a JPEG's Exif data.
+priv fn photo_way(b: [u8]) -> i64 {
+    let i: u64 = 2
+    while i + 10 < b.len() {
+        if b[i] != 0xff { return 1 }
+        let m = b[i + 1]
+        if m == 0xff { i += 1; continue }
+        let len = b[i + 2].to_u64() * 256 + b[i + 3].to_u64()
+        if m == 0xe1 && b[i + 4] == 'E' && b[i + 5] == 'x' { return orientation(b[i + 10..min(b.len(), i + 2 + len)]) }
+        if m == 0xda { return 1 }
+        i += 2 + len
+    }
+    1
+}
+priv fn photo(ask: V) -> Pic needs { Draw } {
+    if ask.s("color").len() == 7 { return notebook_cover(ask.s("color")) }
+    let path = ask.s("file")
+    let info = file_info(path)
+    let (w, h) = image_size(path)
+    if !info.regular || info.size > 104857600 || w > 32768 || h > 32768 { return Pic {} }
+    let p = decode_file(path, 2560, 2560, true)
+    if !p.ok() { return p }
+    // A fresh picture, so cropping never forwards the original or its data.
+    let edge = max(std.f64.round(min(p.w, p.h).to_f64() * 100.0 / clamp(ask.ior("zoom", 100), 100, 400).to_f64()).to_i64(), 1)
+    let x = std.f64.round((p.w - edge).to_f64() * clamp(ask.i("x"), 0, 10000).to_f64() / 10000.0)
+    let y = std.f64.round((p.h - edge).to_f64() * clamp(ask.i("y"), 0, 10000).to_f64() / 10000.0)
+    let size = min(edge, 640)
+    p.placed(x, y, edge.to_f64(), edge.to_f64(), size, size)
+}
+/// One page of a document.
+priv fn page(path: str, number: i64, box: i64) -> Pic needs { Draw } {
+    let base = "${runtime_folder()}/bleeper-page-${uuid()}"
+    let n = "${number + 1}"
+    let (code, _) = finish(["pdftoppm", "-f", n.clone(), "-l", n, "-singlefile", "-scale-to", "$box", path.clone(), base.clone()], 20000)
+    let out = Pic {}
+    if code == 0 {
+        if read_file("$base.ppm", 536870912) is .Some(data) {
+            out = plain_picture(data.view_of())
+        }
+    }
+    delete_file("$base.ppm")
+    out
+}
+/// The pages of a document, or 0.
+pub fn page_count(path: str) -> i64 needs { All } {
+    let (code, out) = finish(["pdfinfo", path.clone()], 5000)
+    if code != 0 { return 0 }
+    for l in out.split("\n") { if l.starts_with("Pages:") { return to_int(after(l, ":").trim()) } }
+    0
+}
+
+priv struct Film { frames: Vec<std.bytes.Bytes> = [], delays: Vec<i64> = [], w: i64 = 0, h: i64 = 0, left: i64 = 25165824 }
+/// Adds a frame; false when there is no room for more.
+priv fn Film.add(mut f: Film, p: Pic, delay: i64) -> bool needs { Draw } {
+    if !p.ok() { return false }
+    if f.frames.is_empty() { f.w = p.w; f.h = p.h }
+    f.left -= p.w * p.h * 4
+    if f.frames.len() >= 80 || p.w != f.w || p.h != f.h || f.left < 0 && !f.frames.is_empty() { p.free(); return false }
+    f.frames.push(p.rgba())
+    f.delays.push(max(delay, 20))
+    p.free()
+    true
+}
+priv fn gif_film(data: [u8], bw: i64, bh: i64, cover: bool, radius: f64) -> Film needs { Draw } {
+    let f = Film {}
+    let open: Option<image.GifReader> = try image.gif_open(data, image.Caps {})
+    if move open is .Some(r) {
+        let r = move r
+        loop {
+            let step: Option<Option<image.GifFrame>> = try image.gif_next(data, mut r)
+            let .Some(.Some(info)) = step else { break }
+            let p = from_rgba(r.frame().w.to_i64(), r.frame().h.to_i64(), r.frame().pixels.view_of()).fit(bw, bh, cover, radius)
+            // Browsers slow down frames without a real delay.
+            if !f.add(p, if info.delay_ms <= 10 { 100 } else { info.delay_ms.to_i64() }) { break }
+        }
+    }
+    f
+}
+/// Animated WebP: each frame is a still inside, placed over the ones before.
+priv fn webp_film(data: [u8], bw: i64, bh: i64, cover: bool, radius: f64) -> Film needs { Draw } {
+    let f = Film {}
+    let canvas = blank(le(data, 24, 3) + 1, le(data, 27, 3) + 1)
+    if !canvas.ok() { return f }
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let size = le(data, at + 4, 4).to_u64()
+        let body = at + 8
+        if body + size > data.len() { break }
+        if data[at] == 'A' && data[at + 1] == 'N' && data[at + 2] == 'M' && data[at + 3] == 'F' && size > 24 {
+            let x = le(data, body, 3) * 2
+            let y = le(data, body + 3, 3) * 2
+            let w = le(data, body + 6, 3) + 1
+            let h = le(data, body + 9, 3) + 1
+            let flags = data[body + 15]
+            let one = std.bytes.Bytes.new()
+            let inner = data[body + 16..body + size]
+            one.push_str("RIFF")
+            let alpha = inner[0] == 'A'
+            one.push_u32_le((inner.len() + 4 + if alpha { 18 } else { 0 }).to_u32())
+            one.push_str("WEBP")
+            if alpha {
+                one.push_str("VP8X"); one.push_u32_le(10); one.push_u32_le(16)
+                for v in [w - 1, h - 1] { one.push_byte((v % 256).to_u8()); one.push_byte((v / 256 % 256).to_u8()); one.push_byte((v / 65536 % 256).to_u8()) }
+            }
+            one.push_bytes(inner)
+            let got: Option<image.Image> = try image.decode(one.view_of(), image.Caps {})
+            let .Some(im) = got else { break }
+            let still = from_rgba(im.w.to_i64(), im.h.to_i64(), im.pixels.view_of())
+            let cr = Cairo.begin(canvas.at)
+            if flags & 2 != 0 {
+                Cairo.rectangle(cr, x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64())
+                Cairo.operator(cr, 0)
+                Cairo.fill(cr)
+                Cairo.operator(cr, 2)
+            }
+            Cairo.source(cr, still.at, x.to_f64(), y.to_f64())
+            Cairo.paint(cr)
+            Cairo.end(cr)
+            still.free()
+            let copy = blank(canvas.w, canvas.h)
+            let cr = Cairo.begin(copy.at)
+            Cairo.source(cr, canvas.at, 0.0, 0.0)
+            Cairo.paint(cr)
+            Cairo.end(cr)
+            if !f.add(copy.fit(bw, bh, cover, radius), le(data, body + 12, 3)) { break }
+            if flags & 1 != 0 {
+                let cr = Cairo.begin(canvas.at)
+                Cairo.operator(cr, 0)
+                Cairo.rectangle(cr, x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64())
+                Cairo.fill(cr)
+                Cairo.end(cr)
+            }
+        }
+        at = body + size + size % 2
+    }
+    canvas.free()
+    f
+}
+pub fn pictures_folder() -> str needs { All } { "${runtime_folder()}/bleeper-pictures" }
+priv fn write_out(name: str, frames: Vec<std.bytes.Bytes>) -> str needs { Draw } {
+    let dir = pictures_folder()
+    if !private_folder(dir) { return "" }
+    let path = "$dir/$name"
+    let file = cstr(path)
+    let fd = Sys.open(file.view_of(), 577 + CLOEXEC, 0o600)
+    if fd < 0 { return "" }
+    let ok = true
+    for f in frames {
+        let at: u64 = 0
+        while ok && at < f.len() { let n = Sys.write(fd, f.view_of()[at..f.len()]); if n <= 0 { ok = false } else { at += n.to_u64() } }
+    }
+    Sys.close(fd)
+    if !ok { delete_file(path); return "" }
+    path
+}
+/// Draws what the interface asked for into a file of plain pixels.
+priv fn picture(ask: V, icons: V, name: str) -> V needs { Draw } {
+    let bw = clamp(ask.i("w"), 1, 4096)
+    let bh = clamp(ask.i("h"), 1, 4096)
+    let cover = ask.b("cover")
+    let radius = ask.r("radius")
+    let film = Film {}
+    if !ask.s("emoji").is_empty() { let _ = film.add(from_emoji(ask.s("emoji"), bw), 20) }
+    else if !ask.s("icon").is_empty() {
+        // Drawn white, and tinted by the interface.
+        let svg = or(icons.s(ask.s("icon")), icons.s("message-circle")).replace("currentColor", "#ffffff")
+        let _ = film.add(from_svg(std.bytes.of_str(svg).view_of(), bw, bh, cover), 20)
+    } else {
+        let source = ask.s("file")
+        if source.starts_with("qr:") {
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(skip_start(source, 3)).view_of(), .Standard) ?? []
+            let p = from_qr(data.view_of(), min(bw, bh))
+            let side = min(bw, bh)
+            let _ = film.add(if p.ok() { let w = p.w.to_f64(); p.placed(0.0, 0.0, w, w, side, side, 0.0, true) } else { p }, 20)
+        } else {
+            let path = if source.starts_with("asset:") { asset(skip_start(source, 6)) } else { local_file(source) }
+            if !file_info(path).regular { return obj() }
+            let turn = ask.i("turn")
+            let side = turn % 180 != 0
+            if ask.has("page") {
+                let (pw, ph) = if side { (bh, bw) } else { (bw, bh) }
+                let _ = film.add(page(path, ask.i("page"), max(pw, ph)).fit(pw, ph, false, 0.0).turned(turn).fit(bw, bh, cover, radius), 20)
+            } else if ask.has("crop") {
+                // The part of a photo its owner framed.
+                let c = ask.list("crop")
+                let p = decode_file(path, 0, 0, false)
+                if p.ok() && c.len() > 2 {
+                    let edge = min(p.w, p.h).to_f64() / max(1.0, c[0].float() / 100.0)
+                    let x = (p.w.to_f64() - edge) * c[1].float() / 10000.0
+                    let y = (p.h.to_f64() - edge) * c[2].float() / 10000.0
+                    p = if cover { p.placed(x, y, edge, edge, min(bw, bh), min(bw, bh)) } else { p.placed(x, y, edge, edge, edge.to_i64(), edge.to_i64()) }
+                }
+                let _ = film.add(p.turned(turn).fit(bw, bh, cover, radius), 20)
+            } else {
+                let data = read_file(path, 134217728) ?? []
+                let b = data.view_of()
+                if ask.b("animate") && turn == 0 && b.len() > 30 {
+                    if b[0] == 'G' && b[1] == 'I' && b[2] == 'F' { film = gif_film(b, bw, bh, cover, radius) }
+                    else if b[0] == 'R' && b[8] == 'W' && b[12] == 'V' && b[15] == 'X' && b[20] & 2 != 0 { film = webp_film(b, bw, bh, cover, radius) }
+                }
+                if film.frames.is_empty() {
+                    let (pw, ph) = if side { (bh, bw) } else { (bw, bh) }
+                    let _ = film.add(decode(b, path, pw, ph, cover).turned(turn).fit(bw, bh, cover, radius), 20)
+                }
+            }
+        }
+    }
+    if film.frames.is_empty() { return obj() }
+    let path = write_out(name, film.frames)
+    if path.is_empty() { return obj() }
+    obj().ks("path", path).ki("w", film.w).ki("h", film.h).kv("delays", list_of([num(d) for d in film.delays]))
+}
+/// Fetches a picture for the interface.
+pub fn Eng.picture(mut e: Eng, ask: V) needs { All } {
+    let key = ask.s("picture")
+    let x = obj().kv("ask", ask.clone()).kv("done", job("shown").ks("key", key))
+    // Before any chores that wait.
+    let at: u64 = 0
+    while at < e.queue.len() && e.queue[at].get2("ask", "picture").some() { at += 1 }
+    let _ = try e.queue.insert(at, move x)
+    e.assign()
+}
+pub fn Eng.shown(mut e: Eng, key: str, v: V) needs { All } {
+    e.ui.line(obj().kv("delays", if v.has("delays") { v.get("delays") } else { arr() }).ki("h", v.i("h")).ks("k", key).ks("path", v.s("path"))
+        .ks("t", "picture").ki("w", v.i("w")).raw())
+}

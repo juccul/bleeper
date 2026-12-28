@@ -1,0 +1,552 @@
+namespace bleeper
+
+// Confirming who you are by email, connecting networks, help, and the small
+// cards that open over the settings window.
+
+/// A card over the window, as tall as what it holds.
+priv fn pop_card(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, pad: f32, move away: Msg, body: |mut ui.View<Msg>, mut Pen, f32| -> ()) {
+    let l = p.look
+    let wide = min(w, p.w - 30.0)
+    let h = min(p.h - 24.0, (p.tops.lookup("pop:$key") ?? 200.0) + pad * 2.0)
+    let iw = wide - pad * 2.0
+    popup(mut v, mut p, "pop:$key", hex(0, 0.196), move away, wide, h, 16.0) { mut v, mut p =>
+        pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill, pad: ui.Insets.all(pad) }) { mut v =>
+            v.col("c", ui.Box { w: .Fixed(iw), h: .Hug, gap: 13.0 }) { mut v => p.ids.push(("tall:pop:$key", v.scope_id())); body(mut v, mut p, iw) }
+        }
+    }
+}
+/// The card open over the settings window, if any.
+priv fn prefs_pop(s: State) -> str {
+    if s.on("sec:open") {
+        "verify"
+    } else if s.on("prefs:email") {
+        "email"
+    } else if s.on("prefs:recovery") {
+        "recovery"
+    } else if s.on("prefs:token") {
+        "token"
+    } else if s.on("st:open") {
+        "pack"
+    } else {
+        ""
+    }
+}
+priv fn prefs_pops(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let online = s.prop("chat.online").yes()
+    match prefs_pop(s) {
+        "verify" => {
+            let code = s.var("sec:stage") == "code"
+            let busy = s.on("sec:busy")
+            let left = sec_wait(s)
+            pop_card(s, mut v, mut p, "verify", 384.0, 22.0, .Tick) { mut v, mut p, w =>
+                say(s, mut v, mut p, "t", if code { "Check your email" } else { "Confirm your identity" }, 18.0, SEMIBOLD, l.ink)
+                note(s, mut v, mut p, "x", if code { "Enter the six-digit code sent to ${s.var("sec:email")}." } else { s.var("sec:reason") }, w)
+                if code { input(s, mut v, mut p, "sec:code", FieldBox { w, size: 20.0, h: 42.0, round: 9.0, center: true, hint: "000000", off: busy }) }
+                if s.on("sec:problem") { para(s, mut v, mut p, "bad", s.var("sec:problem"), 12.0, REGULAR, l.danger, w) }
+                v.row("b", ui.Box { h: .Fixed(32.0), gap: 7.0, align: .Center }) { mut v =>
+                    if code {
+                        button(s, mut v, mut p, "r", if left > 0 { "Resend in ${left}s" } else { "Resend" },
+                            ButtonLook { kind: .Subtle, off: busy || left > 0 || !online }, act("secSend"))
+                    }
+                    v.space()
+                    button(s, mut v, mut p, "c", "Cancel", ButtonLook {}, act("secCancel"))
+                    button(s, mut v, mut p, "g", if busy { if code { "Checking…" } else { "Sending…" } } else if code { "Verify" } else if left > 0 { "Retry in ${left}s" } else { "Send Code" }, ButtonLook { kind: .Primary, off: !sec_ready(s) }, act("secGo"))
+                }
+            }
+        }
+        "email" => pop_card(s, mut v, mut p, "email", 365.0, 20.0, .Tick) { mut v, mut p, w =>
+            say(s, mut v, mut p, "t", "Change Email", 16.0, SEMIBOLD, l.ink)
+            note(s, mut v, mut p, "x", "Beeper will use the new address for sign-in and account recovery.", w)
+            input(s, mut v, mut p, "prefs:mail1", FieldBox { w, round: 9.0, hint: "Current email" })
+            input(s, mut v, mut p, "prefs:mail2", FieldBox { w, round: 9.0, hint: "New email" })
+            input(s, mut v, mut p, "prefs:mail3", FieldBox { w, round: 9.0, hint: "Confirm new email" })
+            let again = lower(s.edit("prefs:mail3").trim())
+            let bad = if s.on("prefs:mailBad") {
+                s.var("prefs:mailBad")
+            } else if !again.is_empty() && again != lower(s.edit("prefs:mail2").trim()) {
+                "New email addresses don’t match."
+            } else {
+                ""
+            }
+            if !bad.is_empty() { para(s, mut v, mut p, "bad", bad, 12.0, REGULAR, l.danger, w) }
+            v.row("b", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                button(s, mut v, mut p, "c", "Cancel", ButtonLook {}, act("popShut"))
+                button(s, mut v, mut p, "g", "Change Email", ButtonLook { kind: .Primary, off: !email_ready(s) }, act("emailSave"))
+            }
+        }
+        "recovery" => pop_card(s, mut v, mut p, "recovery", 402.0, 20.0, act("popShut")) { mut v, mut p, w =>
+            say(s, mut v, mut p, "t", "Recovery Code", 17.0, SEMIBOLD, l.ink)
+            editor(s, mut v, mut p, "ro:recovery", FieldLook { size: 19.0, w, lines: 4, face: MONO })
+            para(s, mut v, mut p, "x", "Save this somewhere private. This window closes after a minute.", 13.0, REGULAR, l.hint, w)
+            v.row("b", ui.Box { h: .Hug, justify: .End }) { mut v => button(s, mut v, mut p, "g", "Done", ButtonLook { kind: .Primary }, act("popShut")) }
+        }
+        "token" => {
+            let made = !s.edit("prefs:secret").is_empty()
+            pop_card(s, mut v, mut p, "token", 416.0, 20.0, .Tick) { mut v, mut p, w =>
+                say(s, mut v, mut p, "t", if made { "Access token created" } else { "New connection" }, 18.0, SEMIBOLD, l.ink)
+                note(s, mut v, mut p, "x", if made { "Copy this token now. You won’t be able to view it again. Keep it private." } else { "Anyone with this token can read your chats, contacts and attachments. Only share it with apps you trust." }, w)
+                if made { input(s, mut v, mut p, "prefs:secret", FieldBox { w, round: 7.0, secret: true }) }
+                else {
+                    input(s, mut v, mut p, "prefs:tokenName", FieldBox { w, round: 7.0, hint: "Connection name" })
+                    v.row("w", ui.Box { h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                        toggle(mut v, p, "f", s.on("prefs:write"), flip_var(s, "prefs:write"))
+                        say(s, mut v, mut p, "t", "Allow sending and changing messages", 13.0, REGULAR, l.ink)
+                    }
+                }
+                v.row("b", ui.Box { h: .Hug, gap: 7.0, justify: .End }) { mut v =>
+                    button(s, mut v, mut p, "c", if made { "Done" } else { "Cancel" }, ButtonLook {}, act("popShut"))
+                    button(s, mut v, mut p, "g", if made { "Copy token" } else { "Create" },
+                        ButtonLook { kind: .Primary, off: !made && s.edit("prefs:tokenName").trim().is_empty() },
+                        if made { act("copy", s.edit("prefs:secret")) } else { act("tokenMake") })
+                }
+            }
+        }
+        "pack" => pack_card(s, mut v, mut p)
+        _ => {}
+    }
+}
+priv fn email_ready(s: State) -> bool {
+    let a = lower(s.edit("prefs:mail1").trim())
+    let b = lower(s.edit("prefs:mail2").trim())
+    s.prop("chat.online").yes() && !a.is_empty() && !b.is_empty() && b == lower(s.edit("prefs:mail3").trim()) && a != b
+}
+
+// Confirming your identity by email. What is being confirmed lives in `sec`;
+// the sign-in methods it reveals stay in `auth`.
+
+priv fn sec_wait(s: State) -> i64 { let at = s.num("auth:cool"); if at > s.now { (at - s.now + 999) / 1000 } else { 0 } }
+priv fn sec_digits(s: State) -> str { s.edit("sec:code").replace(" ", "").replace("-", "") }
+priv fn sec_ready(s: State) -> bool {
+    s.prop("chat.online").yes() && !s.on("sec:busy") && (if s.var("sec:stage") == "code" { sec_digits(s).len() == 6 } else { sec_wait(s) == 0 })
+}
+priv fn sec_cancel(mut s: State) needs { Wire } {
+    let r = s.var("sec:request")
+    if !r.is_empty() { session_push(mut s, "accountAuth", r, "{\"op\":\"cancel\",\"request\":${q(r)}}") }
+    form_clear(mut s, "sec")
+}
+priv fn sec_begin(mut s: State, op: str, fields: str, reason: str) needs { Wire } {
+    if s.on("sec:busy") && !s.on("sec:loading") { return }
+    sec_cancel(mut s)
+    s.serial += 1
+    s.set("sec:task", op)
+    s.set("sec:reason", or(reason, "Verify your email to manage your sign-in methods."))
+    s.set("sec:request", "${s.now}-${s.serial}")
+    if op == "identifiers" { s.set("sec:loading", "1"); s.set("auth:error", ""); s.set("auth:needs", "") }
+    sec_send(mut s, op, fields)
+}
+priv fn sec_send(mut s: State, op: str, fields: str) needs { Wire } {
+    s.set("sec:busy", "1")
+    s.set("sec:problem", "")
+    let r = s.var("sec:request")
+    session_push(mut s, "accountAuth", r, "{${if fields.is_empty() { "" } else { "$fields," }}\"op\":${q(op)},\"request\":${q(r)}}")
+}
+priv fn sec_email(mut s: State) needs { Wire } {
+    if s.on("sec:busy") || sec_wait(s) > 0 || !s.prop("chat.online").yes() { return }
+    s.set("sec:open", "1")
+    sec_send(mut s, "requestCode", "\"confirmed\":true")
+}
+priv fn sec_go(mut s: State) needs { Wire } {
+    if !sec_ready(s) { return }
+    if s.var("sec:stage") != "code" { sec_email(mut s); return }
+    let code = s.edit("sec:code")
+    put(mut s, "sec:code", "")
+    sec_send(mut s, "verify", "\"code\":${q(code)}")
+}
+priv fn sec_heard(mut s: State, key: str, j: J, why: str) needs { Wire } {
+    if key.is_empty() || key != s.var("sec:request") { return }
+    let task = s.var("sec:task")
+    s.set("sec:loading", "")
+    s.set("sec:busy", "")
+    if !why.is_empty() {
+        if task == "identifiers" { s.set("auth:error", why); s.set("auth:needs", "") }
+        toast(mut s, why, true)
+        sec_cancel(mut s)
+        return
+    }
+    let stage = j.s("stage")
+    s.set("sec:stage", stage)
+    if stage == "required" || stage == "code" {
+        if task == "identifiers" { s.set("auth:needs", "1") }
+        s.set("sec:problem", j.s("error"))
+        if j.has("email") { s.set("sec:email", j.s("email")); s.set("auth:cool", "${s.now + 30000}") }
+        if stage == "required" && j.has("error") { s.set("auth:cool", "") }
+        if stage == "code" || task != "identifiers" { s.set("sec:open", "1") }
+        if stage == "code" { s.want_focus = "sec:code" }
+        return
+    }
+    if stage == "done" { match j.s("op") {
+        "deviceLogout" => toast(mut s, "Selected devices logged out.")
+        "identifiers" => { s.set("auth:methods", j.get("methods").raw); s.set("auth:needs", ""); s.set("auth:error", "") }
+        "unlink" => {
+            let left: Vec<str> = [m.raw.clone() for m in s.json("auth:methods").items() if m.s("id") != j.s("removed")]
+            s.set("auth:methods", "[${std.text.join(left, ",")}]")
+            toast(mut s, "Sign-in method unlinked.")
+        }
+        _ => {}
+    } }
+    s.set("sec:request", "")
+    sec_cancel(mut s)
+}
+
+// Connecting a network. The form is `pair`; its steps come from the engine.
+
+priv fn pair_open(mut s: State, raw: str) needs { Wire } {
+    if !s.prop("chat.canBridge").yes() {
+        toast(mut s, if s.prop("chat.sdkInstalled").yes() { "Sign in again with email to use on-device networks." } else { "Install the Beeper client library for on-device networks." })
+        return
+    }
+    form_clear(mut s, "pair")
+    s.set("pair", "1")
+    let a = json(raw)
+    if a.has("id") {
+        s.set("pair:account", a.s("id"))
+        let found = "{\"id\":${q(a.s("bridge"))},\"name\":${q(a.s("service"))},\"network\":${q(a.s("network"))},\"local\":${a.b("local")}}"
+        for n in s.prop("chat.networks").items() { if n.s("network") == a.s("network") { found = n.raw.clone() } }
+        s.set("pair:net", found)
+        pair_flows(mut s, a.s("bridge"))
+    } else { s.link.tell("chat", "bridgeAction", "\"refresh\",{}"); s.want_focus = "pair:search" }
+}
+priv fn pair_nets(s: State) -> Vec<J> {
+    let t = lower(s.edit("pair:search").trim())
+    [n.clone() for n in s.prop("chat.networks").items() if spot(lower(n.s("name")), t) is .Some(_) || t.is_empty()]
+}
+priv fn pair_flows(mut s: State, id: str) needs { Wire } {
+    s.set("pair:bridge", id)
+    s.set("pair:status", "")
+    s.link.tell("chat", "bridgeAction", "\"flows\",{\"bridge\":${q(id)},\"account\":${q(s.var("pair:account"))}}")
+}
+priv fn pair_choose(mut s: State, n: J) needs { Wire } { s.set("pair:net", n.raw); pair_flows(mut s, n.s("id")) }
+priv fn pair_back(mut s: State) needs { Wire } {
+    let step = s.prop("chat.loginStep")
+    let kind = step.s("type")
+    if !s.on("pair:net") || s.on("pair:account") || kind == "complete" { shut(mut s, "pair"); return }
+    if kind == "display_and_wait" && step.get("display_and_wait").b("can_cancel") { s.link.tell("chat", "bridgeAction", "\"cancelStep\",{}"); return }
+    s.link.tell("chat", "bridgeAction", "\"cancel\",{}")
+    form_clear(mut s, "pair")
+    s.want_focus = "pair:search"
+}
+priv fn pair_fields(s: State) -> Vec<J> {
+    let step = s.prop("chat.loginStep")
+    if step.s("type") == "user_input" { step.get("user_input").list("fields") } else { [] }
+}
+priv fn pair_options(f: J) -> Vec<(str, str)> {
+    [if o.raw.starts_with("\"") { (o.text(),
+        o.text()) } else { let k = json(o.get("value").raw); let id = if k.raw.starts_with("\"") { k.text() } else { k.raw.clone() }; (id.clone(),
+        or(o.s("label"), id)) } for o in f.list("options")]
+}
+priv fn pair_value(s: State, f: J) -> str { if f.s("type") == "select" { s.var("pair:c.${f.s("id")}") } else { s.edit("pair:f.${f.s("id")}") } }
+priv fn pair_send(mut s: State) needs { Wire } {
+    if s.prop("chat.loginStep").b("busy") { return }
+    let rows: Vec<str> = []
+    for f in pair_fields(s) {
+        let value = pair_value(s, f)
+        let pick = f.s("type") == "select"
+        if value.is_empty() && !f.b("optional") {
+            s.set("pair:status", "${if pick { "Choose" } else { "Enter" }} ${lower(or(f.s("name"), "the required field"))}.")
+            if !pick { s.want_focus = "pair:f.${f.s("id")}" }
+            return
+        }
+        rows.push("${q(f.s("id"))}:${q(value)}")
+    }
+    s.set("pair:status", "")
+    s.link.tell("chat", "bridgeAction", "\"submit\",{\"fields\":{${std.text.join(rows, ",")}}}")
+}
+priv fn pair_stepped(mut s: State) {
+    if !s.on("pair") { return }
+    let step = s.prop("chat.loginStep").to_owned()
+    s.set("pair:status", step.s("message"))
+    if step.s("type") != "user_input" || step.b("busy") { return }
+    let first = ""
+    let mark = hash_of(step.get("user_input").raw)
+    let fresh = s.var("pair:step") != "$mark"
+    s.set("pair:step", "$mark")
+    for f in pair_fields(s) {
+        let id = f.s("id")
+        if f.s("type") == "select" { if fresh { s.set("pair:c.$id", f.s("default_value")) } }
+        else { if first.is_empty() { first = "pair:f.$id" }; if fresh { put(mut s, "pair:f.$id", or(f.s("default_value"), f.s("initial_value"))) } }
+    }
+    if !first.is_empty() { s.want_focus = first }
+}
+priv fn pair_key(mut s: State, id: str, name: str) -> bool needs { Wire } {
+    if id == "pair:search" {
+        let list = pair_nets(s)
+        let n = list.len().to_i64()
+        let at = s.num("pair:at")
+        if n == 0 { return among(name, "Up Down Return") }
+        match name {
+            "Down" => s.set("pair:at", "${floor_mod(at + 1, n)}")
+            "Up" => s.set("pair:at", "${floor_mod(at - 1, n)}")
+            "Return" => if at < n { pair_choose(mut s, list[at.to_u64()]) }
+            _ => return false
+        }
+        return true
+    }
+    if name != "Return" { return false }
+    let all: Vec<str> = ["pair:f.${f.s("id")}" for f in pair_fields(s) if f.s("type") != "select"]
+    for i in 0..all.len() { if all[i] == id && i + 1 < all.len() { s.want_focus = all[i + 1].clone(); return true } }
+    pair_send(mut s)
+    true
+}
+priv fn pair_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let w = p.w
+    let h = p.h
+    let net = s.json("pair:net")
+    let choosing = !s.on("pair:net")
+    let title = if choosing { "Add an Account" } else { or(net.s("name"), "Connect") }
+    window(s, mut v, mut p, l.paper) { mut v, mut p =>
+        v.row("title", ui.Box { h: .Fixed(41.0), align: .Center, justify: .Center }) { mut v =>
+            say(s, mut v, mut p, "t", title, 13.0, SEMIBOLD, l.ink, w - 90.0)
+        }
+        if !choosing { place(mut v, "back", 9.0, 5.0, 32.0, 32.0) { mut v => icon_button(s, mut v, mut p, "b", "chevron-left", IconLook {}, act("pairBack")) } }
+        place(mut v, "x", w - 39.0, 5.0, 32.0, 32.0) { mut v =>
+            icon_button(s, mut v, mut p, "b", "x", IconLook { icon: 16.0, hint: "Close" }, .Shut { win: "pair" })
+        }
+        if choosing {
+            let list = pair_nets(s)
+            let find = s.edit("pair:search")
+            let at = s.num("pair:at")
+            place(mut v, "find", 8.0, 39.0, w - 16.0, 39.0) { mut v =>
+                input(s, mut v, mut p, "pair:search", FieldBox { w: w - 16.0, h: 39.0, glyph: "search", hint: "Search…", clear: true, bare: true })
+            }
+            fill(mut v, "line", 8.0, 78.0, w - 16.0, 1.0, ui.Style { bg: .Some(l.outline) })
+            place(mut v, "list", 8.0, 80.0, w - 16.0, h - 85.0) { mut v => pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill }) { mut v =>
+                for i in 0..list.len() {
+                    let n = list[i]
+                    item_row(s, mut v, mut p, n.s("id"), w - 16.0,
+                        RowLook { network: n.s("network"), label: n.s("name"), detail: if n.b("local") { "On-device" } else { "Beeper Cloud" }, arrow: true,
+                            picked: at == i.to_i64() && !find.is_empty() }, act("pairNet", n.raw))
+                }
+                if list.is_empty() {
+                    nothing(s, mut v, mut p, h - 130.0,
+                        if !find.is_empty() { "No matching networks" } else if s.prop("chat.online").yes() { "Refreshing accounts…" } else { "Reconnect to add an account." })
+                }
+            } }
+            return
+        }
+        let iw = w - 44.0
+        place(mut v, "step", 0.0, 42.0, w, h - 42.0) { mut v =>
+            pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: 22.0, right: 22.0, top: 8.0, bottom: 18.0 } }) { mut v =>
+                pair_step(s, mut v, mut p, net, iw)
+            }
+        }
+    }
+}
+priv fn pair_step(s: State, mut v: ui.View<Msg>, mut p: Pen, net: J, w: f32) {
+    let l = p.look
+    let step = s.prop("chat.loginStep")
+    let kind = step.s("type")
+    let busy = step.b("busy")
+    let bridge = s.var("pair:bridge")
+    let name = net.s("name")
+    centered(mut v, "icon", w) { mut v => network(s, mut v, mut p, "n", or(net.s("network"), "beeper"), if kind == "display_and_wait" { 34.0 } else { 57.0 }) }
+    if net.has("cloud") && net.has("local") && !s.on("pair:account") && among(kind, "flows error") { centered(mut v, "where", w) { mut v =>
+        button(s, mut v, mut p, "a", "On-device", ButtonLook { kind: if bridge == net.s("id") { .Primary } else { .Plain } }, act("pairFlows", net.s("id")))
+        v.spacer("g", .Fixed(7.0), .Fixed(1.0))
+        button(s, mut v, mut p, "b", "Beeper Cloud", ButtonLook { kind: if bridge == net.s("cloud") { .Primary } else { .Plain } },
+            act("pairFlows", net.s("cloud")))
+    } }
+    if kind == "flows" {
+        center_text(s, mut v, mut p, "runs",
+            if bridge.starts_with("local-") { "This connection runs on this computer while Bleeper is open." } else { "This connection runs on Beeper Cloud." },
+            13.0, REGULAR, l.sub, w)
+    }
+    if kind == "busy" || busy { centered(mut v, "spin", w) { mut v => spinner(s, mut v, mut p, "s", 30.0, l.hint) } }
+    if kind == "flows" { for f in step.list("flows") {
+        let about = f.s("description")
+        let web_ = spot(lower(about), "cookie") is .Some(_) || spot(lower(about), "curl") is .Some(_)
+        let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input), hover_bg: .Some(tint(l.input, l.selected)) })
+        v.row("f:${f.s("id")}", ui.Box { style: st, w: .Fixed(w), h: .Hug, min_h: 52.0, align: .Center, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+            v.on_click(act("pairStart", f.s("id")))
+            v.col("t", ui.Box { w: .Fixed(w - 43.0), h: .Hug, gap: 4.0 }) { mut v =>
+                para(s, mut v, mut p, "a", if f.s("name") == "Cookies" { "Sign In with $name" } else { or(f.s("name"), f.s("id")) }, 13.0, SEMIBOLD,
+                    l.ink, w - 43.0)
+                if !about.is_empty() {
+                    para(s, mut v, mut p, "b", if web_ { "Opens a private sign-in window." } else { about }, 12.0, REGULAR, l.sub, w - 43.0)
+                }
+            }
+            v.space()
+            glyph(mut v, "g", "chevron-right", 15.0, l.ink)
+        }
+    } }
+    let origin = step.s("origin")
+    let guide = if kind != "cookies" {
+        step.s("instructions")
+    } else if !origin.is_empty() {
+        "Sign in on $origin in a private window. Choose Connect to ${if step.b("local") { "sync messages on this device while Bleeper is open." } else { "share this session with Beeper Cloud." }}"
+    }
+        else {
+            match net.s("network") {
+                "discord" => "Use QR Code to link Discord from the Discord mobile app."
+                "slack" => "Choose Email to sign in to your Slack workspace."
+                _ => "This sign-in method needs a supported Beeper account connection. You can also use an existing Beeper Cloud account."
+            }
+        }
+    if !guide.is_empty() { center_text(s, mut v, mut p, "guide", guide, 13.0, REGULAR, l.sub, w) }
+    if kind == "cookies" && !origin.is_empty() {
+        button(s, mut v, mut p, "web", "Sign In with ${or(name, "Browser")}", ButtonLook { kind: .Primary, w, off: busy }, tell("bridgeAction", "\"web\",{}"))
+    }
+    for f in pair_fields(s) {
+        let id = f.s("id")
+        v.col("i:$id", ui.Box { w: .Fixed(w), h: .Hug, gap: 5.0 }) { mut v =>
+            say(s, mut v, mut p, "t", or(f.s("name"), "Code"), 12.0, MEDIUM, l.ink, w)
+            if f.s("type") == "select" {
+                let list = pair_options(f)
+                let now = s.var("pair:c.$id")
+                choice(s, mut v, mut p, "c", label_in(list, now, or(f.s("placeholder"), "Choose…")), choices(now, "setVar", "pair:c.$id", list, w),
+                    ChoiceLook { w, h: 36.0, off: busy })
+            } else { input(s, mut v, mut p, "pair:f.$id",
+                FieldBox { w, round: 9.0, hint: f.s("placeholder"), secret: among(f.s("type"), "password token secret 2fa 2fa_code code"), off: busy }) }
+            if f.has("description") { para(s, mut v, mut p, "d", f.s("description"), 12.0, REGULAR, l.hint, w) }
+        }
+    }
+    if kind == "user_input" { button(s, mut v, mut p, "go", "Continue", ButtonLook { kind: .Primary, w, h: 36.0, off: busy }, act("pairSend")) }
+    if kind == "display_and_wait" {
+        let show = step.get("display_and_wait")
+        let data = show.s("data")
+        if among(show.s("type"), "qr qr_code") {
+            let file = ask(s, mut p, "qr", q(data)).text()
+            let n = px(s, 248.0)
+            centered(mut v, "qr", w) { mut v =>
+                v.row("q", ui.Box { style: v.style(ui.Style { radius: 9.0, bg: .Some(WHITE) }), ..centred(248.0, 248.0) }) { mut v =>
+                    if !file.is_empty() {
+                        if picture(s, mut p, "qr|$n|${hash_of(file)}", "\"file\":${q(file)},\"w\":$n,\"h\":$n") is .Some(im) {
+                            v.image("p", ui.Size { w: 248.0, h: 248.0 }, im.0)
+                        }
+                    }
+                }
+            }
+        } else if !data.is_empty() { center_text(s, mut v, mut p, "code", data, 22.0, MONO, l.ink, w) }
+        if show.has("description") { center_text(s, mut v, mut p, "say", show.s("description"), 13.0, REGULAR, l.sub, w) }
+        centered(mut v, "wait", w) { mut v => spinner(s, mut v, mut p, "s", 26.0, l.hint) }
+    }
+    if kind == "complete" {
+        centered(mut v, "ok", w) { mut v => glyph(mut v, "g", "circle-check", 52.0, l.green) }
+        center_text(s, mut v, mut p, "done", "Account connected", 18.0, SEMIBOLD, l.ink, w)
+        button(s, mut v, mut p, "end", "Done", ButtonLook { kind: .Primary, w }, .Shut { win: "pair" })
+    }
+    if s.on("pair:status") { center_text(s, mut v, mut p, "bad", s.var("pair:status"), 13.0, REGULAR, l.danger, w) }
+    if among(kind, "error cookies") {
+        button(s, mut v, mut p, "other", if kind == "error" { "Try Again" } else { "Other Sign-In Methods" }, ButtonLook { w }, act("pairFlows", bridge))
+    }
+    if !among(kind, "complete busy flows") { button(s, mut v, mut p, "cancel", "Cancel", ButtonLook { kind: .Subtle, w }, act("pairBack")) }
+}
+
+// Help. The form is `help`.
+
+priv fn help_open(mut s: State, report: bool) {
+    form_clear(mut s, "help")
+    s.set("help", "1")
+    s.set("help:version", "1")
+    if report { s.set("help:report", "1"); s.want_focus = "help:subject" }
+}
+priv fn help_info(s: State) -> str { "Bleeper $VERSION · Linux · ${if s.prop("chat.canBridge").yes() { "Beeper SDK" } else { "Matrix" }}" }
+priv fn help_text(s: State) -> str { "${s.edit("help:body").trim()}${if s.on("help:version") { "\n\n${help_info(s)}" } else { "" }}" }
+priv fn help_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let w = p.w
+    let h = p.h
+    let report = s.on("help:report")
+    window(s, mut v, mut p, l.paper) { mut v, mut p =>
+        v.row("title", ui.Box { h: .Fixed(49.0), align: .Center, justify: .Center }) { mut v =>
+            say(s, mut v, mut p, "t", if report { "Report a Problem" } else { "Help" }, 14.0, SEMIBOLD, l.ink)
+        }
+        place(mut v, "x", w - 41.0, 8.0, 32.0, 32.0) { mut v => icon_button(s, mut v, mut p, "b", "x", IconLook { hint: "Close" }, .Shut { win: "help" }) }
+        if report {
+            place(mut v, "back", 9.0, 8.0, 32.0, 32.0) { mut v =>
+                icon_button(s, mut v, mut p, "b", "chevron-left", IconLook { hint: "Back" }, set("help:report", ""))
+            }
+        }
+        place(mut v, "page", 0.0, 50.0, w, h - 50.0) { mut v =>
+            if !report {
+                let iw = w - 32.0
+                let find = lower(s.edit("help:find"))
+                let topics: [(str, str, str, str); 7] = [
+                    ("Getting started", "Using Beeper on desktop", "book-open", "https://help.beeper.com/quick-references/desktop-getting-started-guide")
+                    ("Connect an account", "Add or reconnect a chat network", "at-sign", "Accounts")
+                    ("Restore messages", "Verify this device or enter your recovery key", "key-round", "Restore")
+                    ("Hotkeys", "Find or change a keyboard shortcut", "keyboard", "Hotkeys")
+                    ("Voice transcriptions", "Talk to Type and voice notes", "mic", "https://help.beeper.com/en_US/beeper-plus/voice-transcriptions")
+                    ("Subscription help", "Payments, billing and plans", "credit-card", "Beeper Plus")
+                    ("Service status", "Check for network outages", "activity", "https://beeperstatus.com/")
+                ]
+                pane(mut v, p.win.clone(), "links", ui.Box { h: .Fill, gap: 22.0, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 40.0 } }) { mut v =>
+                    input(s, mut v, mut p, "help:find", FieldBox { w: iw, glyph: "search", hint: "Search help", clear: true })
+                    v.col("topics", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                        let any = false
+                        for t in topics {
+                            if find.is_empty() || spot(lower("${t.0} ${t.1}"), find) is .Some(_) {
+                                any = true
+                                item_row(s, mut v, mut p, t.0, iw, RowLook { label: t.0.clone(), detail: t.1.clone(), glyph: t.2.clone(), arrow: true },
+                                    if t.3.starts_with("https:") { web(t.3) } else { act("helpGo", t.3) })
+                            }
+                        }
+                        if !any {
+                            v.col("none", ui.Box { pad: ui.Insets.all(9.0) }) { mut v =>
+                                say(s, mut v, mut p, "t", "No matching articles", 13.0, REGULAR, l.sub)
+                            }
+                        }
+                    }
+                    sheet(s, mut v, mut p, "more", iw, "", { mut v, mut p, w =>
+                        link_line(s, mut v, mut p, "a", w, "Open Beeper Help Center", web("https://help.beeper.com/"), true)
+                        link_line(s, mut v, mut p, "b", w, "Report a problem", act("helpForm"))
+                    })
+                }
+            } else {
+                let iw = w - 40.0
+                let subject = s.edit("help:subject").trim()
+                let body = s.edit("help:body").trim()
+                pane(mut v, p.win.clone(), "form", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 40.0 } }) { mut v =>
+                    say(s, mut v, mut p, "t", "What went wrong?", 15.0, SEMIBOLD, l.ink)
+                    input(s, mut v, mut p, "help:subject", FieldBox { w: iw, hint: "Short summary" })
+                    memo(s, mut v, mut p, "help:body", iw, 156.0, 230.0, "What were you doing? What did you expect to happen?")
+                    para(s, mut v, mut p, "care", "Leave out passwords, verification codes, recovery keys and private messages. Attach a screenshot in your email app if needed.", 13.0, REGULAR, l.sub, iw, 0, .Start, 1.26)
+                    sheet(s, mut v, mut p, "info", iw, "",
+                        { mut v, mut p, w => setting(s, mut v, mut p, "a", w,
+                                Set { label: "Include device information", about: help_info(s), flip: flip_of(s.on("help:version")) },
+                                flip_var(s, "help:version")) })
+                    para(s, mut v, mut p, "look", "Review your draft before sending it to Beeper support. Bleeper is an independent client.", 13.0, REGULAR,
+                        l.sub, iw, 0, .Start, 1.26)
+                    v.row("b", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+                        button(s, mut v, mut p, "a", "Copy report", ButtonLook { off: body.is_empty() },
+                            act("copy", "${s.edit("help:subject")}\n${help_text(s)}"))
+                        button(s, mut v, mut p, "b", "Open email draft", ButtonLook { kind: .Primary, off: subject.is_empty() || body.is_empty() },
+                            web("mailto:help@beeper.com?subject=${percent(s.edit("help:subject"))}&body=${percent(help_text(s))}"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// An app asking to connect.
+
+priv fn approval(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let r = s.prop("integrations.approval")
+    if !r.has("id") || !p.win.is_empty() { return }
+    let l = p.look
+    let file = r.has("path")
+    let write = s.var("approve:write") == r.s("id")
+    let name = or(r.s("name"), "An app")
+    pop_card(s, mut v, mut p, "approve", 430.0, 22.0, .Tick) { mut v, mut p, w =>
+        glyph(mut v, "g", "shield-check", 28.0, l.blue)
+        say(s, mut v, mut p, "t", if file { "Attach a local image?" } else { "Allow this app to connect?" }, 19.0, SEMIBOLD, l.ink)
+        para(s, mut v, mut p, "a", if file { "$name wants to add this image to a draft in ${r.s("chat")}." } else { "$name wants to read your messages, contacts and attachments in Bleeper." }, 13.0, REGULAR, l.ink, w)
+        note(s, mut v, mut p, "b", if file { "Review the path before allowing access. You can edit the draft before sending." } else { "Only allow a request you started. Check the return address." }, w)
+        v.col("at", ui.Box { style: v.style(ui.Style { radius: 7.0, bg: .Some(l.soft) }), h: .Hug, pad: ui.Insets.all(10.0) }) { mut v =>
+            para(s, mut v, mut p, "t", or(r.s("path"), r.s("redirect")), 12.0, MONO, l.ink, w - 20.0, 6)
+        }
+        if r.b("wantsWrite") {
+            v.row("w", ui.Box { h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+                toggle(mut v, p, "f", write, set("approve:write", if write { "" } else { r.s("id") }))
+                say(s, mut v, mut p, "t", "Allow sending and changing messages", 13.0, REGULAR, l.ink)
+            }
+        }
+        v.row("go", ui.Box { h: .Hug, gap: 8.0, justify: .End }) { mut v =>
+            button(s, mut v, mut p, "n", "Deny", ButtonLook {}, act("approve", ""))
+            button(s, mut v, mut p, "y", if file { "Attach Image" } else if write { "Allow read and write" } else { "Allow read only" },
+                ButtonLook { kind: .Primary }, act("approve", "1"))
+        }
+    }
+}

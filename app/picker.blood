@@ -1,0 +1,468 @@
+namespace bleeper
+
+// Choosing emoji, GIFs and stickers. The form is `pop`. The state's `picker`
+// says for whom: a chat view, what to choose, and the message to react to.
+
+pub struct GridRow { head: str = "", items: Vec<J> = [], group: i64 = -1 }
+priv const GROUPS: [(i64, str, str); 8] = [(0, "Smileys & People", "smile"), (3, "Animals & Nature", "cat"), (4, "Food & Drink", "apple"),
+    (6, "Activity", "trophy"), (5, "Travel & Places", "navigation"), (7, "Objects", "lightbulb"), (8, "Symbols", "shapes"), (9, "Flags", "flag")]
+
+priv fn picker_parts(s: State) -> (str, str, str) { let (k, rest) = split_two(s.var("picker")); let (mode, id) = split_two(rest); (k, mode, id) }
+priv fn picker_open(mut s: State, a: str) needs { Wire } {
+    form_clear(mut s, "pop")
+    s.menus.clear()
+    s.set("picker", a)
+    s.pop_win = s.here.clone()
+    s.set("pop:where", s.var("pickerAt"))
+    s.set("pickerAt", "")
+    s.set("pop:page", "1")
+    put(mut s, "pop:query", "")
+    s.want_focus = "pop:query"
+    if picker_parts(s).1 == "gif" { gif_find(mut s) }
+}
+priv fn picker_close(mut s: State) {
+    let (k, _, _) = picker_parts(s)
+    s.set("picker", "")
+    form_clear(mut s, "pop")
+    s.grid.clear()
+    s.want_focus = if k == "prefs" { "root:prefs" } else if s.on("gallery") { "root:${s.here}" } else { field_of(k) }
+}
+priv fn gif_find(mut s: State) needs { Wire } {
+    s.serial += 1
+    s.set("pop:request", "${s.serial}")
+    s.set("pop:loading", "1")
+    s.set("pop:issue", "")
+    s.link.tell("chat", "gifSearch", "${q(s.edit("pop:query").trim())},${s.var("pop:page")},${s.serial}")
+}
+/// Custom emoji this choice may use. Networks that only accept standard emoji
+/// can't receive custom reactions.
+priv fn custom_emoji(s: State, mut p: Pen, k: str, mode: str, id: str) -> Vec<J> {
+    if mode == "react" {
+        let row = room_of(s, message_of(s, k, id).s("room"))
+        if !among(row.s("network"), "beeper matrix") && !row.get("features").b("custom_emoji_reactions") { return [] }
+    }
+    [json("{\"name\":${q(e.s("name"))},\"src\":${q(e.s("src"))},\"text\":${q(if mode == "react" { e.s("src") } else { ":${e.s("name")}:" })}}") for e in ask(s,
+        mut p, "customEmoji", "").items()]
+}
+priv fn in_rows(mut rows: Vec<GridRow>, items: Vec<J>, cols: u64, group: i64) {
+    let i: u64 = 0
+    while i < items.len() { rows.push(GridRow { items: [items[k].clone() for k in i..min(items.len(), i + cols)], group }); i += cols }
+}
+priv fn rank(name: str, text: str) -> u64 { if name == text { 0 } else if name.starts_with(text) { 1 } else { 2 } }
+/// Lays the choices out in rows, once per search.
+priv fn picker_grid(s: State, mut p: Pen, k: str, mode: str, id: str) {
+    let text = lower(s.edit("pop:query").trim())
+    if mode == "gif" {
+        let mark = "gif ${hash_of(s.var("pop:gifs"))}"
+        if p.grid_key == mark { return }
+        let rows: Vec<GridRow> = []
+        in_rows(mut rows, s.json("pop:gifs").items(), 2, -1)
+        p.grid = move rows
+        p.grid_key = mark
+        return
+    }
+    if mode == "sticker" {
+        let answer = ask(s, mut p, "stickerPacks", q(talk_of(s, k).to))
+        let pack = s.var("pop:pack")
+        let mark = "sticker $text $pack ${answer.raw.len()}"
+        if p.grid_key == mark { return }
+        let list: Vec<J> = []
+        let seen: Vec<str> = []
+        for e in answer.items() {
+            if !pack.is_empty() && e.s("key") != pack { continue }
+            for one in e.list("items") {
+                if seen.contains(one.s("src")) { continue }
+                if !text.is_empty() && spot(lower("${one.s("name")} ${one.s("keywords")} ${e.s("name")}"), text) is .None { continue }
+                seen.push(one.s("src"))
+                list.push(one.clone())
+            }
+        }
+        let rows: Vec<GridRow> = []
+        in_rows(mut rows, list, 4, -1)
+        p.grid = move rows
+        p.grid_key = mark
+        return
+    }
+    let skin = s.pref().i("skin")
+    let custom = custom_emoji(s, mut p, k, mode, id)
+    let .Some(all) = ask_later(s, mut p, "=emojis", if text.is_empty() { "\"\",-1,$skin,0" } else { "${q(text)},-1,$skin,270" }) else {
+        // The last matches stay up meanwhile, but not another tab's.
+        if !p.grid_key.starts_with("emoji ") { p.grid.clear(); p.grid_key = "" }
+        return
+    }
+    let recent = s.pref().get("recentEmoji").raw
+    let mark = "emoji $text $skin ${custom.len()} ${all.raw.len()} ${if text.is_empty() { recent } else { "" }}"
+    if p.grid_key == mark { return }
+    let rows: Vec<GridRow> = []
+    if !text.is_empty() {
+        let ranks: [Vec<J>; 3] = [[], [], []]
+        for e in custom { if spot(lower(e.s("name")), text) is .Some(_) { let n = lower(e.s("name")); ranks[rank(n, text)].push(e.clone()) } }
+        for e in all.items() { let n = e.s("name"); ranks[rank(n, text)].push(e.clone()) }
+        let list: Vec<J> = []
+        for r in 0..3u64 { for e in ranks[r] { list.push(e.clone()) } }
+        in_rows(mut rows, list, 9, -1)
+    } else {
+        let used = [json("{\"text\":${q(e)},\"name\":\"Recently Used\"}") for e in json(recent).texts()]
+        if !used.is_empty() { rows.push(GridRow { head: "Recently Used" }); in_rows(mut rows, [used[i].clone() for i in 0..min(18, used.len())], 9, -1) }
+        if !custom.is_empty() { rows.push(GridRow { head: "Custom" }); in_rows(mut rows, custom, 9, -1) }
+        let groups: Map<i64, Vec<J>> = Map.new()
+        for e in all.items() { let g = e.i("group"); if g == 1 { g = 0 }; let list = groups.remove(g) ?? []; list.push(e.clone()); groups.insert(g, move list) }
+        for i in 0..GROUPS.len() {
+            let g = GROUPS[i]
+            rows.push(GridRow { head: g.1.clone(), group: i.to_i64() })
+            if groups.lookup(g.0) is .Some(list) { in_rows(mut rows, list, 9, i.to_i64()) }
+        }
+    }
+    p.grid = move rows
+    p.grid_key = mark
+}
+priv fn picker(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("picker") || s.pop_win != p.win { return }
+    let l = p.look
+    let (k, mode, id) = picker_parts(s)
+    let emoji = among(mode, "emoji react pref")
+    let gif = mode == "gif"
+    let w = min(354.0, p.w - 16.0)
+    let h = min(436.0, p.h - 16.0)
+    picker_grid(s, mut p, k, mode, id)
+    let (px_, py_) = split_two(s.var("pop:where"))
+    let foot = s.rects.lookup("foot:$k")
+    let ax: f32 = if !px_.is_empty() { decimal(px_).to_f32() } else { match foot { .Some(r) => r.x + r.w - 98.0, .None => p.w / 2.0 } }
+    let ay: f32 = if !py_.is_empty() { decimal(py_).to_f32() } else { match foot { .Some(r) => r.y + 8.0, .None => p.h / 2.0 } }
+    let x = clamp(ax + 14.0 - w / 2.0, 8.0, p.w - w - 8.0)
+    let y = if ay >= h + 12.0 { ay - h - 6.0 } else { max(8.0, min(p.h - h - 8.0, ay + 34.0)) }
+    let rows = p.grid.len()
+    let cols: u64 = if emoji { 9 } else if gif { 2 } else { 4 }
+    let foot_h: f32 = if emoji { 69.0 } else { 54.0 }
+    let gw = w - 24.0
+    let gh = h - 96.0 - foot_h
+    let cell = std.f32.floor(gw / cols.to_f32())
+    let row_h: f32 = if emoji { 36.0 } else if gif { 102.0 } else { 80.0 }
+    let at = s.num("pop:at", -1)
+    let fetching = s.on("pop:fetching")
+    let loading = s.on("pop:loading") || emoji && p.grid_key.is_empty()
+    let provider = if gif { ask(s, mut p, "=gifProvider", "").text() } else { "" }
+    let query = s.edit("pop:query")
+    let sample = s.json("pop:sample")
+    let st = v.style(ui.Style { bg: .Some(l.paper), radius: 10.0, border_w: 1.0, border: .Some(l.outline), clip_children: true, ..shadowed(l, 16.0) })
+    let line = v.style(ui.Style { bg: .Some(l.outline) })
+    veil_lift(mut v, mut p, "picker", CLEAR, 6.0, act("popClose")) { mut v, mut p => v.col("at", corner(x, y, w, h)) { mut v =>
+        v.stack("card", ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+            if emoji {
+                let top = 0
+                // The tab of the first row in view.
+                let off = (p.places.lookup("pop") ?? Spot {}).off
+                let i = min(((off + 8.0) / row_h).to_u64(), if rows > 0 { rows - 1 } else { 0 })
+                if query.is_empty() && rows > 0 { for r in 0..i + 1 { if p.grid[r].group >= 0 { top = p.grid[r].group } } }
+                let tw = std.f32.floor((w - 26.0) / 8.0)
+                let bar = v.style(ui.Style { radius: 2.0, bg: .Some(l.blue), transition: .Curve(M_PILL) })
+                v.row("tabs", ui.Box { h: .Fixed(43.0), pad: ui.Insets { left: 13.0, top: 2.0 } }) { mut v =>
+                    for g in 0..GROUPS.len() {
+                        let on = top == g.to_i64()
+                        v.stack_ix(g, fixed(tw, 41.0)) { mut v =>
+                            icon_button(s, mut v, mut p, "b", GROUPS[g].2,
+                                IconLook { size: tw, h: 41.0, ink: if on { l.blue } else { l.sub }, hint: GROUPS[g].1.clone() }, act("popGroup", "$g"))
+                            if on {
+                                place(mut v, "u", 4.0, 38.0, tw - 8.0, 3.0) { mut v =>
+                                    v.rect("r", ui.Box { style: bar, ..fixed(tw - 8.0, 3.0) })
+                                    v.shared("pop-tab")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                v.row("title", ui.Box { h: .Fixed(43.0), align: .Center, gap: 3.0, pad: ui.Insets { left: 16.0, right: 8.0 } }) { mut v =>
+                    say(s, mut v, mut p, "t", if gif { "GIFs" } else { "Stickers" }, 15.0, SEMIBOLD, l.ink)
+                    v.space()
+                    if !gif {
+                        let packs = ask(s, mut p, "stickerPacks", q(talk_of(s, k).to)).items()
+                        let list: Vec<(str, str)> = [("", "All packs")]
+                        for e in packs { list.push((e.s("key"), e.s("name"))) }
+                        let now = s.var("pop:pack")
+                        if !packs.is_empty() {
+                            choice(s, mut v, mut p, "p", label_in(list, now, "All packs"), choices(now, "popPack", "", list),
+                                ChoiceLook { w: w - 169.0, h: 31.0 })
+                        }
+                        icon_button(s, mut v, mut p, "s", "settings", IconLook { hint: "Manage sticker packs" }, act("popStickers"))
+                    }
+                    icon_button(s, mut v, mut p, "x", "x", IconLook {}, act("popClose"))
+                }
+            }
+            place(mut v, "l1", 0.0, 43.0, w, 1.0) { mut v => v.rect("r", ui.Box { style: line, ..fixed(w, 1.0) }) }
+            place(mut v, "find", 13.0, 53.0, w - 26.0, 37.0) { mut v =>
+                input(s, mut v, mut p, "pop:query",
+                    FieldBox { w: w - 26.0, h: 37.0, round: 11.0, glyph: "search", clear: true, off: fetching,
+                        hint: if gif { "Search $provider" } else { "Search" } })
+            }
+            place(mut v, "grid", 12.0, 96.0, gw, gh) { mut v =>
+                if rows == 0 {
+                    if !loading {
+                        v.col("none", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+                            para(s, mut v, mut p, "t", if s.on("pop:issue") { s.var("pop:issue") } else if emoji || gif
+                                    || !query.is_empty() { "No matches" } else { "Add a sticker pack in Settings,\nor choose an image below." }, 13.0, REGULAR,
+                                l.hint, gw - 20.0, 0, .Center)
+                        }
+                    }
+                }
+                else {
+                    let tall: Vec<f32> = [row_h for _ in 0..rows]
+                    vlist(s, mut v, mut p, "pop", gw, gh, tall) { mut v, mut p, r =>
+                        let row = p.grid[r].clone()
+                        if !row.head.is_empty() {
+                            v.row("h", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+                                say(s, mut v, mut p, "t", row.head, 14.0, MEDIUM, l.ink)
+                            }
+                            return
+                        }
+                        v.row("r", ui.Box { h: .Fill }) { mut v => for c in 0..row.items.len() {
+                            let e = row.items[c]
+                            let n = (r * cols + c).to_i64()
+                            grid_cell(s, mut v, mut p, e, n, at == n, cell, row_h, emoji)
+                        } }
+                    }
+                }
+            }
+            place(mut v, "foot", 0.0, h - foot_h, w, foot_h) { mut v => v.col("f", ui.Box { h: .Fill }) { mut v =>
+                v.rect("r", ui.Box { style: line, ..fixed(w, 1.0) })
+                v.row("c", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: if emoji { 12.0 } else { 14.0 }, right: 11.0 } }) { mut v =>
+                    if emoji {
+                        v.col("e", centred(39.0, 39.0)) { mut v =>
+                            if sample.has("src") {
+                                emoji_image(s, mut v, mut p, "i", sample.s("src"), 34.0)
+                            } else {
+                                say_own(s, mut v, mut p, "t", or(sample.s("text"), "☝️"), 28.0, REGULAR, l.ink)
+                            }
+                        }
+                        say(s, mut v, mut p, "n", or(sample.s("name"), "Pick an emoji…"), if sample.has("name") { 13.0 } else { 20.0 }, REGULAR,
+                            l.hint, w - 160.0)
+                        v.space()
+                        if s.prop("chat.canBridge").yes() { icon_button(s, mut v, mut p, "add", "plus", IconLook { hint: "Add Custom Emoji" }, act("popAdd")) }
+                        let tones = "#ffc421 #ffdbb4 #eebe9c #c68660 #996045 #704538"
+                        let skin = std.text.split(tones, " ")[min(5, max(0, s.pref().i("skin"))).to_u64()].clone()
+                        v.row("skin", ui.Box { style: v.style(ui.Style { radius: 21.0, hover_bg: .Some(l.hover) }), ..centred(42.0, 42.0) }) { mut v =>
+                            v.rect("c", ui.Box { style: v.style(ui.Style { radius: 8.5, bg: .Some(parse_color(skin, l.input)), border_w: 1.0,
+                                border: .Some(l.outline) }), ..fixed(17.0, 17.0) })
+                        }
+                        opens(mut v, p.roll, "popSkin", "")
+                    } else {
+                        let issue = s.var("pop:issue")
+                        let t = if fetching {
+                            "Downloading…"
+                        } else if loading {
+                            "Searching…"
+                        } else if rows > 0 && !issue.is_empty() {
+                            issue.clone()
+                        } else if sample.has("caption") {
+                            "Includes credit on send"
+                        } else if sample.has("name") {
+                            sample.s("name")
+                        } else if gif {
+                            "Powered by $provider"
+                        } else {
+                            "Stickers"
+                        }
+                        say(s, mut v, mut p, "n", t, 13.0, REGULAR, l.hint, w - 120.0)
+                        v.space()
+                        if !gif || s.on("pop:more") || !issue.is_empty() {
+                            button(s, mut v, mut p, "b", if !gif { "Choose…" } else if !issue.is_empty() { "Retry" } else { "More" },
+                                ButtonLook { off: loading || fetching }, act(if gif { "popMore" } else { "popFile" }))
+                        }
+                    }
+                }
+            } }
+        }
+        v.on_input() { move e => match e.kind { .Down { button: _, clicks: _ } => .Take, _ => .Pass } }
+    } }
+}
+priv fn grid_cell(s: State, mut v: ui.View<Msg>, mut p: Pen, e: J, n: i64, on: bool, w: f32, h: f32, emoji: bool) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: 7.0, clip_children: true, bg: .Some(if on { l.selected } else if emoji { CLEAR } else { l.input }),
+        hover_bg: .Some(l.selected), transition: .Curve(M_QUICK) })
+    v.col_ix(n.to_u64(), ui.Box { pad: ui.Insets.all(1.0), ..fixed(w, h) }) { mut v =>
+        v.row("c", ui.Box { style: st, ..centred(w - 2.0, h - 2.0) }) { mut v =>
+            v.on_click(act("popPick", e.raw))
+            if emoji {
+                if e.has("src") { emoji_image(s, mut v, mut p, "i", e.s("src"), 26.0) } else {
+                    let side: f32 = 26.0
+                    let a = px(s, side)
+                    if picture(s, mut p, "e|$a|${e.s("text")}", "\"emoji\":${q(e.s("text"))},\"w\":$a,\"h\":$a") is .Some(im) {
+                        v.image("p", ui.Size { w: side, h: side }, im.0)
+                    }
+                }
+            } else {
+                let src = or(e.s("preview"), e.s("src"))
+                let plain = !e.has("preview") && !e.has("id")
+                let file = if plain { file_of(s, mut p, src) } else { s.files.lookup("m:$src") ?? "" }
+                if !plain && file.is_empty() && !src.is_empty() {
+                    p.wants.push(if e.has("preview") { .Preview { url: src.clone() } } else { .Media { room: e.s("room"), id: e.s("id"), key: src.clone(),
+                        thumb: false } })
+                }
+                let aw = px(s, w - 10.0)
+                let ah = px(s, h - 10.0)
+                let moves = on && s.pref().b("animate")
+                if file.is_empty() { if s.on("failed:$src") { glyph(mut v, "g", "image", 18.0, l.hint) } }
+                else if picture(s, mut p, "g|$aw|$ah|$moves|$file", "\"file\":${q(file)},\"w\":$aw,\"h\":$ah,\"animate\":$moves") is .Some(im) {
+                    let k = min(1.0, min((w - 10.0) * s.scale / im.1, (h - 10.0) * s.scale / im.2)) / s.scale
+                    v.image("p", ui.Size { w: im.1 * k, h: im.2 * k }, im.0)
+                }
+            }
+        }
+        if emoji && e.has("src") { context(mut v, p.roll, "popCustom", e.s("name")) }
+        let roll = p.roll.clone()
+        v.on_input() { move ev =>
+            match ev.kind {
+                .Move => if on { .Pass } else { .Send(.Many { list: [set("pop:at", "$n"), set("pop:sample", e.raw), set("pop:keys", "")] }) }
+                _ => rolled(roll, ev.kind)
+            }
+        }
+    }
+}
+priv fn picker_pick(mut s: State, e: J) needs { Wire } {
+    if s.on("pop:fetching") { return }
+    let (k, mode, id) = picker_parts(s)
+    if mode == "pref" { perform(mut s, "prefPick", e.s("text"), ""); return }
+    if among(mode, "emoji react") {
+        let text = e.s("text")
+        if text.is_empty() { return }
+        picker_close(mut s)
+        if mode == "react" {
+            let m = any_message(s, k, id)
+            react(mut s, k, m, text)
+        } else {
+            if !e.has("src") { used_emoji(mut s, text) }
+            insert_text(mut s, k, text)
+        }
+        return
+    }
+    s.serial += 1
+    s.set("pop:request", "${s.serial}")
+    s.set("pop:fetching", "${s.now + 28000}")
+    s.set("pop:chosen", e.raw)
+    s.set("pop:target", talk_of(s, k).to)
+    if mode == "gif" { s.link.tell("chat", "getGif", "${q(e.s("url"))},${s.serial}") } else { s.link.tell("chat", "prepareSticker", "${e.raw},${s.serial}") }
+}
+/// Puts a finished GIF or sticker with the message being written.
+priv fn picker_add(mut s: State, k: str, file: str, e: J, sticker: bool, target: str) needs { Wire } {
+    let c = talk_of(s, k)
+    if c.to != target { s.link.tell("chat", "discardRecording", q(file)); return }
+    let name = if sticker { or(e.s("name"), base_name(file)) } else { "Animation.gif" }
+    let credit = e.s("caption")
+    let quick = !sticker && s.pref().b("sendGIF") && !populated(s, k) && !in_edit(c) && credit.is_empty()
+    let entry = s.link.chat("draftAttachment", q(file))
+    if !entry.has("id") { toast(mut s, "Couldn’t open the image."); return }
+    let kept: Vec<str> = ["${q(m.0)}:${m.1.raw}" for m in entry.members() if !among(m.0, "name filename kind credit sticker")]
+    let whole = json("{${std.text.join(kept, ",")},\"name\":${q(name)},\"filename\":${q(name)},\"kind\":\"image\",\"credit\":${q(credit)},\"sticker\":$sticker,\"stickerSource\":${or(e.get("source").raw, "{}")},\"stickerBridge\":${or(e.get("bridged").raw, "{}")}}")
+    with_talk(mut s, k) { mut c => c.files.push(whole.clone()) }
+    save_parts(mut s, k)
+    if quick { send_now(mut s, k) } else { s.want_focus = field_of(k) }
+}
+priv fn picker_move(mut s: State, by_row: i64, by_cell: i64) {
+    let n = s.grid.len().to_i64()
+    if n == 0 { return }
+    let cols: i64 = match picker_parts(s).1 { "gif" => 2, "sticker" => 4, _ => 9 }
+    let at = s.num("pop:at", -1)
+    let r: i64 = 0
+    let c: i64 = 0
+    if at >= 0 { let i = at + by_cell; if i < 0 { return }; r = i / cols + by_row; c = i % cols }
+    let way: i64 = if by_row < 0 || by_cell < 0 { -1 } else { 1 }
+    while r >= 0 && r < n && (s.grid[r.to_u64()].items.is_empty() || by_cell > 0 && c >= s.grid[r.to_u64()].items.len().to_i64()) {
+        r += way
+        if by_cell > 0 { c = 0 }
+    }
+    if r < 0 || r >= n { return }
+    let row = s.grid[r.to_u64()].clone()
+    c = min(c, row.items.len().to_i64() - 1)
+    s.set("pop:at", "${r * cols + c}")
+    s.set("pop:sample", row.items[c.to_u64()].raw)
+    s.set("pop:keys", "1")
+    reveal(mut s, "pop", r)
+}
+priv fn picker_key(mut s: State, name: str) -> bool needs { Wire } {
+    match name {
+        "Down" => picker_move(mut s, 1, 0)
+        "Up" => picker_move(mut s, -1, 0)
+        "Left" => picker_move(mut s, 0, -1)
+        "Right" => picker_move(mut s, 0, 1)
+        "Return" => { if !s.on("pop:at") { picker_move(mut s, 0, 0) }; if s.on("pop:sample") { let e = s.json("pop:sample"); picker_pick(mut s, e) } }
+        _ => return false
+    }
+    true
+}
+/// Scrolls to the start of a group of emoji.
+priv fn group_top(mut s: State, a: str) {
+    let row: f32 = 0.0
+    let group = number(a)
+    s.set("pop:group", "")
+    if group > 0 { for i in 0..s.grid.len() { if s.grid[i].group == group && !s.grid[i].head.is_empty() { row = i.to_f32(); break } } }
+    s.serial += 1
+    s.set("off:pop", "${row * 36.0} ${s.serial}")
+}
+priv fn picker_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "picker" => picker_open(mut s, a)
+        "popClose" => picker_close(mut s)
+        "popPick" => picker_pick(mut s, json(a))
+        "popGroup" => {
+            // Matches of a search have no groups: the whole list has to be back first.
+            let found = !s.edit("pop:query").trim().is_empty()
+            put(mut s, "pop:query", "")
+            s.set("pop:at", "")
+            if found { s.set("pop:group", a) } else { group_top(mut s, a) }
+            s.want_focus = "pop:query"
+        }
+        "popPack" => { s.set("pop:pack", b); s.set("pop:at", ""); to_top(mut s, "pop"); s.want_focus = "pop:query" }
+        "popStickers" => { picker_close(mut s); open_settings(mut s, "Stickers", false) }
+        "popMore" => { if !s.on("pop:issue") { let n = s.num("pop:page", 1); s.set("pop:page", "${n + 1}") }; gif_find(mut s) }
+        "popFile" => {
+            let (k, _, _) = picker_parts(s)
+            choose_files(mut s, "sticker $k", "open", "Choose Sticker", "Images (*.gif *.png *.webp *.jpg *.jpeg *.avif)")
+        }
+        "popAdd" => choose_files(mut s, "emoji", "open", "Choose Emoji Image", "Images (*.png *.gif *.webp *.jpg *.jpeg)")
+        "popForget" => s.link.tell("chat", "saveEmoji", "${q(a)},\"\"")
+        "uploadEmoji" => {
+            let name = b.trim()
+            if name.starts_with(":") { name = name[1..name.len()].clone() }
+            if name.ends_with(":") { name = name[0..name.len() - 1].clone() }
+            s.link.tell("chat", "uploadEmoji", "${q(name)},${q(a)}")
+        }
+        _ => return false
+    }
+    true
+}
+priv fn picker_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    match op {
+        "popSkin" => {
+            let now = s.pref().i("skin")
+            let tones = std.text.split("👋 👋🏻 👋🏼 👋🏽 👋🏾 👋🏿", " ")
+            show_menu(mut s, [option(tones[i], now == i.to_i64(), pref("skin", "$i")) for i in 0..tones.len()], x, y, 95.0, y)
+        }
+        "popCustom" => show_menu(mut s, [item("Remove :$a:", act("popForget", a), "", "trash-2", true)], x, y, 215.0)
+        _ => return false
+    }
+    true
+}
+priv fn picker_heard(mut s: State, name: str, args: Vec<J>) -> bool needs { Wire } {
+    if !among(name, "gifResults attachmentReady") { return false }
+    let mine = s.on("picker") && args[0].raw == s.var("pop:request")
+    if name == "gifResults" {
+        if !mine { return true }
+        s.set("pop:loading", "")
+        s.set("pop:more", if args[2].yes() { "1" } else { "" })
+        s.set("pop:issue", args[3].text())
+        let all: Vec<J> = if s.var("pop:page") == "1" { [] } else { s.json("pop:gifs").items() }
+        for e in args[1].items() { all.push(e.clone()) }
+        s.set("pop:gifs", raw_list(all))
+        return true
+    }
+    let file = args[1].text()
+    if !mine || !s.on("pop:fetching") { if !file.is_empty() { s.link.tell("chat", "discardRecording", q(file)) }; return true }
+    s.set("pop:fetching", "")
+    if file.is_empty() { s.set("pop:issue", args[2].text()); return true }
+    let e = s.json("pop:chosen")
+    let target = s.var("pop:target")
+    let (k, mode, _) = picker_parts(s)
+    picker_close(mut s)
+    picker_add(mut s, k, file, e, mode != "gif", target)
+    true
+}

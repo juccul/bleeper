@@ -1,0 +1,296 @@
+namespace engine
+
+/// The desktop's message bus: calls to other programs, their signals, and
+/// the objects the engine offers. Values travel as V: a dictionary is an
+/// object, a structure a list, and a variant is written with `variant`.
+pub struct Bus {
+    pipe: Pipe = Pipe {}
+    calls: Map<str, V> = Map.new()
+    serial: i64 = 0
+    greeted: bool = false
+    name: str = ""
+}
+pub fn variant(sig: str, move v: V) -> V { obj().ks("sig", sig).kv("v", move v) }
+pub fn options(items: Vec<(str, str, V)>) -> V { let o = obj(); for (k, s, v) in items { o.set(k, variant(s, v.clone())) }; o }
+
+priv fn pad(mut b: std.bytes.Bytes, n: u64) { while b.len() % n != 0 { b.push_byte(0) } }
+priv fn put32(mut b: std.bytes.Bytes, n: i64) { for k in 0..4i64 { b.push_byte(((n >> k * 8) & 255).to_u8()) } }
+priv fn set32(mut b: std.bytes.Bytes, at: u64, n: i64) { let s = b.slice_mut(at, at + 4); for k in 0..4i64 { s[k.to_u64()] = ((n >> k * 8) & 255).to_u8() } }
+priv fn align_of(c: u8) -> u64 { match c { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 } }
+/// The length of the first complete type of a signature.
+priv fn type_end(s: str, at: u64) -> u64 {
+    if at >= s.len() { return at }
+    let c = s.byte(at)
+    if c == 'a' { return type_end(s, at + 1) }
+    if c != '(' && c != '{' { return at + 1 }
+    let depth: i64 = 0
+    for i in at..s.len() {
+        let d = s.byte(i)
+        if d == '(' || d == '{' { depth += 1 }
+        if d == ')' || d == '}' { depth -= 1; if depth == 0 { return i + 1 } }
+    }
+    s.len()
+}
+priv fn write_one(mut b: std.bytes.Bytes, sig: str, v: V) {
+    if sig.is_empty() { return }
+    match sig.byte(0) {
+        'y' => b.push_byte((v.int() & 255).to_u8())
+        'b' => { pad(mut b, 4); put32(mut b, if v.bool() { 1 } else { 0 }) }
+        'n' | 'q' => { pad(mut b, 2); b.push_byte((v.int() & 255).to_u8()); b.push_byte((v.int() >> 8 & 255).to_u8()) }
+        'i' | 'u' | 'h' => { pad(mut b, 4); put32(mut b, v.int()) }
+        'x' | 't' => { pad(mut b, 8); for k in 0..8i64 { b.push_byte(((v.int() >> k * 8) & 255).to_u8()) } }
+        'd' => { pad(mut b, 8); let n = std.f64.to_bits(v.float()); for k in 0..8u64 { b.push_byte(((n >> k * 8) & 255).to_u8()) } }
+        's' | 'o' => { pad(mut b, 4); let t = v.str(); put32(mut b, t.len().to_i64()); b.push_str(t); b.push_byte(0) }
+        'g' => { let t = v.str(); b.push_byte(t.len().to_u8()); b.push_str(t); b.push_byte(0) }
+        'v' => { let s = or(v.s("sig"), "s"); b.push_byte(s.len().to_u8()); b.push_str(s); b.push_byte(0); write_one(mut b, s, v.get("v")) }
+        '(' => { pad(mut b, 8); let items = v.items(); write_all(mut b, sig[1..sig.len() - 1].clone(), items) }
+        'a' => {
+            let inner = sig[1..sig.len()].clone()
+            pad(mut b, 4)
+            let at = b.len()
+            put32(mut b, 0)
+            pad(mut b, align_of(inner.byte(0)))
+            let start = b.len()
+            if inner.starts_with("{") {
+                let kind = inner[1..2].clone()
+                let value = inner[2..inner.len() - 1].clone()
+                for k in v.keys {
+                    pad(mut b, 8)
+                    write_one(mut b, kind, if kind == "s" || kind == "o" { txt(k) } else { num(to_int(k)) })
+                    write_one(mut b, value, v.get(k))
+                }
+            } else if inner == "y" && v.kind == 's' { b.push_bytes((std.enc.base64_decode_vec(std.bytes.of_str(v.t).view_of(), .Standard) ?? []).view_of()) }
+            else { for x in v.vals { write_one(mut b, inner, x) } }
+            let size = b.len() - start
+            set32(mut b, at, size.to_i64())
+        }
+        _ => {}
+    }
+}
+priv fn write_all(mut b: std.bytes.Bytes, sig: str, args: Vec<V>) {
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < sig.len() {
+        let end = type_end(sig, at)
+        write_one(mut b, sig[at..end].clone(), if k < args.len() { args[k].clone() } else { nil() })
+        at = end
+        k += 1
+    }
+}
+priv struct Cut { at: u64 = 0, big: bool = false, bad: bool = false }
+priv fn get_n(b: [u8], mut p: Cut, n: u64) -> i64 {
+    while p.at % n != 0 { p.at += 1 }
+    if p.at + n > b.len() { p.bad = true; return 0 }
+    let r: i64 = 0
+    for k in 0..n { let i = if p.big { k } else { n - 1 - k }; r = r << 8 | b[p.at + i].to_i64() }
+    p.at += n
+    r
+}
+priv fn get_bits(b: [u8], mut p: Cut) -> u64 {
+    while p.at % 8 != 0 { p.at += 1 }
+    if p.at + 8 > b.len() { p.bad = true; return 0 }
+    let r: u64 = 0
+    for k in 0..8u64 { let i = if p.big { k } else { 7 - k }; r = r << 8 | b[p.at + i].to_u64() }
+    p.at += 8
+    r
+}
+priv fn get_text(b: [u8], mut p: Cut, n: i64) -> str {
+    let end = p.at + n.to_u64()
+    if n < 0 || end + 1 > b.len() { p.bad = true; return "" }
+    let t = utf8(b[p.at..end])
+    p.at = end + 1
+    t
+}
+priv fn read_one(b: [u8], mut p: Cut, sig: str, depth: u64) -> V {
+    if sig.is_empty() || p.bad || depth > 40 { p.bad = true; return nil() }
+    match sig.byte(0) {
+        'y' => num(get_n(b, mut p, 1))
+        'b' => yes(get_n(b, mut p, 4) != 0)
+        'q' => num(get_n(b, mut p, 2))
+        'n' => { let n = get_n(b, mut p, 2); num(if n > 32767 { n - 65536 } else { n }) }
+        'u' | 'h' => num(get_n(b, mut p, 4))
+        'i' => { let n = get_n(b, mut p, 4); num(if n > 2147483647 { n - 4294967296 } else { n }) }
+        'x' | 't' => num(get_n(b, mut p, 8))
+        'd' => { let n = get_bits(b, mut p); real(std.f64.from_bits(n)) }
+        's' | 'o' => { let n = get_n(b, mut p, 4); txt(get_text(b, mut p, n)) }
+        'g' => { let n = get_n(b, mut p, 1); txt(get_text(b, mut p, n)) }
+        'v' => { let n = get_n(b, mut p, 1); let s = get_text(b, mut p, n); read_one(b, mut p, s, depth + 1) }
+        '(' | '{' => { while p.at % 8 != 0 { p.at += 1 }; list_of(read_all(b, mut p, sig[1..sig.len() - 1].clone(), depth + 1)) }
+        'a' => {
+            let inner = sig[1..sig.len()].clone()
+            let n = get_n(b, mut p, 4)
+            let gap = if inner.is_empty() { 1 } else { align_of(inner.byte(0)) }
+            while p.at % gap != 0 { p.at += 1 }
+            let end = p.at + n.to_u64()
+            if n < 0 || end > b.len() { p.bad = true; return nil() }
+            if inner == "y" { let t = std.enc.base64_str(b[p.at..end], .Standard); p.at = end; return txt(t) }
+            let dict = inner.starts_with("{")
+            let out = if dict { obj() } else { arr() }
+            while p.at < end && !p.bad {
+                let x = read_one(b, mut p, inner, depth + 1)
+                if dict {
+                    if x.len() == 2 { let k = x.vals[0].clone(); out.set(if k.kind == 's' { k.str() } else { "${k.int()}" }, x.vals[1].clone()) }
+                } else {
+                    out.add(move x)
+                }
+            }
+            out
+        }
+        _ => { p.bad = true; nil() }
+    }
+}
+priv fn read_all(b: [u8], mut p: Cut, sig: str, depth: u64 = 0) -> Vec<V> {
+    let out: Vec<V> = []
+    let at: u64 = 0
+    while at < sig.len() && !p.bad { let end = type_end(sig, at); out.push(read_one(b, mut p, sig[at..end].clone(), depth)); at = end }
+    out
+}
+/// One message. `head` may hold path, iface, member, error, reply, to, sig.
+priv fn message(kind: u8, serial: i64, head: V, args: Vec<V>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    write_all(mut body, head.s("sig"), args)
+    let fields = arr()
+    for (code, key, sig) in [(1i64, "path", "o"), (2, "iface", "s"), (3, "member", "s"), (4, "error", "s"), (5, "reply", "u"), (6, "to", "s"),
+            (8, "sig", "g")] {
+        if head.get(key).some() { fields.add(list_of([num(code), variant(sig, head.get(key))])) }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte('l'); b.push_byte(kind); b.push_byte(0); b.push_byte(1)
+    put32(mut b, body.len().to_i64())
+    put32(mut b, serial)
+    write_one(mut b, "a(yv)", fields)
+    pad(mut b, 8)
+    b.push_bytes(body.view_of())
+    b
+}
+/// Reads the first message: {kind, serial, path, …, args} and its length, 0
+/// while it is incomplete.
+priv fn read_message_from(b: [u8]) -> (V, u64) {
+    if b.len() < 16 { return (nil(), 0) }
+    let p = Cut { big: b[0] == 'B', at: 4 }
+    let size = get_n(b, mut p, 4)
+    let serial = get_n(b, mut p, 4)
+    let fields_size = get_n(b, mut p, 4)
+    let start = (16 + fields_size + 7) / 8 * 8
+    let whole_ = (start + size).to_u64()
+    if b.len() < whole_ { return (nil(), 0) }
+    let m = obj().ki("kind", b[1].to_i64()).ki("serial", serial).ki("flags", b[2].to_i64())
+    p.at = 12
+    let fields = read_one(b[0..start.to_u64()], mut p, "a(yv)", 0)
+    for f in fields.items() {
+        let key = match f.vals[0].int() { 1 => "path", 2 => "iface", 3 => "member", 4 => "error", 5 => "reply", 7 => "from", 8 => "sig", _ => "" }
+        if !key.is_empty() { m.set(key, f.vals[1].clone()) }
+    }
+    let q = Cut { big: b[0] == 'B' }
+    // Alignment counts from the start of the body, which is itself aligned.
+    m.set("args", list_of(read_all(b[start.to_u64()..whole_], mut q, m.s("sig"))))
+    (move m, whole_)
+}
+
+pub fn Bus.live(b: Bus) -> bool { b.pipe.live() }
+pub fn Eng.bus_open(mut e: Eng) needs { All } {
+    let address = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    if address.is_empty() { address = "unix:path=/run/user/${Sys.getuid()}/bus" }
+    let fd: i32 = -1
+    for one_ in address.split(";") {
+        if !one_.starts_with("unix:") { continue }
+        for part in skip_start(one_, 5).split(",") {
+            if fd < 0 && part.starts_with("path=") { fd = unix_connect(unpercent(skip_start(part, 5))) }
+            if fd < 0 && part.starts_with("abstract=") { fd = unix_connect("@${unpercent(skip_start(part, 9))}") }
+        }
+    }
+    if fd < 0 { return }
+    e.bus = Bus { pipe: Pipe { fd } }
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0)
+    let who = "${Sys.getuid()}"
+    hello.push_str("AUTH EXTERNAL ${hex_of(std.bytes.of_str(who).view_of())}\r\nBEGIN\r\n")
+    e.bus.pipe.push(hello.view_of())
+    e.bus_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [], job("desk.hello"))
+}
+/// Puts a message on the bus; answers its number.
+priv fn Eng.bus_send(mut e: Eng, kind: u8, head: V, args: Vec<V>) -> i64 needs { All } {
+    e.bus.serial += 1
+    let m = message(kind, e.bus.serial, head, args)
+    e.bus.pipe.push(m.view_of())
+    e.bus.serial
+}
+/// Calls a program. The job gets the list of results.
+pub fn Eng.bus_call(mut e: Eng, to: str, path: str, iface: str, member: str, sig: str, args: Vec<V>, move done: V = V { kind: 'o' }) needs { All } {
+    if !e.bus.live() { e.answer(done, nil(), "The desktop’s message bus is unavailable."); return }
+    e.bus.serial += 1
+    let n = e.bus.serial
+    e.bus.calls.insert("$n", move done)
+    let m = message(1, n, obj().ks("to", to).ks("path", path).ks("iface", iface).ks("member", member).ks("sig", sig), args)
+    e.bus.pipe.push(m.view_of())
+}
+pub fn Eng.bus_match(mut e: Eng, rule: str) needs { All } {
+    e.bus_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [txt("type='signal',$rule")], quiet())
+}
+pub fn Eng.bus_emit(mut e: Eng, path: str, iface: str, member: str, sig: str, args: Vec<V>) needs { All } {
+    if !e.bus.live() { return }
+    let _ = e.bus_send(4, obj().ks("path", path).ks("iface", iface).ks("member", member).ks("sig", sig), args)
+}
+pub fn Eng.bus_reply(mut e: Eng, call_: V, sig: str, args: Vec<V>, error: str = "") needs { All } {
+    if call_.i("flags") & 1 != 0 { return }
+    let head = obj().kv("reply", call_.get("serial")).ks("to", call_.s("from")).ks("sig", sig).ks("error", error)
+    let _ = e.bus_send(if error.is_empty() { 2 } else { 3 }, head, args)
+}
+pub fn Eng.bus_work(mut e: Eng) needs { All } {
+    if e.bus.pipe.fd < 0 { return }
+    if std.os.target() is .Windows { e.win_work(); return }
+    e.bus.pipe.fill()
+    if !e.bus.greeted {
+        let at: Option<u64> = .None
+        let data = e.bus.pipe.inbox.view_of()
+        for i in 1..max(data.len(), 1) { if data[i - 1] == '\r' && data[i] == '\n' { at = .Some(i + 1); break } }
+        if at is .Some(end) {
+            if !contains_bytes(data[0..end], "OK ") { e.bus_lost(); return }
+            e.bus.greeted = true
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(e.bus.pipe.inbox.view_of()[end..e.bus.pipe.inbox.len()])
+            e.bus.pipe.inbox = move rest
+        } else { if e.bus.pipe.ended { e.bus_lost() }; return }
+    }
+    let ready: Vec<V> = []
+    let from: u64 = 0
+    let all = std.mem.replace(mut e.bus.pipe.inbox, std.bytes.Bytes.new())
+    loop {
+        let (m, n) = read_message_from(all.view_of()[from..all.len()])
+        if n == 0 { break }
+        ready.push(move m)
+        from += n
+    }
+    e.bus.pipe.inbox.push_bytes(all.view_of()[from..all.len()])
+    for m in ready {
+        match m.i("kind") {
+            2 | 3 => {
+                let done = e.bus.calls.remove("${m.i("reply")}") ?? quiet()
+                let failed = m.i("kind") == 3
+                e.answer(done, m.get("args"), if failed { or(m.s("error"), "failed") } else { "" })
+            }
+            4 => e.bus_signal(m)
+            1 => e.bus_called(m)
+            _ => {}
+        }
+    }
+    if e.bus.pipe.ended { e.bus_lost() }
+}
+priv fn Eng.bus_lost(mut e: Eng) needs { All } {
+    let waiting = std.mem.replace(mut e.bus.calls, Map.new())
+    e.bus.pipe.shut()
+    for k in waiting.keys() { e.answer(waiting.get_cloned(k) ?? quiet(), nil(), "The desktop’s message bus is unavailable.") }
+}
+
+test "messages of the bus survive a round trip" {
+    let args: Vec<V> = [txt("Bleeper"), num(7), texts(["a", "bc"]), options([("urgency", "y", num(1)), ("name", "s", txt("x")), ("on", "b", yes(true))]),
+        num(-1), list_of([num(3), obj(), arr()]), real(2.5)]
+    let m = message(1, 9, obj().ks("path", "/a/b").ks("iface", "x.Y").ks("member", "Do").ks("to", "x.Y").ks("sig", "suasa{sv}i(ia{sv}av)d"), args)
+    let (r, n) = read_message_from(m.view_of())
+    assert n == m.len() && r.s("path") == "/a/b" && r.s("member") == "Do" && r.i("serial") == 9
+    let got = r.list("args")
+    assert got.len() == 7 && got[0].str() == "Bleeper" && got[1].int() == 7 && got[2].same(texts(["a", "bc"])) && got[4].int() == -1 && got[6].float() == 2.5
+    assert got[3].i("urgency") == 1 && got[3].s("name") == "x" && got[3].b("on") && got[5].vals[0].int() == 3
+    let (_, short) = read_message_from(m.view_of()[0..n - 1])
+    assert short == 0
+}

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="760" viewBox="0 0 520 760">
+ <defs>
+  <linearGradient id="sky" x2="0.22" y2="1"><stop stop-color="#4659e8"/><stop offset=".52" stop-color="#768ffa"/><stop offset=".83" stop-color="#a8beff"/><stop offset="1" stop-color="#e0e6ff"/></linearGradient>
+  <linearGradient id="cloud" x2="0" y2="1"><stop stop-color="#fff"/><stop offset=".94" stop-color="#d7ddff"/></linearGradient>
+ </defs>
+ <rect width="520" height="760" fill="url(#sky)"/>
+ <g fill="#fff">
+  <circle cx="125" cy="142" r="2"/><circle cx="65" cy="298" r="1.7"/><circle cx="428" cy="102" r="2"/><circle cx="405" cy="221" r="2"/><circle cx="433" cy="341" r="2"/><circle cx="90" cy="522" r="2"/><circle cx="312" cy="150" r="2"/><circle cx="369" cy="556" r="2"/><circle cx="272" cy="602" r="2"/><circle cx="190" cy="214" r="1.5"/><circle cx="35" cy="418" r="1.5"/><circle cx="490" cy="460" r="1.5"/>
+  <path opacity=".2" d="M0 560Q42 518 93 568C129 550 171 573 172 610Q225 598 250 650L0 760Z"/>
+  <path opacity=".36" d="M520 492Q460 478 443 536Q382 520 354 594C310 580 273 616 279 656L520 760Z"/>
+  <path opacity=".55" d="M0 605C37 583 92 595 104 646C174 621 200 669 210 695Q270 670 304 718L304 760H0Z"/>
+  <path opacity=".68" d="M520 575C471 562 405 606 411 653C357 616 294 661 296 709Q252 692 218 738V760H520Z"/>
+ </g>
+ <path fill="url(#cloud)" d="M0 644C32 642 69 659 79 698C137 661 211 704 214 741C251 716 306 716 333 745C357 696 402 669 449 689Q473 638 520 644V760H0Z"/>
+</svg>

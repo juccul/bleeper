@@ -1,0 +1,1065 @@
+namespace engine
+
+// Text: Markdown and HTML both ways, mentions, long messages, spelling.
+
+pub fn runes(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i).to_u32()
+        if c < 0x80 { out.push(c); i += 1 }
+        else if c < 0xe0 { out.push((c & 31) * 64 + (s.byte(i + 1).to_u32() & 63)); i += 2 }
+        else if c < 0xf0 { out.push((c & 15) * 4096 + (s.byte(i + 1).to_u32() & 63) * 64 + (s.byte(i + 2).to_u32() & 63)); i += 3 }
+        else { out.push((c & 7) * 262144 + (s.byte(i + 1).to_u32() & 63) * 4096 + (s.byte(i + 2).to_u32() & 63) * 64 + (s.byte(i + 3).to_u32() & 63)); i += 4 }
+    }
+    out
+}
+pub fn unrunes(r: [u32]) -> str { let b = std.bytes.Bytes.new(); for c in r { push_rune(mut b, c) }; b.to_str() ?? "" }
+/// The character that ends right before a place, and the one that starts there.
+priv fn rune_before(s: str, at: u64) -> u32 { if at == 0 { return 32 }; let i = at - 1; while i > 0 && s.byte(i) & 0xc0 == 0x80 { i -= 1 }; runes(s[i..at])[0] }
+priv fn rune_at(s: str, at: u64) -> u32 { if at >= s.len() { 32 } else { runes(s[at..next_rune(s, at)])[0] } }
+priv fn next_rune(s: str, at: u64) -> u64 { let i = at + 1; while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }; i }
+/// A letter or a digit in any script.
+pub fn letterish(c: u32) -> bool {
+    if c < 0x80 { return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+    c == 0xaa || c == 0xb5 || c == 0xba || c >= 0xc0 && c < 0x2c2 && c != 0xd7 && c != 0xf7 || c >= 0x370 && c < 0x2000 && c != 0x37e && c != 0x387
+        || c >= 0x2c00 && c < 0x2e00 || c >= 0x3041 && c < 0xd7ff
+        || c >= 0xf900 && c < 0xfe00 || c >= 0xfe70 && c < 0xfeff || c >= 0xff10 && c < 0xffdd || c >= 0x10000 && c < 0x1d000 || c >= 0x1d400 && c < 0x1f000
+            || c >= 0x20000 && c < 0x40000
+}
+priv fn joins(before_: u32, c: u32) -> bool {
+    before_ == 0x200d || c == 0x200d || c >= 0x300 && c < 0x370 || c >= 0x1ab0 && c < 0x1b00 || c >= 0x20d0 && c < 0x2100 || c >= 0xfe00 && c < 0xfe10
+        || c >= 0x1f3fb && c < 0x1f400 || c >= 0xe0020 && c < 0xe0200 || before_ == 13 && c == 10
+}
+priv fn blank_rune(c: u32) -> bool {
+    c == 32 || c >= 9 && c <= 13 || c == 0xa0 || c == 0x85 || c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 || c == 0x3000
+}
+
+// HTML.
+
+/// The end of the tag that starts here, past its bracket; 0 if it isn't one.
+priv fn tag_end(s: str, from: u64) -> u64 {
+    let i = from + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '>' { return if i == from + 1 { 0 } else { i + 1 } }
+        if c == '<' { return 0 }
+        if c == '"' || c == 39 {
+            i += 1
+            while i < s.len() && s.byte(i) != c { i += 1 }
+            if i >= s.len() { return 0 }
+        }
+        i += 1
+    }
+    0
+}
+/// What a tag is called, in lower case, and whether it closes.
+priv fn tag_name(tag: str) -> (str, bool) {
+    let i: u64 = 1
+    while i < tag.len() && std.text.is_ascii_space(tag.byte(i)) { i += 1 }
+    let shut = i < tag.len() && tag.byte(i) == '/'
+    if shut { i += 1; while i < tag.len() && std.text.is_ascii_space(tag.byte(i)) { i += 1 } }
+    let from = i
+    while i < tag.len() && (std.text.is_ascii_alnum(tag.byte(i)) || tag.byte(i) == '-') { i += 1 }
+    let name = tag[from..i].clone()
+    (std.text.ascii_lower_str(name), shut)
+}
+/// The value of an attribute, or nothing.
+pub fn attribute(tag: str, name: str) -> str {
+    let l = std.text.ascii_lower_str(tag)
+    let at: u64 = 0
+    loop {
+        let .Some(i) = spot_from(l, name, at) else { return "" }
+        at = i + name.len()
+        if i == 0 || !std.text.is_ascii_space(l.byte(i - 1)) { continue }
+        let k = at
+        while k < l.len() && std.text.is_ascii_space(l.byte(k)) { k += 1 }
+        if k >= l.len() || l.byte(k) != '=' { continue }
+        k += 1
+        while k < l.len() && std.text.is_ascii_space(l.byte(k)) { k += 1 }
+        if k >= l.len() || l.byte(k) != '"' && l.byte(k) != 39 { continue }
+        let quote = l.byte(k)
+        let end = k + 1
+        while end < l.len() && l.byte(end) != quote { end += 1 }
+        return tag[k + 1..end].clone()
+    }
+}
+priv fn has_attribute(tag: str, name: str) -> bool {
+    let l = std.text.ascii_lower_str(tag)
+    let at: u64 = 0
+    loop {
+        let .Some(i) = spot_from(l, name, at) else { return false }
+        at = i + name.len()
+        if i > 0 && std.text.is_ascii_space(l.byte(i - 1)) && at < l.len()
+                && (std.text.is_ascii_space(l.byte(at)) || l.byte(at) == '=' || l.byte(at) == '/' || l.byte(at) == '>') {
+            return true
+        }
+    }
+}
+pub fn unescape_html(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '&' { out.push_byte(s.byte(i)); i += 1; continue }
+        let end = i + 1
+        while end < s.len() && end < i + 12 && s.byte(end) != ';' && s.byte(end) != '&' && s.byte(end) != ' ' { end += 1 }
+        if end >= s.len() || s.byte(end) != ';' { out.push_byte('&'); i += 1; continue }
+        let name = s[i + 1..end]
+        let c: i64 = match name {
+            "amp" => 38, "lt" => 60, "gt" => 62, "quot" => 34, "apos" => 39, "nbsp" => 160, "copy" => 169, "reg" => 174, "trade" => 8482, "hellip" => 8230, "mdash" => 8212, "ndash" => 8211
+            "lsquo" => 8216, "rsquo" => 8217, "ldquo" => 8220, "rdquo" => 8221, "bull" => 8226, "middot" => 183, "laquo" => 171, "raquo" => 187, "euro" => 8364, "times" => 215, "deg" => 176
+            _ => if name.starts_with("#x") || name.starts_with("#X") {
+                let v: i64 = 0
+                for k in 2..name.len() { let d = nibble(name.byte(k)).to_i64(); v = if d > 15 || v > 1114111 { 9999999 } else { v * 16 + d } }
+                if name.len() < 3 { 0 } else { v }
+            }
+                else if name.starts_with("#") && is_int(skip_start(name, 1)) { to_int(skip_start(name, 1)) } else { 0 }
+        }
+        if c <= 0 || c > 1114111 || c >= 0xd800 && c < 0xe000 { out.push_byte('&'); i += 1; continue }
+        push_rune(mut out, c.to_u32())
+        i = end + 1
+    }
+    out.to_str() ?? ""
+}
+/// A link that may be shown, ready to be put in an attribute.
+priv fn link_target(raw: str) -> str {
+    let href = raw.replace("&amp;", "&")
+    for i in 0..href.len() {
+        let c = href.byte(i)
+        if c <= 32 || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' { return "" }
+    }
+    let kind = low(before(href, ":"))
+    if !href.contains(":") { return "" }
+    if kind == "mailto" { return escape_html(href) }
+    if kind != "http" && kind != "https" { return "" }
+    let rest = after(href, ":")
+    if !rest.starts_with("//") { return "" }
+    let place = before(before(before(skip_start(rest, 2), "/"), "?"), "#")
+    let host = after_last(place, "@")
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c == '(' || c == ')' || c == ',' || c == ';' || c == '!' || c == '*' || c == '=' || c == '&' || c == '$' || c == '+' { return "" }
+    }
+    if place.is_empty() || place.ends_with("@") || place.starts_with(":") { return "" }
+    escape_html(href)
+}
+const ALLOWED: [str; 27] = ["b", "i", "u", "s", "strong", "em", "del", "strike", "code", "pre", "blockquote", "p", "ol", "ul", "li", "br", "h1", "h2", "h3",
+    "h4", "h5", "h6", "sub", "sup", "hr", "kbd", ""]
+/// Keeps a small part of Matrix's HTML. Images, outside resources and styles
+/// never get through, also not inside a spoiler. `shown` lists the spoilers
+/// that are open; without `masks` they stay marked. Emoji pictures become
+/// `<img src>` with the original address and are left to the caller.
+pub fn sanitized(html: str, masks: bool, shown: Vec<i64>, emoji: bool) -> str {
+    if html.len() > 1048576 { return "[Formatting too large to display]" }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    if spot(std.text.ascii_lower_str(html), "</mx-reply>") is .Some(k) { start = k + 11 }
+    let number: i64 = 0
+    let mask: i64 = 0
+    let spans: Vec<bool> = []
+    let link = false
+    let i = start
+    while i < html.len() {
+        if html.byte(i) != '<' { i += 1; continue }
+        let end = tag_end(html, i)
+        if end == 0 { i += 1; continue }
+        if mask == 0 { out.push_str(html[start..i].clone().replace("<", "&lt;")) }
+        let tag = html[i..end].clone()
+        start = end
+        i = end
+        let (kind, shut) = tag_name(tag)
+        if kind.is_empty() { continue }
+        if kind == "span" {
+            if shut {
+                if mask > 0 { mask -= 1 } else if !spans.is_empty() { if spans.pop() ?? false { out.push_str("</span>") } }
+            } else if mask > 0 { mask += 1 }
+            else if has_attribute(tag, "data-mx-spoiler") {
+                let index = number
+                number += 1
+                let open = false
+                for x in shown { if x == index { open = true } }
+                if masks && !open {
+                    if link { out.push_str("</a>"); link = false }
+                    out.push_str("<a href=\"spoiler:$index\">••••••</a>")
+                    mask = 1
+                } else {
+                    if !masks { out.push_str("<span data-mx-spoiler>") }
+                    spans.push(!masks)
+                }
+            } else { spans.push(false) }
+        } else if mask > 0 { continue }
+        else if kind == "img" {
+            let src = attribute(tag, "src")
+            if emoji && has_attribute(tag, "data-mx-emoticon") && plain_mxc(src) {
+                let label = or(attribute(tag, "alt"), attribute(tag, "title"))
+                if label.is_empty() || chars_in(label) > 80 || label.contains("<") || label.contains(">") { label = "□" }
+                out.push_str("<img src=\"$src\" alt=\"${escape_html(unescape_html(label))}\">")
+            }
+        } else if kind == "a" {
+            if link { out.push_str("</a>"); link = false }
+            if !shut { let to = link_target(attribute(tag, "href")); if !to.is_empty() { out.push_str("<a href=\"$to\">"); link = true } }
+        } else if among(ALLOWED, kind) { out.push_str("<${if shut { "/" } else { "" }}$kind>") }
+    }
+    if mask == 0 { out.push_str(html[start..html.len()].clone().replace("<", "&lt;")) }
+    if link { out.push_str("</a>") }
+    out.to_str() ?? ""
+}
+priv fn plain_mxc(src: str) -> bool {
+    if !src.starts_with("mxc://") { return false }
+    let rest = skip_start(src, 6)
+    let id = after(rest, "/")
+    for i in 0..rest.len() {
+        let c = rest.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '.' || c == ':' || c == '_' || c == '-' || c == '/') { return false }
+    }
+    !before(rest, "/").is_empty() && !id.is_empty() && !id.contains("/") && !id.contains(".") && !id.contains(":")
+}
+
+// Markdown.
+
+/// Prepares a message for a reader of GitHub's Markdown: a line break is one,
+/// and tables and check boxes, which Matrix does not have, stay text.
+priv fn chat_markdown(text: str) -> str {
+    let out: Vec<str> = []
+    let fence = ""
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        let t = l.trim_start()
+        if !fence.is_empty() { if t.starts_with(fence) && t.trim().replace(left(fence, 1), "").is_empty() { fence = "" }; out.push(l.clone()); continue }
+        let n: u64 = 0
+        if t.starts_with("```") || t.starts_with("~~~") { while n < t.len() && t.byte(n) == t.byte(0) { n += 1 } }
+        // Backticks later in the line make it code within the line.
+        if n > 0 && !(t.starts_with("`") && t[n..t.len()].contains("`")) {
+            fence = t[0..n].clone()
+            let label = t[n..t.len()].trim()
+            // Words beside a fence with nothing in it are the code, not its language.
+            let k = i + 1
+            while k < lines.len() && lines[k].trim().is_empty() { k += 1 }
+            let hollow = k == lines.len() || lines[k].trim_start().starts_with(fence) && lines[k].trim().replace(left(fence, 1), "").is_empty()
+            if hollow && !label.is_empty() { out.push(fence.clone()); out.push(label) } else { out.push(l.clone()) }
+            continue
+        }
+        let line = l.clone()
+        let bare = t.replace("|", "").replace("-", "").replace(":", "").replace(" ", "")
+        if bare.is_empty() && t.contains("|") && t.contains("-") { line = line.replace("|", "\\|") }
+        // A link definition would vanish; in a chat it is just text.
+        if t.starts_with("[") && t.contains("]:") { line = "${l[0..l.len() - t.len()]}\\$t" }
+        // Pictures can't be sent this way, so one becomes a link to it.
+        if line.contains("![") && !line.contains("`") { line = line.replace("![", "\\![") }
+        for mark in ["[ ] ", "[x] ", "[X] "] {
+            if spot(line, mark) is .Some(k) {
+                let lead = line[0..k].trim()
+                if lead == "-" || lead == "+" || lead == "*" || lead.len() > 1 && (lead.ends_with(".") || lead.ends_with(")")) && is_int(chop(lead, 1)) {
+                    line = "${line[0..k]}\\${line[k..line.len()]}"
+                }
+            }
+        }
+        out.push(if line.trim().is_empty() { move line } else { "${line.trim_end()}  " })
+    }
+    std.text.join(out, "\n")
+}
+/// Copies code and tags as they are and gives the rest, with its line breaks,
+/// to nobody: answers where each piece of plain text lies.
+priv fn text_pieces(html: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        if html.byte(i) != '<' { i += 1; continue }
+        let end = tag_end(html, i)
+        if end == 0 { i += 1; continue }
+        let (kind, shut) = tag_name(html[i..end])
+        if i > start { out.push((start, i)) }
+        if !shut && (kind == "pre" || kind == "code") { if spot_from(html, "</$kind>", end) is .Some(k) { end = k + kind.len() + 3 } }
+        i = end
+        start = end
+    }
+    if start < html.len() { out.push((start, html.len())) }
+    out
+}
+priv fn spoilers(html: str) -> str {
+    if !html.contains("||") { return html.clone() }
+    let marks: Vec<u64> = []
+    let at: i64 = -1
+    let last: u64 = 0
+    for (from, to) in text_pieces(html) {
+        if at >= 0 && html[last..from].contains("<br") { at = -1 }
+        let i = from
+        while i < to {
+            if html.byte(i) == '\n' { at = -1; i += 1; continue }
+            let two = html.byte(i) == '|' && i + 1 < to && html.byte(i + 1) == '|'
+            if two && (i + 2 >= html.len() || html.byte(i + 2) != '|') && (i == 0 || html.byte(i - 1) != '|' && html.byte(i - 1) != '\\') {
+                if at < 0 { at = i.to_i64() }
+                else {
+                    if !html[at.to_u64() + 2..i].trim().is_empty() { marks.push(at.to_u64()); marks.push(i) }
+                    at = -1
+                }
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        last = to
+    }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for k in 0..marks.len() {
+        out.push_str(html[start..marks[k]])
+        out.push_str(if k % 2 == 0 { "<span data-mx-spoiler>" } else { "</span>" })
+        start = marks[k] + 2
+    }
+    out.push_str(html[start..html.len()])
+    out.to_str() ?? ""
+}
+priv fn emoji_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !(std.text.is_ascii_alnum(c) || c == '_' || c == '+' || c == '-') { return false } }
+    true
+}
+/// Whether a message has anything Markdown could mean.
+priv fn marked_up(s: str) -> bool {
+    if s.contains("*") || s.contains("~") || s.contains("_") || s.contains("`") || s.contains("[") || s.contains("||") { return true }
+    for l in s.split("\n") {
+        let t = l.trim_start()
+        if t.is_empty() { continue }
+        let n: u64 = 0
+        let c = t.byte(0)
+        if c == '>' || c == '-' || c == '+' || c == '#' {
+            n = 1
+        } else {
+            while n < t.len() && std.text.is_ascii_digit(t.byte(n)) { n += 1 }
+            if n > 0 && n < t.len() && t.byte(n) == '.' { n += 1 } else { n = 0 }
+        }
+        if n > 0 && (n >= t.len() || std.text.is_ascii_space(t.byte(n))) { return true }
+    }
+    false
+}
+/// Whether nothing would be left to read.
+priv fn unseen(html: str) -> bool {
+    if html.contains("<hr") { return false }
+    let i: u64 = 0
+    while i < html.len() {
+        if html.byte(i) == '<' { let end = tag_end(html, i); if end > 0 { i = end; continue } }
+        if !std.text.is_ascii_space(html.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+/// Nothing when the text means nothing as Markdown, such as a lone `#`.
+pub fn markdown(body: str) -> str {
+    let html = md.to_html_with(chat_markdown(body), md.Options { flavor: .Gfm, heading_ids: false }).trim()
+    html = sanitized(spoilers(html), false, [], false)
+    if html.starts_with("<p>") && html.ends_with("</p>") && spot_from(html, "<p>", 3) is .None { html = html[3..html.len() - 4].clone() }
+    if unseen(html) { "" } else { html }
+}
+/// Replaces :name: outside tags and code with the account's emoji.
+priv fn Eng.emoji_markup(e: Eng, html: str) -> str {
+    if !html.contains(":") { return html.clone() }
+    let known: Map<str, str> = Map.new()
+    for x in e.custom_emoji().items() { known.insert(x.s("name"), x.s("src")) }
+    if known.is_empty() { return html.clone() }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    for (from, to) in text_pieces(html) {
+        let i = from
+        while i < to {
+            if html.byte(i) == 'h' && (html[i..to].starts_with("http://") || html[i..to].starts_with("https://")) {
+                while i < to && html.byte(i) > 32 { i += 1 }
+                continue
+            }
+            if html.byte(i) != ':' { i += 1; continue }
+            let end = i + 1
+            while end < to && html.byte(end) != ':' && end < i + 66 { end += 1 }
+            if end >= to || html.byte(end) != ':' { i += 1; continue }
+            let name = html[i + 1..end]
+            let src = if emoji_name(name) { known.get_cloned(name) ?? "" } else { "" }
+            if src.is_empty() { i += 1; continue }
+            out.push_str(html[start..i])
+            out.push_str("<img data-mx-emoticon src=\"${escape_html(src)}\" alt=\":$name:\" title=\":$name:\" height=\"32\">")
+            i = end + 1
+            start = i
+        }
+    }
+    out.push_str(html[start..html.len()])
+    out.to_str() ?? ""
+}
+priv fn Eng.rich_text(e: Eng, mut content: V) {
+    if content.has("formatted_body") { return }
+    let body = content.s("body")
+    if body.len() > 60000 { return }
+    let plain = escape_html(body).replace("\n", "<br>")
+    let html = if e.prefs.bor("markdown", true) && marked_up(body) { markdown(body) } else { "" }
+    html = e.emoji_markup(if html.is_empty() { plain } else { html })
+    if html == plain || html == escape_html(body) { return }
+    content.sets("format", "org.matrix.custom.html")
+    content.sets("formatted_body", html)
+}
+/// The HTML the interface shows for a message.
+pub fn Eng.format(mut e: Eng, text: str, html: str, shown: Vec<i64>) -> str needs { All } {
+    if html.is_empty() { return linkified(text) }
+    let clean = sanitized(html, true, shown, true)
+    if !clean.contains("<img ") { return if unseen(clean) { linkified(text) } else { clean } }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    loop {
+        let .Some(i) = spot_from(clean, "<img ", start) else { break }
+        out.push_str(clean[start..i])
+        let end = tag_end(clean, i)
+        if end == 0 { start = i; break }
+        let src = attribute(clean[i..end], "src")
+        let file = e.avatar(src)
+        if file.is_empty() { e.s.awaited_emoji.insert(src.clone(), true); out.push_str(attribute(clean[i..end], "alt")) }
+        else { out.push_str("<img src=\"${escape_html(file)}\" height=\"20\" width=\"20\" align=\"middle\">") }
+        start = end
+    }
+    out.push_str(clean[start..clean.len()])
+    out.to_str() ?? ""
+}
+/// Adds a message's text in parts, so the interface need not ask while it scrolls.
+pub fn Eng.read_markup(mut e: Eng, mut row: V) needs { All } {
+    if row.b("redacted") || among(["call", "location", "locked", "poll", "limited", "membership"], row.s("kind")) { return }
+    let html = row.s("html")
+    let text = if row.s("src").is_empty() { or(row.s("body"), row.s("preview")) } else { row.s("caption") }
+    if text.is_empty() || html.is_empty() && !text.contains("http://") && !text.contains("https://") && !text.contains("mailto:") { return }
+    let key = "$text\u{1}$html"
+    if e.s.markup.get_cloned(key) is .Some(done) { row.set("rich", move done); return }
+    let waiting = e.s.awaited_emoji.len()
+    let done = rich_blocks(e.format(text, html, []))
+    if e.s.markup.len() >= 400 { e.s.markup.clear() }
+    if e.s.awaited_emoji.len() == waiting { e.s.markup.insert(move key, done.clone()) }
+    row.set("rich", move done)
+}
+priv fn linkified(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != 'h' && c != 'm' { i += 1; continue }
+        let rest = text[i..text.len()]
+        let head: u64 = if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") || rest.starts_with("mailto:") { 7 } else { 0 }
+        if head == 0 { i += 1; continue }
+        let end = i + head
+        while end < text.len() {
+            let c = text.byte(end)
+            if c <= 32 || c == '<' || c == '>' || c == '"' || c == 39 { break }
+            if c >= 0xc2 && blank_rune(rune_at(text, end)) { break }
+            end += 1
+            while end < text.len() && text.byte(end) & 0xc0 == 0x80 { end += 1 }
+        }
+        if end == i + head { i += 1; continue }
+        let url = text[i..end].clone()
+        let to = link_target(url)
+        out.push_str(escape_html(text[start..i].clone()))
+        out.push_str(if to.is_empty() { escape_html(url) } else { "<a href=\"$to\">${escape_html(url)}</a>" })
+        start = end
+        i = end
+    }
+    out.push_str(escape_html(text[start..text.len()].clone()))
+    (out.to_str() ?? "").replace("\n", "<br>")
+}
+
+// Mentions.
+
+pub fn Eng.mention_names(mut e: Eng, room: str, ids: Vec<str>) -> V needs { All } {
+    let out = arr()
+    for id in ids {
+        if id == "@room" { out.add(obj().ks("name", "room").ks("id", id)) }
+        else if id.starts_with("@") && id.contains(":") { out.add(e.h.member(room, id)) }
+        if out.len() == 256 { break }
+    }
+    out
+}
+/// Gives a message its formatting and says whom it mentions.
+pub fn Eng.format_text(mut e: Eng, room: str, mut content: V) needs { All } {
+    e.rich_text(mut content)
+    let text = content.s("body")
+    let mentions = content.drop("m.mentions")
+    let ids = mentions.strs("user_ids")
+    let features = e.features(e.meta(room))
+    let link_users = features.is_empty() || features.get("formatting").i("user_link") > 0
+    let labels: Vec<(str, str)> = []
+    if mentions.b("room") || among(ids, "@room") { labels.push(("@room", "@room")) }
+    for id in ids {
+        if id == "@room" || id.is_empty() { continue }
+        let who = e.h.member(room, id)
+        let name = who.s("name")
+        if who.s("membership") != "join" || name.is_empty() || name.len() > 512 { continue }
+        labels.push((escape_html("@$name"), id.clone()))
+        if text.contains(id) { labels.push((escape_html(id), id.clone())) }
+    }
+    let html = content.s("formatted_body")
+    let links = html.contains("https://matrix.to/#/")
+    if labels.is_empty() && !links { return }
+    if html.is_empty() { html = escape_html(text).replace("\n", "<br>") }
+    labels.sort_by() { a, b => b.0.len().cmp(a.0.len()) }
+    // Only text changes. Code, links and hidden spoilers must not turn a
+    // name in an example into a notification.
+    let out = std.bytes.Bytes.new()
+    let people: Vec<str> = []
+    let everyone = false
+    let changed = false
+    let skip: i64 = 0
+    let i: u64 = 0
+    while i < html.len() {
+        if html.byte(i) == '<' {
+            let end = i + 1
+            while end < html.len() && html.byte(end) != '>' { end += 1 }
+            if end < html.len() && end > i + 1 {
+                let tag = html[i..end + 1].clone()
+                if skip == 0 && links && tag.starts_with("<a href=\"https://matrix.to/#/") {
+                    let id = unpercent(before(before(before(skip_start(tag, 29), "\""), "?"), "/"))
+                    if id.starts_with("@") && id.contains(":") && !id.contains("\n") && !among(people, id) && e.h.member(room, id).s("membership") == "join" {
+                        people.push(id)
+                    }
+                }
+                if tag.starts_with("<a ") || tag == "<code>" || tag == "<pre>" || tag.starts_with("<span ") { skip += 1 }
+                else if skip > 0 && (tag == "</a>" || tag == "</code>" || tag == "</pre>" || tag == "</span>") { skip -= 1 }
+                out.push_str(tag)
+                i = end + 1
+                continue
+            }
+        }
+        if skip == 0 && (html.byte(i) == '@' || html.byte(i) == '&') && !letterish(rune_before(html, i)) && rune_before(html, i) != '_' {
+            let hit = false
+            for (label, id) in labels {
+                if !html[i..html.len()].starts_with(label) { continue }
+                let next = rune_at(html, i + label.len())
+                if letterish(next) || next == '_' { continue }
+                hit = true
+                if id == "@room" { everyone = true; out.push_str(label) }
+                else {
+                    if !among(people, id) { people.push(id.clone()) }
+                    if link_users {
+                        out.push_str("<a href=\"https://matrix.to/#/${percent(id, "-._~@:")}\">$label</a>")
+                        changed = true
+                    } else {
+                        out.push_str(label)
+                    }
+                }
+                i += label.len()
+                break
+            }
+            if hit { continue }
+        }
+        out.push_byte(html.byte(i))
+        i += 1
+    }
+    if !people.is_empty() || everyone {
+        let data = obj().kv("user_ids", texts(people))
+        if everyone { data.setb("room", true) }
+        content.set("m.mentions", move data)
+    }
+    if changed { content.sets("format", "org.matrix.custom.html"); content.sets("formatted_body", out.to_str() ?? "") }
+}
+
+// Long messages.
+
+@derive(Copy)
+priv struct Hold { from: u64, to: u64, secret: bool }
+priv struct Fence { from: u64, to: u64, mark: Vec<u32>, label: Vec<u32> }
+priv fn find_runes(text: [u32], part: [u32], from: u64) -> Option<u64> {
+    let i = from
+    while i + part.len() <= text.len() { if text[i] == part[0] && text[i..i + part.len()] == part { return .Some(i) }; i += 1 }
+    .None
+}
+priv fn holds_in(c: [u32], mentions: Vec<str>) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    let n = c.len()
+    let i: u64 = 0
+    while i < n {
+        if c[i] == '|' && i + 1 < n && c[i + 1] == '|' {
+            let k = i + 2
+            while k + 1 < n && c[k] != '\n' && !(c[k] == '|' && c[k + 1] == '|') { k += 1 }
+            if k + 1 < n && c[k] == '|' { out.push(Hold { from: i, to: k + 2, secret: true }); i = k + 2; continue }
+        }
+        if c[i] == '[' {
+            let k = i + 1
+            while k < n && c[k] != ']' && c[k] != '\n' && k < i + 1024 { k += if c[k] == '\\' { 2 } else { 1 } }
+            if k + 1 < n && k > i + 1 && c[k] == ']' && c[k + 1] == '(' {
+                let j = k + 2
+                while j < n && c[j] != ')' && !blank_rune(c[j]) { j += 1 }
+                if j < n && c[j] == ')' { out.push(Hold { from: i, to: j + 1, secret: false }); i = j + 1; continue }
+            }
+        }
+        if c[i] == 'h' && i + 8 < n && c[i + 1] == 't' && c[i + 2] == 't' && c[i + 3] == 'p' {
+            let k = i + if c[i + 4] == 's' { 5 } else { 4 }
+            if c[k] == ':' && c[k + 1] == '/' && c[k + 2] == '/' {
+                let j = k + 3
+                while j < n && !blank_rune(c[j]) { j += 1 }
+                if j > k + 3 { out.push(Hold { from: i, to: j, secret: false }); i = j; continue }
+            }
+        }
+        i += 1
+    }
+    for m in mentions {
+        let part = runes(m)
+        if part.len() < 2 { continue }
+        let at: u64 = 0
+        loop { let .Some(k) = find_runes(c, part.view_of(), at) else { break }; at = k + part.len(); out.push(Hold { from: k, to: at, secret: false }) }
+    }
+    out.sort_by() { a, b => a.from.cmp(b.from) }
+    out
+}
+priv fn fences_in(c: [u32]) -> Vec<Fence> {
+    let out: Vec<Fence> = []
+    let i: u64 = 0
+    while i < c.len() {
+        let end = i
+        while end < c.len() && c[end] != '\n' { end += 1 }
+        let k = i
+        while k < end && k < i + 3 && c[k] == ' ' { k += 1 }
+        let from = k
+        while k < end && c[k] == c[from] { k += 1 }
+        if k - from >= 3 && (c[from] == '`' || c[from] == '~') {
+            out.push(Fence { from: i, to: end, mark: c[from..k].to_vec(), label: runes(unrunes(c[from..end]).trim()) })
+        }
+        i = end + 1
+    }
+    out
+}
+/// Whether a fence line closes the open one.
+priv fn closes(open: Fence, line: Fence) -> bool { line.label == line.mark && line.mark.len() >= open.mark.len() && line.mark[0] == open.mark[0] }
+/// Splits a long text between paragraphs, lines, sentences or words, never
+/// inside a link, a mention or a spoiler, and keeps code blocks whole code.
+/// Limits count UTF-16 units and bytes. Answers nothing if it can't be done.
+pub fn split_text(text: str, limit: i64, bytes: i64, mentions: Vec<str>) -> Vec<str> {
+    let runes_ = runes(text)
+    let c = runes_.view_of()
+    let size = c.len()
+    // Units and bytes before each character.
+    let units: Vec<i64> = [0]
+    let octets: Vec<i64> = [0]
+    for x in c {
+        units.push(units[units.len() - 1] + if x > 0xffff { 2 } else { 1 })
+        octets.push(octets[octets.len() - 1] + if x < 0x80 { 1 } else if x < 0x800 { 2 } else if x < 0x10000 { 3 } else { 4 })
+    }
+    if units[size] <= limit && octets[size] <= bytes { return one(text) }
+    let holds = holds_in(c, mentions)
+    let fences: Vec<Fence> = []
+    let reserve: i64 = 0
+    for f in fences_in(c) {
+        if (f.to - f.from + f.mark.len() + 2).to_i64() > limit / 2 { continue }
+        reserve = max(reserve, f.mark.len().to_i64() + 1)
+        fences.push(f.clone())
+    }
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let hold: u64 = 0
+    let block: u64 = 0
+    let open: Option<u64> = .None
+    while from < size {
+        let prefix: Vec<u32> = []
+        if open is .Some(k) { prefix = fences[k].label.clone(); prefix.push('\n') }
+        let head = unrunes(prefix.view_of())
+        let room = limit - prefix.len().to_i64()
+        let hard = from
+        // Without the rest of the text, a closing fence may have to follow.
+        if units[size] - units[from] <= room && octets[size] - octets[from] <= bytes - head.len().to_i64() - reserve { hard = size }
+        else {
+            while hard < size && units[hard + 1] - units[from] <= room - reserve && octets[hard + 1] - octets[from] <= bytes - head.len().to_i64() - reserve {
+                hard += 1
+            }
+        }
+        if hard <= from { return [] }
+        let right = if hard == size { size } else { boundary(c, from, hard) }
+        while hold < holds.len() && holds[hold].to <= from { hold += 1 }
+        let k = hold
+        while k < holds.len() && holds[k].from < right {
+            let h = holds[k]
+            k += 1
+            if h.to <= right { continue }
+            if h.from > from { right = h.from; break }
+            if h.to <= hard { right = h.to; continue }
+            if h.secret { return [] }
+        }
+        let last = open
+        let skip = block
+        while skip < fences.len() && fences[skip].from < right {
+            let f = fences[skip].clone()
+            if right < size && f.from > from && (f.to >= right || last is .None && unrunes(c[f.to..right]).trim().is_empty()) { right = f.from; break }
+            if f.to > right && f.from == from { right = f.to }
+            if last is .Some(o) { if closes(fences[o], f) { last = .None } } else { last = .Some(skip) }
+            skip += 1
+        }
+        if right <= from || right > hard { return [] }
+        let end = right
+        while end > from && blank_rune(c[end - 1]) { end -= 1 }
+        let next = right
+        while next < size && (c[next] == '\n' || c[next] == '\r' || last is .None && c[next] == ' ') { next += 1 }
+        let shut = false
+        if last is .Some(o) { if skip < fences.len() && fences[skip].from == next && closes(fences[o], fences[skip]) { shut = true } }
+        let tail = ""
+        if last is .Some(o) { if right < size { tail = "\n${unrunes(fences[o].mark.view_of())}" } }
+        if shut { next = fences[skip].to; skip += 1; while next < size && c[next] == '\n' { next += 1 } }
+        let chunk = unrunes(c[from..end])
+        if !chunk.trim().is_empty() {
+            if parts.len() >= 256 { return [] }
+            parts.push("$head$chunk$tail")
+        }
+        open = if shut { .None } else { last }
+        block = skip
+        from = next
+    }
+    parts
+}
+priv fn boundary(c: [u32], start: u64, edge: u64) -> u64 {
+    let line: u64 = 0
+    let sentence: u64 = 0
+    let space: u64 = 0
+    let i = edge - 1
+    let low_ = max(start, if edge > 300 { edge - 300 } else { 0 })
+    while i > low_ {
+        if blank_rune(c[i]) {
+            if c[i] == '\n' { if c[i - 1] == '\n' { return i }; if line == 0 { line = i } }
+            if sentence == 0 && (c[i - 1] == '.' || c[i - 1] == '?' || c[i - 1] == '!') { sentence = i }
+            if space == 0 { space = i }
+        }
+        i -= 1
+    }
+    let at = if line > 0 { line } else if sentence > 0 { sentence } else if space > 0 { space } else { edge }
+    while at > start + 1 && joins(c[at - 1], c[at]) { at -= 1 }
+    if c[at] >= 0x1f1e6 && c[at] < 0x1f200 {
+        let n: u64 = 0
+        while at > n && c[at - n - 1] >= 0x1f1e6 && c[at - n - 1] < 0x1f200 { n += 1 }
+        if n % 2 == 1 { at -= 1 }
+    }
+    at
+}
+/// The messages a text is sent as.
+pub fn Eng.text_parts(mut e: Eng, id: str, data: V) -> Vec<V> needs { All } {
+    let edit = relation(data) == "m.replace"
+    let original = if edit { data.get("m.new_content") } else { data.clone() }
+    let text = message_body(original)
+    let most = e.features(e.meta(id)).i("max_text_length")
+    if most <= 0 { most = 40000 }
+    let ty = original.s("msgtype")
+    let bytes: i64 = if edit { 16000 } else { 32000 }
+    let units: i64 = 0
+    for c in runes(text) { units += if c > 0xffff { 2 } else { 1 } }
+    if ty != "m.text" && ty != "m.emote" && ty != "m.notice" || units <= most && text.len().to_i64() <= bytes { return [data.clone()] }
+    if original.has("formatted_body") || original.has("filename") || !media_url(original).is_empty() { return [] }
+    let mentions: Vec<str> = []
+    for who in original.get("m.mentions").strs("user_ids") { mentions.push("@${e.h.member(id, who).s("name")}") }
+    if original.b2("m.mentions", "room") { mentions.push("@room") }
+    let out: Vec<V> = []
+    for part in split_text(text, most, bytes, mentions) {
+        let content = original.clone().ks("body", part)
+        let previews = arr()
+        for l in original.list("com.beeper.linkpreviews") {
+            let source = l.s("matched_url")
+            if !source.is_empty() && part.contains(source) { previews.add(l.clone()) }
+        }
+        if previews.is_empty() { let _ = content.drop("com.beeper.linkpreviews") } else { content.set("com.beeper.linkpreviews", move previews) }
+        if edit && out.is_empty() { out.push(data.clone().kv("m.new_content", move content).ks("body", "* $part")) } else { out.push(move content) }
+    }
+    out
+}
+
+// Formatted text as blocks of runs, for the interface to lay out.
+
+@derive(Copy)
+priv struct Look { bold: bool = false, italic: bool = false, under: bool = false, strike: bool = false, code: bool = false }
+priv struct Sheet {
+    blocks: Vec<V> = []
+    runs: Vec<V> = []
+    text: str = ""
+    look: Look = Look {}
+    link: str = ""
+    heading: i64 = 0
+    quote: i64 = 0
+    pre: bool = false
+    /// The lists around, "ul" or "ol" with the number of the next item.
+    lists: Vec<(bool, i64)> = []
+    item: str = ""
+    space: bool = false
+    open: bool = false
+}
+priv fn Sheet.cut(mut s: Sheet) {
+    if s.text.is_empty() { return }
+    let r = obj().ks("t", std.mem.replace(mut s.text, ""))
+    if s.look.bold || s.heading > 0 { r.setb("b", true) }
+    if s.look.italic { r.setb("i", true) }
+    if s.look.under { r.setb("u", true) }
+    if s.look.strike { r.setb("s", true) }
+    if s.look.code || s.pre { r.setb("c", true) }
+    if !s.link.is_empty() { r.sets("a", s.link) }
+    s.runs.push(move r)
+}
+priv fn Sheet.end(mut s: Sheet, always: bool = false) {
+    s.cut()
+    s.space = false
+    if s.runs.is_empty() && !always && s.item.is_empty() { s.open = false; return }
+    let b = obj().kv("r", list_of(std.mem.replace(mut s.runs, [])))
+    if s.heading > 0 { b.seti("h", s.heading) }
+    if s.quote > 0 && s.lists.is_empty() { b.seti("q", s.quote) }
+    if s.pre { b.setb("p", true) }
+    if !s.lists.is_empty() { b.sets("l", std.mem.replace(mut s.item, "")); b.seti("n", s.lists.len().to_i64()) }
+    s.blocks.push(move b)
+    s.open = false
+}
+priv fn Sheet.write(mut s: Sheet, raw: str) {
+    if s.pre {
+        let lines = raw.split("\n")
+        for i in 0..lines.len() { if i > 0 { s.end(true) }; s.text = "${s.text}${lines[i]}"; s.open = true }
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' { if s.open { s.space = true }; continue }
+        if s.space { out.push_byte(' '); s.space = false }
+        s.open = true
+        out.push_byte(c)
+    }
+    s.text = "${s.text}${out.to_str() ?? ""}"
+}
+priv fn Sheet.style(mut s: Sheet, on: Look, open: bool) {
+    // A space before a change of style belongs to the text before it.
+    if s.space && s.open { s.text = "${s.text} "; s.space = false }
+    s.cut()
+    if on.bold { s.look.bold = open }
+    if on.italic { s.look.italic = open }
+    if on.under { s.look.under = open }
+    if on.strike { s.look.strike = open }
+    if on.code { s.look.code = open }
+}
+pub fn rich_blocks(html: str) -> V {
+    let s = Sheet {}
+    let i: u64 = 0
+    let start: u64 = 0
+    while i <= html.len() {
+        let end: u64 = 0
+        if i < html.len() { if html.byte(i) != '<' { i += 1; continue }; end = tag_end(html, i); if end == 0 { i += 1; continue } }
+        if i > start { s.write(unescape_html(html[start..i].clone())) }
+        if i == html.len() { break }
+        let tag = html[i..end].clone()
+        i = end
+        start = end
+        let (kind, shut) = tag_name(tag)
+        match kind {
+            "b" | "strong" => s.style(Look { bold: true }, !shut)
+            "i" | "em" => s.style(Look { italic: true }, !shut)
+            "u" => s.style(Look { under: true }, !shut)
+            "s" | "del" | "strike" => s.style(Look { strike: true }, !shut)
+            "code" | "kbd" => s.style(Look { code: true }, !shut)
+            "a" => { s.style(Look {}, false); s.link = if shut { "" } else { unescape_html(attribute(tag, "href")) } }
+            "img" => {
+                s.style(Look {}, false)
+                s.runs.push(obj().ks("image", unescape_html(attribute(tag, "src"))).ki("w", to_int(attribute(tag, "width")))
+                    .ki("h", to_int(attribute(tag, "height"))).ks("t", ""))
+                s.open = true
+            }
+            "br" => { s.space = false; s.text = "${s.text}\n"; s.open = false; if s.runs.is_empty() && s.text == "\n" { s.open = false } }
+            "hr" => { s.end(); s.end(true) }
+            "p" => s.end()
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { s.end(); s.heading = if shut { 0 } else { to_int(skip_start(kind, 1)) } }
+            "blockquote" => { s.end(); s.quote = max(s.quote + if shut { -1 } else { 1 }, 0) }
+            "pre" => {
+                if shut { if !(s.text.is_empty() && s.runs.is_empty() && !s.blocks.is_empty()) { s.end(true) }; s.pre = false }
+                else { s.end(); s.pre = true; if start < html.len() && html.byte(start) == '\n' { start += 1; i = start } }
+            }
+            "ul" | "ol" => { s.end(); if shut { let _ = try s.lists.pop() } else { s.lists.push((kind == "ol", 1)) } }
+            "li" => {
+                s.end()
+                if !shut {
+                    let n = s.lists.len()
+                    if n == 0 { s.lists.push((false, 1)); n = 1 }
+                    let (counted, at) = s.lists[n - 1]
+                    s.item = if counted { "$at." } else { "•" }
+                    s.lists[n - 1] = (counted, at + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    s.end()
+    if s.blocks.is_empty() { s.end(true) }
+    list_of(std.mem.replace(mut s.blocks, []))
+}
+
+// Fonts for scripts the interface's own font does not have.
+
+const SCRIPTS: [(i64, i64, str); 29] = [
+    (0x530, 0x58f, "540"), (0x590, 0x5ff, "5d0"), (0x600, 0x8ff, "627"), (0x900, 0x97f, "915"), (0x980, 0x9ff, "995"), (0xa00, 0xa7f, "a15"), (0xa80, 0xaff,
+        "a95"), (0xb80, 0xbff, "b95")
+    (0xc00, 0xc7f, "c15"), (0xc80, 0xcff, "c95"), (0xd00, 0xd7f, "d15"), (0xd80, 0xdff, "d9a"), (0xe00, 0xe7f, "e01"), (0xe80, 0xeff, "e81"), (0x1000, 0x109f,
+        "1000"), (0x10a0, 0x10ff, "10d0")
+    (0x1100, 0x11ff, "ac00"), (0x1200, 0x139f, "1200"), (0x1780, 0x17ff, "1780"), (0x2300, 0x27bf, "2713"), (0x2800, 0x28ff, "2801"), (0x2e80, 0xa4cf,
+        "4e00"), (0xac00, 0xd7af, "ac00")
+    (0xf900, 0xfaff, "4e00"), (0xfb50, 0xfdff, "627"), (0xfe70, 0xfeff, "627"), (0xff00, 0xffef, "4e00"), (0x1d400, 0x1d7ff, "1d400"), (0x20000,
+        0x323af, "4e00")
+]
+/// The fonts found at an earlier start, or now if there are none. Looking takes
+/// a while, so it is done again in the background, for the next start.
+pub fn Eng.fonts(mut e: Eng) -> V needs { All } {
+    if std.os.target() is .Windows {
+        let out = arr()
+        for (a, b, x) in SCRIPTS { out.add(list_of([num(a), num(b), txt(win_fonts(x))])) }
+        out.add(list_of([num(0), num(0), txt("Consolas")]))
+        return out
+    }
+    let kept = parse(read_text(fonts_file(), 65536))
+    let good = kept.len() > 0
+    for f in kept.items() {
+        let at = if f.len() < 3 { "/" } else { f.vals[2].str() }
+        if at.ends_with(".ttc") || at.starts_with("/") && !file_info(at).regular { good = false; break }
+    }
+    if good { e.after(30000, job("extras.fonts")); return kept }
+    let (_, found) = finish(font_search(), 8000)
+    let out = script_fonts(found)
+    fonts_keep(out)
+    out
+}
+priv fn fonts_file() -> str needs { All } { "${cache_home()}/Bleeper/Bleeper/fonts.json" }
+pub fn fonts_keep(v: V) needs { All } {
+    if v.len() == 0 || read_text(fonts_file(), 65536) == v.raw() || !make_folder("${cache_home()}/Bleeper/Bleeper") { return }
+    let _ = write_private(fonts_file(), std.bytes.of_str(v.raw()).view_of())
+}
+/// One process asks for all of them.
+pub fn font_search() -> Vec<str> {
+    let samples: Vec<str> = []
+    for (_a, _b, x) in SCRIPTS { insert_text(mut samples, x) }
+    let script = "for x in ${std.text.join(samples, " ")}; do fc-match -f '%{file}|%{index}|%{family[0]}\\n' \"sans:charset=$$x\"; done; fc-match -f '%{file}\\n' monospace"
+    ["sh", "-c", script]
+}
+pub fn script_fonts(found: str) -> V {
+    let samples: Vec<str> = []
+    for (_a, _b, x) in SCRIPTS { insert_text(mut samples, x) }
+    // A file opens at its first face. One that holds several, or whose regular
+    // weight is an instance further in, is named by its family instead.
+    let files: Vec<str> = []
+    for line in found.split("\n") {
+        let c = line.split("|")
+        files.push(if c.len() == 3 && !c[2].is_empty() && (c[1] != "0" || c[0].ends_with(".ttc")) { c[2].clone() } else { c[0].clone() })
+    }
+    let out = arr()
+    for (a, b, x) in SCRIPTS {
+        for k in 0..samples.len() { if samples[k] == x && k < files.len() && !files[k].is_empty() { out.add(list_of([num(a), num(b), txt(files[k])])) } }
+    }
+    // Entry 0,0 names the monospace font.
+    if files.len() > samples.len() { if files[samples.len()].starts_with("/") { out.add(list_of([num(0), num(0), txt(files[samples.len()])])) } }
+    out
+}
+
+// Spelling. Drafts never leave the computer.
+
+extern service Enchant {
+    fn broker() -> u64 = "enchant_broker_init"
+    fn dict(broker: u64, @ptr tag: [u8]) -> u64 = "enchant_broker_request_dict"
+    fn check(dict: u64, word: [u8]) -> i32 = "enchant_dict_check"
+    fn suggest(dict: u64, word: [u8], @ptr mut count: [u64]) -> u64 = "enchant_dict_suggest"
+    fn drop_list(dict: u64, list: u64) = "enchant_dict_free_string_list"
+    fn copy(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "strncpy"
+    fn pointers(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy"
+}
+pub struct Words { broker: u64 = 0, dict: u64 = 0, asked: bool = false }
+priv fn Words.ready(mut w: Words) -> bool needs { std.sys.Host, Enchant } {
+    if !w.asked {
+        w.asked = true
+        w.broker = Enchant.broker()
+        if w.broker != 0 {
+            let name = std.sys.Env.var("LC_ALL") ?? ""
+            if name.is_empty() { name = std.sys.Env.var("LC_MESSAGES") ?? "" }
+            if name.is_empty() { name = std.sys.Env.var("LANG") ?? "" }
+            // An empty name is the user's language on Windows.
+            if std.os.target() is .Windows { let t = cstr(""); w.dict = Enchant.dict(w.broker, t.view_of()) }
+            for tag in [before(name, "."), "en_US"] {
+                if w.dict == 0 && tag.len() > 1 && tag != "POSIX" { let t = cstr(tag); w.dict = Enchant.dict(w.broker, t.view_of()) }
+            }
+        }
+    }
+    w.dict != 0
+}
+priv fn Words.miss(mut w: Words, word: str) -> bool needs { std.sys.Host, Enchant } {
+    if chars_in(word) < 2 || chars_in(word) > 64 || !w.ready() { return false }
+    let b = std.bytes.of_str(word)
+    Enchant.check(w.dict, b.view_of()) > 0
+}
+pub fn Words.suggestions(mut w: Words, word: str) -> Vec<str> needs { std.sys.Host, Enchant } {
+    let out: Vec<str> = []
+    if !w.miss(word) { return out }
+    let b = std.bytes.of_str(word)
+    let count: Vec<u64> = [0]
+    let list = Enchant.suggest(w.dict, b.view_of(), mut count.slice_mut(0, 1))
+    if list == 0 { return out }
+    let n = min(count[0], 6)
+    if n > 0 {
+        let at: Vec<u64> = [0 for _k in 0..n]
+        Enchant.pointers(mut at.slice_mut(0, n), list, n * 8)
+        for a in at {
+            let text = std.bytes.Bytes.zeroed(256)
+            Enchant.copy(mut text.slice_mut(0, 255), a, 255)
+            let len: u64 = 0
+            while text.view_of()[len] != 0 { len += 1 }
+            out.push(utf8(text.view_of()[0..len]))
+        }
+    }
+    Enchant.drop_list(w.dict, list)
+    out
+}
+/// Where misspelled words lie, in bytes.
+pub fn Words.misspelled(mut w: Words, text: str) -> V needs { std.sys.Host, Enchant } {
+    let out = arr()
+    if text.len() > 20000 { return out }
+    let i: u64 = 0
+    while i < text.len() {
+        // Words stuck to an address or a link are left alone.
+        let end = i
+        let link = false
+        while end < text.len() && !blank_rune(rune_at(text, end)) { if text.byte(end) == '@' { link = true }; end = next_rune(text, end) }
+        if end == i { i = next_rune(text, i); continue }
+        let past = end
+        for scheme in ["http://", "https://"] { if spot(text[i..end], scheme) is .Some(k) { end = i + k } }
+        if end == i { i = past; continue }
+        if link { i = end; continue }
+        let k = i
+        while k < end {
+            if !spelled(rune_at(text, k)) { k = next_rune(text, k); continue }
+            let from = k
+            loop {
+                while k < end && spelled(rune_at(text, k)) { k = next_rune(text, k) }
+                if k >= end { break }
+                let c = rune_at(text, k)
+                let n: u64 = if c == 39 { 1 } else if c == 0x2019 { 3 } else { 0 }
+                if n == 0 || k + n >= end || !spelled(rune_at(text, k + n)) { break }
+                k += n
+            }
+            if w.miss(text[from..k]) { out.add(list_of([num(from.to_i64()), num(k.to_i64())])) }
+        }
+        i = end
+    }
+    out
+}
+priv fn spelled(c: u32) -> bool { letterish(c) && !(c >= '0' && c <= '9') }
+
+test "Markdown becomes Matrix's HTML" {
+    assert markdown("**a** b\nc") == "<strong>a</strong> b<br>\nc"
+    assert markdown("||x|| <b>") == "<span data-mx-spoiler>x</span> &lt;b&gt;"
+    assert markdown("~~x~~ `||y||`") == "<del>x</del> <code>||y||</code>"
+    assert markdown("- [ ] a") == "<ul>\n<li>[ ] a</li>\n</ul>"
+    assert !marked_up("hello, 3 people - ok") && marked_up("> hi") && marked_up("1. hi") && !marked_up("1.5 l")
+}
+test "only safe HTML is shown" {
+    assert sanitized("<b onclick=x>a</b><script>1</script><img src=x>", true, [], true) == "<b>a</b>1"
+    assert sanitized("<a href=\"javascript:x\">a</a> <a href='https://b.org/?a=1&amp;b=2'>b</a>", true, [],
+        false) == "a <a href=\"https://b.org/?a=1&amp;b=2\">b</a>"
+    assert sanitized("a <span data-mx-spoiler>b <i>c</i></span> d", true, [], false) == "a <a href=\"spoiler:0\">••••••</a> d"
+    assert sanitized("a <span data-mx-spoiler>b</span> d", true, [0], false) == "a b d"
+    assert linkified("see https://a.org/x, <b>\n") == "see <a href=\"https://a.org/x,\">https://a.org/x,</a> &lt;b&gt;<br>"
+}
+test "long messages split between words" {
+    let parts = split_text("one two. three four https://example.org/abc five", 24, 32000, [])
+    assert parts == ["one two.", "three four", "https://example.org/abc", "five"]
+    assert markdown("```hello there").contains("hello there")
+    assert markdown("```hello\n```").contains("hello") && markdown("```c\nint a;\n```").contains("int a;") && !markdown("```c\nint a;\n```").contains(">c")
+    for x in ["#", "-", "```", "> ", "1."] { assert markdown(x).is_empty() }
+    assert markdown("**hi**\n[10:30]: lunch").contains("[10:30]: lunch") && markdown("![a cat](https://example.org/c.png) hi").contains("cat")
+    assert markdown("```a```\nb\nc").split("<br").len() == 3
+    let code = split_text("a\n```c\nint a;\nint b;\nint c;\n```\nend", 24, 32000, [])
+    assert code.len() > 1
+    for p in code { assert p.len() <= 24 && p.split("```").len() % 2 == 1 }
+    assert split_text("||${std.text.repeat("x", 50)}||", 20, 32000, []).is_empty()
+}

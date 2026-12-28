@@ -1,0 +1,593 @@
+namespace bleeper
+
+// Search and the command bar. The form is `find`.
+
+pub struct Hit { kind: str, title: str = "", key: str = "", entry: J = J {}, msg: Msg = .Tick }
+
+priv fn find_open(mut s: State, mode: str, filter: J) {
+    form_clear(mut s, "find")
+    s.menus.clear()
+    s.set("palette", mode)
+    for m in filter.members() {
+        if m.0 != "term" && m.0 != "chooseAccount" { s.set("find:${m.0}", if m.1.raw.starts_with("\"") { m.1.text() } else { m.1.raw.clone() }) }
+    }
+    put(mut s, "find:query", filter.s("term"), true)
+    s.set("find:at", "")
+    s.want_focus = "find:query"
+    if filter.b("chooseAccount") { s.set("find:pick", "1") }
+}
+priv fn find_close(mut s: State) { s.set("palette", ""); form_clear(mut s, "find"); s.want_focus = "composer:main" }
+/// Filters that pick messages rather than chats.
+priv fn message_kind(id: str) -> bool { among(id, "sent received marked") }
+priv fn find_filter(s: State) -> str {
+    let list: Vec<str> = []
+    for k in std.text.split("account network chat kind room sender", " ") {
+        if s.on("find:$k") && !(k == "chat" && message_kind(s.var("find:chat"))) { list.push("${q(k)}:${q(s.var("find:$k"))}") }
+    }
+    let of = s.var("find:chat")
+    if of == "sent" {
+        list.push("\"mine\":true")
+    } else if of == "received" {
+        list.push("\"others\":true")
+    } else if of == "marked" {
+        list.push("\"marked\":true")
+    }
+    if s.on("find:loose") { list.push("\"words\":true") }
+    if s.on("find:from") { list.push("\"from\":${s.var("find:from")}") }
+    "{${std.text.join(list, ",")}}"
+}
+priv fn fits(term: str, text: str) -> bool { let low = lower(text); for w in words_of(term) { if spot(low, w) is .None { return false } }; true }
+/// Adds a command, under its section's heading, when it matches.
+priv fn command_row(s: State, mut rows: Vec<Hit>, mut section: str, term: str, group: str, title: str, key: str, move msg: Msg) {
+    if !fits(term, "$group $title $key ${if s.tongue.name.is_empty() { "" } else { s.t(title) }}") { return }
+    if section != group { rows.push(Hit { kind: "heading", title: group.clone() }); section = group.clone() }
+    rows.push(Hit { kind: "command", title: title.clone(), key: key.clone(), msg: move msg })
+}
+/// Where a person's own page is on their network.
+priv fn profile_link(network: str, who: J, peer: str) -> str {
+    let name = who.s("username").replace("@", "")
+    let phone = who.s("phone").replace("+", "").replace(" ", "").replace("-", "")
+    match network {
+        "whatsapp" => if phone.is_empty() { "" } else { "https://wa.me/$phone" }
+        "signal" => if phone.is_empty() { "" } else { "https://signal.me/#p/+$phone" }
+        "beeper" => if peer.starts_with("@") { "https://matrix.to/#/$peer" } else { "" }
+        _ => if name.is_empty() { "" } else { match network {
+            "instagram" => "https://www.instagram.com/$name", "telegram" => "https://t.me/$name", "x" => "https://x.com/$name"
+            "messenger" => "https://www.facebook.com/$name", "linkedin" => "https://www.linkedin.com/in/$name", "bluesky" => "https://bsky.app/profile/$name", _ => ""
+        } }
+    }
+}
+/// Direct chats with the same phone number or address on other accounts.
+priv fn same_person(s: State, row: J) -> Vec<J> {
+    if row.b("group") || row.b("notebook") { return [] }
+    let who = row.get("contact")
+    let phone = who.s("phone")
+    let mail = who.s("email")
+    if phone.is_empty() && mail.is_empty() { return [] }
+    [e.clone() for e in all_rooms(s) if e.s("id") != row.s("id") && !e.b("group") && !e.b("hidden") && e.s("mergedInto").is_empty()
+        && e.s("account") != row.s("account")
+        && (!phone.is_empty() && e.get("contact").s("phone") == phone || !mail.is_empty() && e.get("contact").s("email") == mail)]
+}
+/// What can be done with the selected messages.
+priv fn picked_rows(s: State, mut r: Vec<Hit>, mut c: str, term: str) {
+    let talk = talk_of(s, "main")
+    let one = if talk.highlight.is_empty() { J {} } else { table_row(s, talk.feed, talk.highlight).to_owned() }
+    let n = talk.selection.len()
+    if !one.has("id") && n == 0 { return }
+    let g = if n > 1 { "Messages" } else { "Message" }
+    let room = s.chat()
+    if n < 2 {
+        let m = if one.has("id") { one } else { table_row(s, talk.feed, talk.selection[0]).to_owned() }
+        let id = m.s("id")
+        if available(s, room, m, "reaction") {
+            let typed = term.trim()
+            if !typed.is_empty() && emoji_end(typed, 0) == typed.len() {
+                command_row(s, mut r, mut c, term, g, "React with $typed", "", act("msg", "main react $id", typed))
+            }
+            for e in s.pref().strs("reactions") { command_row(s, mut r, mut c, term, g, "React with $e", "", act("msg", "main react $id", e)) }
+            command_row(s, mut r, mut c, term, g, "React with another emoji…", "→", act("talkIn", "main pickReaction"))
+        }
+        if available(s, room, m, "reply") {
+            command_row(s, mut r, mut c, term, g, "Quote & reply", key_for(s, "reply", "Ctrl+R"), act("msg", "main reply $id"))
+        }
+        if room.b("threadSupport") && !m.b("mine") || available(s, room, m, "thread") {
+            command_row(s, mut r, mut c, term, g, "Reply in thread", "", act("msg", "main thread $id"))
+        }
+        if !m.b("mine") && room.b("group") { command_row(s, mut r, mut c, term, g, "Reply privately", "", act("msg", "main replyPrivate $id")) }
+        if m.b("mine") && available(s, room, m, "edit") {
+            command_row(s, mut r, mut c, term, g, "Edit", key_for(s, "edit", "Ctrl+T"), act("msg", "main edit $id"))
+        }
+        command_row(s, mut r, mut c, term, g, "Forward…", key_for(s, "forward", "Ctrl+Shift+F"), act("msg", "main forward $id"))
+        command_row(s, mut r, mut c, term, g, "Copy", "Ctrl+C", act("msg", "main copy $id"))
+        command_row(s, mut r, mut c, term, g, "Copy with timestamps", "", act("msg", "main copy $id", "stamp"))
+        if !m.s("src").is_empty() {
+            command_row(s, mut r, mut c, term, g, "Download attachments", key_for(s, "download", "Ctrl+D"), act("saveMedia", "${m.s("room")} $id"))
+        }
+        if !first_url(m.s("body")).is_empty() {
+            command_row(s, mut r, mut c, term, g, "Open link", key_for(s, "openLink", ""), act("link", first_url(m.s("body"))))
+        }
+        if m.b("mine") && available(s, room, m, "delete") { command_row(s, mut r, mut c, term, g, "Unsend…", "", act("msg", "main delete $id")) }
+        command_row(s, mut r, mut c, term, g, "Remove for me…", "", act("msg", "main removeForMe $id"))
+    } else {
+        command_row(s, mut r, mut c, term, g, "Forward…", "", act("talkIn", "main forwardChosen"))
+        command_row(s, mut r, mut c, term, g, "Copy", "Ctrl+C", act("talkIn", "main copyChosen"))
+        command_row(s, mut r, mut c, term, g, "Download attachments", "", act("talkIn", "main saveChosen"))
+        command_row(s, mut r, mut c, term, g, "Delete…", "", act("talkIn", "main deleteChosen"))
+        command_row(s, mut r, mut c, term, g, "Remove for me…", "", act("talkIn", "main removeChosen"))
+    }
+    command_row(s, mut r, mut c, term, g, "Unselect", "Esc", act("talkIn", "main clear"))
+}
+priv fn command_rows(s: State, mut p: Pen, term: str) -> Vec<Hit> {
+    let r: Vec<Hit> = []
+    let c = ""
+    command_row(s, mut r, mut c, term, "Chats", "Search chats", "Ctrl+K", act("search"))
+    command_row(s, mut r, mut c, term, "Chats", "Merge chats", "", act("merge"))
+    if s.prop("chat.canNotebook").yes() { command_row(s, mut r, mut c, term, "Chats", "New notebook", "", act("newNotebook")) }
+    picked_rows(s, mut r, mut c, term)
+    let ids = chat_ids(s)
+    for i in 0..ids.len() { if ids[i] == s.app.view.selected {
+        if i + 1 < ids.len() {
+            command_row(s, mut r, mut c, term, "Next Chat", "Select next: ${room_of(s, ids[i + 1]).s("title")}", key_for(s, "down", "Ctrl+]"),
+                act("open", ids[i + 1]))
+        }
+        if i > 0 {
+            command_row(s, mut r, mut c, term, "Previous Chat", "Select previous: ${room_of(s, ids[i - 1]).s("title")}", key_for(s, "up", "Ctrl+["),
+                act("open", ids[i - 1]))
+        }
+    } }
+    let row = s.chat()
+    let open = !s.app.view.selected.is_empty()
+    let id = row.s("id")
+    let data = "{\"row\":${row.raw}}"
+    if open && row.b("notebook") {
+        command_row(s, mut r, mut c, term, "Current Chat", if talk_of(s, "main").chat_view { "Show as notes" } else { "Show as conversation" }, "",
+            act("talkIn", "main board"))
+    }
+    command_row(s, mut r, mut c, term, "Chats", "Go to a recent chat", "", act("search"))
+    command_row(s, mut r, mut c, term, "Chats", "Archive all chats", "", act("dialog", "archive", "{\"age\":0}"))
+    command_row(s, mut r, mut c, term, "Chats", "Archive chats with no activity for a week", "", act("dialog", "archive", "{\"age\":7}"))
+    command_row(s, mut r, mut c, term, "Chats", "Archive every chat you’ve read", "Ctrl+Shift+E", act("archiveRead"))
+    command_row(s, mut r, mut c, term, "Chats", "Mark every chat as read", "", act("readEverything"))
+    if open {
+        let g = "Current Chat"
+        let who = row.get("contact")
+        let access = row.get("access")
+        command_row(s, mut r, mut c, term, g, "Remind me…", "", act("dialog", "remind", data))
+        command_row(s, mut r, mut c, term, g, "Snooze…", "", act("dialog", "snooze", data))
+        command_row(s, mut r, mut c, term, g, "Set notes…", "", act("panel", "details"))
+        command_row(s, mut r, mut c, term, g, "Media and files", "", act("panel", "media"))
+        command_row(s, mut r, mut c, term, g, "Copy name: ${row.s("title")}", "", act("copy", row.s("title")))
+        if who.has("username") { command_row(s, mut r, mut c, term, g, "Copy username: ${who.s("username")}", "", act("copy", who.s("username"))) }
+        if who.has("phone") {
+            command_row(s, mut r, mut c, term, g, "Copy phone number: ${who.s("phone")}", "", act("copy", who.s("phone")))
+            command_row(s, mut r, mut c, term, g, "Call ${who.s("phone")}", "", act("link", "tel:${who.s("phone")}"))
+        }
+        if who.has("email") { command_row(s, mut r, mut c, term, g, "Copy email: ${who.s("email")}", "", act("copy", who.s("email"))) }
+        let page = profile_link(row.s("network"), who, row.s("peer"))
+        if !page.is_empty() {
+            command_row(s, mut r, mut c, term, g, "Open ${or(who.s("username"), or(who.s("phone"), row.s("title")))} on ${or(row.s("service"), "the web")}", "",
+                act("link", page))
+        }
+        for e in same_person(s, row) {
+            command_row(s, mut r, mut c, term, "Message Other Account", "Message on ${e.s("service")}: ${e.s("title")}", "", act("open", e.s("id")))
+        }
+        if access.b("invite") { command_row(s, mut r, mut c, term, g, "Add members…", "", act("dialog", "invite", data)) }
+        if row.b("group") && access.b("kick") { command_row(s, mut r, mut c, term, g, "Remove member from group…", "", act("panel", "members")) }
+        if row.b("group") && access.b("roomPower") {
+            command_row(s, mut r, mut c, term, g, "Make group admin…", "", act("panel", "members"))
+            command_row(s, mut r, mut c, term, g, "Dismiss group admin…", "", act("panel", "members"))
+        }
+        if access.b("name") && (row.b("group") || row.b("notebook")) {
+            command_row(s, mut r, mut c, term, g, if row.b("notebook") { "Edit notebook…" } else { "Edit group…" }, "", act("panel", "options"))
+        }
+        if !row.b("group") && !row.b("notebook") { command_row(s, mut r, mut c, term, g, "Edit contact…", "", act("panel", "options")) }
+        command_row(s, mut r, mut c, term, g, if s.panel("") == "details" { "Hide chat info" } else { "Show chat info" }, key_for(s, "chatInfo", ""),
+            act("task", "chatInfo"))
+        command_row(s, mut r, mut c, term, g, "Refresh chat", "", tell("refreshChat", q(id)))
+        if row.b("threadSupport") {
+            let all = row.b("followAllThreads")
+            command_row(s, mut r, mut c, term, g, if all { "Unfollow all threads" } else { "Follow all threads" }, "",
+                tell("threadAction", "${q(if all { "some" } else { "all" })},${q(id)},\"\""))
+        }
+        let from = account_of(s, row.s("account"))
+        if from.has("id") {
+            let quiet = s.pref().strs("mutedAccounts").contains(from.s("id"))
+            command_row(s, mut r, mut c, term, "${from.s("service")} Account", "${if quiet { "Unmute" } else { "Mute" }} account: ${from.s("name")}", "",
+                act("accountMute", from.s("id")))
+        }
+        if can_post(row) { command_row(s, mut r, mut c, term, g, "Send contact…", "", act("talkIn", "main contact")) }
+        command_row(s, mut r, mut c, term, g, "Export loaded messages to a text file", "", act("talkIn", "main export"))
+        command_row(s, mut r, mut c, term, g, "Open in new window", "", act("detach", id))
+        command_row(s, mut r, mut c, term, g, "Edit labels…", "", act("dialog", "labels", "{\"rooms\":[${q(id)}]}"))
+        if access.b("block") { command_row(s, mut r, mut c, term, g, "Block…", "", act("manage", id, "block")) }
+        if access.b("unblock") { command_row(s, mut r, mut c, term, g, "Unblock…", "", act("manage", id, "unblock")) }
+        if row.b("group") && access.b("leave") { command_row(s, mut r, mut c, term, g, "Leave chat…", "", act("manage", id, "leave")) }
+        if !s.edit("composer:main").trim().is_empty() { command_row(s, mut r, mut c, term, g, "Save this draft as a quick reply", "", act("draftReply")) }
+        if access.b("timer") { command_row(s, mut r, mut c, term, g, "Set how long messages last", "", act("panel", "options")) }
+    }
+    for t in tasks() {
+        if !among(t.id, "archiveRead commands search") && (!t.chat || open) {
+            command_row(s, mut r, mut c, term, t.group, t.title, key_for(s, t.id, t.keys), act("task", t.id))
+        }
+    }
+    for e in all_spaces(s) { command_row(s, mut r, mut c, term, "Spaces", "Open ${e.name}", "", act("space", e.id)) }
+    command_row(s, mut r, mut c, term, "Spaces", "Edit Spaces…", "", act("dialog", "spaces"))
+    for f in FILTERS { command_row(s, mut r, mut c, term, "Filter Chats", "Filter: ${f.1}", "", act("filter", f.0)) }
+    for e in all_rooms(s) { if e.b("note") { command_row(s, mut r, mut c, term, "Chats", "Message yourself", "", act("open", e.s("id"))); break } }
+    command_row(s, mut r, mut c, term, "Chats", "Join a Matrix room…", "", act("newChat", "{\"mode\":\"join\"}"))
+    command_row(s, mut r, mut c, term, "Chats", "Blocked users", "", act("dialog", "blocked"))
+    command_row(s, mut r, mut c, term, "Chats", "Select chats", "", set("selecting", "1"))
+    command_row(s, mut r, mut c, term, "App", "Quick replies", "", act("settings", "General"))
+    command_row(s, mut r, mut c, term, "App", "Beeper changelog", "", act("link", "https://www.beeper.com/changelog"))
+    command_row(s, mut r, mut c, term, "Messages", "New Blast", "", act("dialog", "forward", "{\"blast\":true,\"title\":\"New Blast\"}"))
+    if space_id(s) != "inbox" { command_row(s, mut r, mut c, term, "Window", "Open ${space_title(s)} in new window", "", act("detachSpace", space_id(s))) }
+    command_row(s, mut r, mut c, term, "Filter Chats", if space_id(s) == "requests" { "Show default inbox" } else { "Show message requests" }, "",
+        act("space", if space_id(s) == "requests" { "inbox" } else { "requests" }))
+    for t in [("Light", "Use the light theme"), ("Dark", "Use the dark theme"), ("System", "Use the system’s theme")] {
+        if s.pref().s("theme") != t.0 { command_row(s, mut r, mut c, term, "UI", t.1, "", pref("theme", q(t.0))) }
+    }
+    command_row(s, mut r, mut c, term, "UI", "Confetti", "", act("confetti"))
+    command_row(s, mut r, mut c, term, "UI", if s.on("redacted") { "Show names and pictures again" } else { "Hide names and pictures" }, "",
+        set("redacted", if s.on("redacted") { "" } else { "1" }))
+    command_row(s, mut r, mut c, term, "App", "View subscription details", "", act("link", "https://www.beeper.com/account"))
+    command_row(s, mut r, mut c, term, "App", "Log out of your Beeper account", "", act("signOut"))
+    let g = "Settings"
+    command_row(s, mut r, mut c, term, g, "Add an account", "", act("settings", "Accounts", "add"))
+    command_row(s, mut r, mut c, term, g, "Create a label", "", act("dialog", "label"))
+    command_row(s, mut r, mut c, term, g, "Toggle Incognito Mode", "", pref("incognito", "${!s.pref().b("incognito")}"))
+    command_row(s, mut r, mut c, term, g, "Pause notifications", "", act("dialog", "pause"))
+    command_row(s, mut r, mut c, term, g, "Restore encrypted messages", "", push("showUnlock"))
+    for n in std.text.split("Profile Accounts General Appearance Notifications Hotkeys Devices Integrations Storage Help About", " ") {
+        command_row(s, mut r, mut c, term, g, n, "", act("settings", n))
+    }
+    r
+}
+/// Puts the command whose name was typed on top, ahead of looser matches.
+priv fn best_first(s: State, rows: Vec<Hit>, term: str) -> Vec<Hit> {
+    if term.is_empty() { return rows.clone() }
+    let best: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].kind != "command" { continue }
+        let name = lower(rows[i].title)
+        let local = lower(s.t(rows[i].title))
+        if name == term || local == term { best = .Some(i); break }
+        if best.is_none() && (name.starts_with(term) || local.starts_with(term)) { best = .Some(i) }
+    }
+    let .Some(at) = best else { return rows.clone() }
+    let head = at
+    while head > 0 && rows[head].kind != "heading" { head -= 1 }
+    let alone = at == head + 1 && (at + 1 == rows.len() || rows[at + 1].kind == "heading")
+    let out: Vec<Hit> = [rows[head].clone(), rows[at].clone()]
+    // The first section keeps its heading and only has the row moved up in it.
+    for i in 0..rows.len() { if i != at && !(i == head && (alone || head == 0)) { out.push(rows[i].clone()) } }
+    out
+}
+priv const KINDS: [(str, str); 11] = [("", "Media"), ("media", "Photos & Videos"), ("image", "Photos"), ("video", "Videos"), ("links", "Links"),
+    ("allFiles", "Attachments"), ("file", "Files"), ("audio", "Audio & Voice"), ("sticker", "Stickers"), ("poll", "Polls"), ("location", "Locations")]
+priv const CHAT_KINDS: [(str, str); 8] = [("", "Message type"), ("sent", "Sent"), ("received", "Received"), ("marked", "Bookmarked"), ("direct", "DMs"),
+    ("groups", "Groups"), ("unread", "Unread"), ("drafts", "Drafts")]
+priv const SPANS: [(str, str); 6] = [("", "Time period"), ("1", "Today"), ("7", "Last 7 days"), ("30", "Last 30 days"), ("90", "Last 3 months"),
+    ("365", "Last year")]
+priv fn title_of(list: [(str, str)], id: str) -> str { for e in list { if e.0 == id { return e.1.clone() } }; "" }
+priv fn listed(list: [(str, str)], first: str) -> Vec<(str, str)> { [(e.0.clone(), if e.0.is_empty() { first.clone() } else { e.1.clone() }) for e in list] }
+
+/// The most rows a section shows before "Show more".
+priv fn section_size(s: State, name: str, few: u64) -> u64 { if s.on("find:all.$name") { 60 } else { few } }
+priv fn fold_row(mut r: Vec<Hit>, s: State, name: str, found: u64, few: u64) {
+    if found <= few { return }
+    let open = s.on("find:all.$name")
+    r.push(Hit { kind: "more", title: if open { "Show less" } else { "Show more" }, msg: act("findFold", "find:all.$name", if open { "" } else { "1" }) })
+}
+priv fn chat_section(mut r: Vec<Hit>, s: State, name: str, title: str, found: Vec<J>, few: u64) {
+    if found.is_empty() { return }
+    r.push(Hit { kind: "heading", title: title.clone() })
+    for i in 0..min(found.len(), section_size(s, name, few)) { r.push(Hit { kind: "chat", entry: found[i].clone(), msg: act("open", found[i].s("id")) }) }
+    fold_row(mut r, s, name, min(found.len(), 60), few)
+}
+priv fn search_rows(s: State, mut p: Pen, text: str) -> Vec<Hit> {
+    let r: Vec<Hit> = []
+    let filter = find_filter(s)
+    let page = s.num("find:page", 64)
+    let narrow = s.on("find:kind") || s.on("find:from") || s.on("find:room") || s.on("find:sender") || message_kind(s.var("find:chat"))
+    if !narrow {
+        let found = (ask_later(s, mut p, "findChats", "${q(text)},$filter,61") ?? J {}).items()
+        if text.is_empty() {
+            if filter == "{}" {
+                let recent: Vec<J> = []
+                for id in s.recent { let e = room_of(s, id); if e.has("id") { recent.push(e.to_owned()) } }
+                if !recent.is_empty() { found = move recent }
+            }
+            chat_section(mut r, s, "recent", "Recent chats", found, 15)
+            if filter == "{}" {
+                let gone: Vec<J> = [e.clone() for e in all_rooms(s) if e.b("archived") && e.i("archivedAt") > 0 && !e.b("hidden")
+                    && e.s("mergedInto").is_empty()]
+                gone.sort_by() { a, b => b.i("archivedAt").cmp(a.i("archivedAt")) }
+                gone.truncate(20)
+                chat_section(mut r, s, "archived", "Last archived", gone, 5)
+            }
+        } else {
+            chat_section(mut r, s, "chats", "Chats", found, 8)
+            if s.var("find:chat") != "direct" {
+                let groups = ask_later(s, mut p, "memberChats", "${q(text)},$filter") ?? J {}
+                let seen: Vec<str> = [e.s("id") for e in found]
+                chat_section(mut r, s, "groups", "In groups", [e.clone() for e in groups.items() if !seen.contains(e.s("id"))], 4)
+            }
+        }
+    }
+    if narrow || !text.is_empty() {
+        if !narrow {
+            let find = lower(text)
+            let kept: Vec<J> = [m.clone() for m in s.prop("chat.bookmarks").items() if lower(or(m.s("body"), m.s("preview"))).contains(find)]
+            if !kept.is_empty() {
+                r.push(Hit { kind: "heading", title: "Bookmarks" })
+                for i in 0..min(kept.len(), section_size(s, "marks", 3)) {
+                    let e = joined(kept[i], "\"title\":${q(or(kept[i].s("title"), room_of(s, kept[i].s("room")).s("title")))},\"network\":${q(room_of(s, kept[i].s("room")).s("network"))},\"preview\":${q(flat(saved_text(kept[i])))}")
+                    r.push(Hit { kind: "hit", entry: e, msg: act("open", kept[i].s("room"), kept[i].s("id")) })
+                }
+                fold_row(mut r, s, "marks", kept.len(), 3)
+            }
+        }
+        let kind = s.var("find:kind")
+        let hits = (ask_later(s, mut p, "search",
+                "${q(text)},${if kind == "media" || kind == "image" || kind == "video" { joined(json(filter), "\"detail\":true").raw } else { filter }},${page + 1},0") ?? J {}).items()
+        if !hits.is_empty() {
+            r.push(Hit { kind: "heading", title: if s.on("find:kind") { or(title_of(KINDS, kind), "Messages") } else { "Messages" } })
+            let n = min(hits.len(), page.to_u64())
+            if among(kind, "media image video") && !kind.is_empty() {
+                for at in 0..(n + 3) / 4 { r.push(Hit { kind: "tiles", entry: json(raw_list(hits.slice(at * 4, min(n, at * 4 + 4)))) }) }
+            } else { for i in 0..n { r.push(Hit { kind: "hit", entry: hits[i].clone(), msg: act("open", hits[i].s("room"), hits[i].s("id")) }) } }
+            if hits.len().to_i64() > page { r.push(Hit { kind: "more", title: "Show more results…", msg: act("findMore") }) }
+        }
+        if words_of(text).len() > 1 && !s.on("find:room") || s.on("find:loose") {
+            r.push(Hit { kind: "more", title: if s.on("find:loose") { "Hide partial matches" } else { "Show partial matches" },
+                msg: act("findFold", "find:loose", if s.on("find:loose") { "" } else { "1" }) })
+        }
+    }
+    r
+}
+priv fn key_cap(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str) {
+    let l = p.look
+    let w = max(22.0, std.f32.ceil(v.measure_text(text, font(11.0, SEMIBOLD))) + 8.0)
+    v.row(key, ui.Box { style: v.style(ui.Style { radius: 4.0, bg: .Some(l.selected) }), ..centred(w, 22.0) }) { mut v =>
+        say(s, mut v, mut p, "t", text, 11.0, SEMIBOLD, l.hint)
+    }
+}
+priv fn palette(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("palette") { p.hits.clear(); return }
+    let l = p.look
+    let command = s.var("palette") == "commands"
+    let w = min(602.0, p.w - 36.0)
+    let cap = min(424.0, p.h - 36.0)
+    let iw = w - 16.0
+    let text = s.edit("find:query").trim()
+    p.search_wait = false
+    let asked = p.wants.len()
+    let rows = if command { best_first(s, command_rows(s, mut p, lower(text)), lower(text)) } else { search_rows(s, mut p, text) }
+    let fresh = !p.wants[asked..p.wants.len()].any() { w => w is .Ask { .. } } && !p.search_wait
+    let first: i64 = if rows.len() > 1 { 1 } else { -1 }
+    let at = s.num("find:at", first)
+    let tall: Vec<f32> = [if r.kind == "heading" { 28.0 } else if r.kind == "tiles" { std.f32.floor(iw / 4.0) } else if r.kind == "hit" { 56.0 } else if r.kind == "chat" { 42.0 } else { 36.0 } for r in rows]
+    let used: f32 = 0.0
+    for height in tall { used += height }
+    // Anchor the query while the list opens, filters and shrinks to fit.
+    let top: f32 = if command { 52.0 } else { 86.0 }
+    let target = min(cap, top + 16.0 + max(76.0, used))
+    let h = min(cap, std.f32.round(v.spring("palette-height", target, T_SLIDE)))
+    let y = std.f32.round((p.h - cap) / 2.0)
+    veil(mut v, mut p, "palette", hex(0, 0.25), act("findClose")) { mut v, mut p =>
+        card_at(mut v, mut p, y, "c", w, h, 16.0) { mut v, mut p => v.col("c", ui.Box { h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed(42.0), align: .Center, gap: 6.0 }) { mut v =>
+                let cw = if command { 30.0 } else { 62.0 }
+                input(s, mut v, mut p, "find:query",
+                    FieldBox { w: iw - cw - 98.0, h: 36.0, size: 15.0, glyph: "search", bare: true, clear: true,
+                        hint: if command { "Search commands" } else if s.on("find:room") { "Search in ${or(room_of(s, s.var("find:room")).s("title"), "chat")}" } else { "Search chats" } })
+                v.space()
+                v.row("swap", ui.Box { w: .Hug, h: .Fixed(22.0), gap: 6.0, align: .Center, pad: ui.Insets { right: 10.0 } }) { mut v =>
+                    v.on_click(act(if command { "search" } else { "commands" }))
+                    say(s, mut v, mut p, "t", if command { "Chat" } else { "Commands" }, 12.0, REGULAR, l.hint)
+                    key_cap(s, mut v, mut p, "a", "Ctrl")
+                    key_cap(s, mut v, mut p, "b", if command { "K" } else { "J" })
+                }
+            }
+            if !command {
+                let scoped = s.on("find:room")
+                let chip: f32 = if scoped { 112.0 } else { 0.0 }
+                let space = iw - 16.0 - 18.0 - (if scoped { chip + 6.0 } else { 0.0 })
+                let filter = ChoiceLook { h: 27.0, size: 12.0, weight: MEDIUM }
+                let fs = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(M_QUICK) })
+                v.row("filters", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fs }) { mut v =>
+                    let account = s.var("find:account")
+                    let network = s.var("find:network")
+                    let all: Vec<(str, str)> = [("", "All accounts")]
+                    for a in accounts(s) { all.push((a.s("id"), "${a.s("service")} · ${a.s("name")}")) }
+                    choice(s, mut v, mut p, "a", if !account.is_empty() { or(account_of(s, account).s("name"),
+                                "Account") } else if !network.is_empty() { network_name(s, network) } else { "Accounts" },
+                        choices(account, "findSet", "account", all),
+                        ChoiceLook { most: space * 0.245, chosen: !account.is_empty() || !network.is_empty(), ..filter })
+                    let kind = s.var("find:chat")
+                    choice(s, mut v, mut p, "b", title_of(CHAT_KINDS, kind), choices(kind, "findSet", "chat", listed(CHAT_KINDS, "All chats")),
+                        ChoiceLook { most: space * 0.29, chosen: !kind.is_empty(), ..filter })
+                    let days = s.var("find:days")
+                    choice(s, mut v, mut p, "d", title_of(SPANS, days), choices(days, "findSet", "days", listed(SPANS, "Any time")),
+                        ChoiceLook { most: space * 0.26, chosen: !days.is_empty(), ..filter })
+                    let media = s.var("find:kind")
+                    choice(s, mut v, mut p, "k", or(title_of(KINDS, media), "Media"), choices(media, "findSet", "kind", listed(KINDS, "All messages")),
+                        ChoiceLook { most: space * 0.205, chosen: !media.is_empty(), ..filter })
+                    if scoped {
+                        button(s, mut v, mut p, "r", or(room_of(s, s.var("find:room")).s("title"), "Chat"),
+                            ButtonLook { glyph: "x", h: 27.0, w: chip, size: 12.0, pad: 9.0, icon: 13.0, fill: l.accent, ink: WHITE },
+                            act("findSet", "room", ""))
+                    }
+                }
+            }
+            v.spacer("g", .Fill, .Fixed(7.0))
+            rule(mut v, l, "line")
+            v.spacer("s", .Fill, .Fixed(2.0))
+            let room = max(0.0, h - top - 16.0)
+            if rows.is_empty() { nothing(s, mut v, mut p, room, if command { "No matching commands" } else if fresh { "No results found" } else { "" }) }
+            else {
+                vlist(s, mut v, mut p, "find", iw, room, tall) { mut v, mut p, i =>
+                    find_row(s, mut v, mut p, rows[i], i, at == i.to_i64(), if used > room { iw - 8.0 } else { iw })
+                }
+            }
+        } }
+    }
+    p.hits = [(r.kind == "heading" || r.kind == "tiles", r.msg.clone()) for r in rows]
+    p.hits_for = if fresh { find_for(s) } else { "?" }
+}
+/// Pictures and videos that matched, four to a row.
+priv fn find_tiles(s: State, mut v: ui.View<Msg>, mut p: Pen, r: Hit, w: f32) {
+    let side = std.f32.floor(w / 4.0)
+    v.row("tiles", ui.Box { h: .Fixed(side) }) { mut v =>
+        let list = r.entry.items()
+        for i in 0..list.len() {
+            let m = list[i]
+            let go = act("open", m.s("room"), m.s("id"))
+            v.col_ix(i, centred(side, side)) { mut v => media_tile(s, mut v, mut p, m, side - 4.0, .Many { list: [act("findClose"), go.clone()] }) }
+        }
+    }
+    let roll = p.roll.clone()
+    v.on_input() { move ev => rolled(roll, ev.kind) }
+}
+/// A square preview of a picture or video.
+priv fn media_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, m: J, side: f32, move msg: Msg, on: bool = false) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(l.input), clip_children: true, border_w: if on { 3.0 } else { 0.0 }, border: .Some(l.blue),
+        hover_bg: .Some(tint(l.input, l.selected)) })
+    v.stack("t", ui.Box { style: st, ..fixed(side, side) }) { mut v =>
+        v.on_click(move msg)
+        let file = media_file(s, mut p, m, true, s.pref().b("autoMedia"))
+        let shown = false
+        if !file.is_empty() {
+            let n = px(s, side)
+            if picture(s, mut p, "t|$n|$file", "\"file\":${q(file)},\"w\":$n,\"h\":$n,\"cover\":true,\"radius\":${px(s, 7.0)}") is .Some(im) {
+                shot(mut v, p, "p", ui.Size { w: side, h: side }, im.0, 7.0)
+                shown = true
+            }
+        }
+        if !shown || m.s("kind") == "video" {
+            v.row("g", amid()) { mut v =>
+                glyph(mut v, "g", if m.s("kind") == "video" { "circle-play" } else { "image" }, 25.0, if shown { WHITE } else { l.hint })
+            }
+        }
+    }
+}
+priv fn find_row(s: State, mut v: ui.View<Msg>, mut p: Pen, r: Hit, i: u64, on: bool, w: f32) {
+    if r.kind == "tiles" { find_tiles(s, mut v, mut p, r, w); return }
+    let l = p.look
+    let e = r.entry
+    let hit = r.kind == "hit"
+    let chat = r.kind == "chat"
+    let head = r.kind == "heading"
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { selected_row(l) } else { CLEAR }), transition: .Curve(M_QUICK) })
+    v.row("r", ui.Box { w: .Fixed(w), h: .Fill, style: st, align: .Center, gap: 8.0,
+            pad: ui.Insets { left: if chat || hit { 6.0 } else { 8.0 }, right: 6.0 } }) { mut v =>
+        if !head { v.on_click(.Many { list: if r.kind == "more" { [r.msg.clone()] } else { [act("findClose"), r.msg.clone()] } }) }
+        let side = if hit { 32.0 } else { 28.0 }
+        if hit || chat {
+            avatar(s, mut v, mut p, "a", Face { label: if chat { e.s("title") } else { e.s("name") }, url: e.s("avatar"), group: e.b("group"),
+                member: e.s("peerName"), size: side, back: l.paper })
+        }
+        let keys: Vec<str> = if r.key.is_empty() { [] } else if r.key.ends_with("++") { ["Ctrl", "+"] } else { [k.clone() for k in std.text.split(r.key, "+")] }
+        let tail: f32 = if hit || chat { 16.0 } else { 0.0 }
+        for k in keys { tail += max(22.0, v.measure_text(k, font(11.0, SEMIBOLD)) + 8.0) + 4.0 }
+        let room = w - 34.0 - tail - (if hit || chat { side } else { 0.0 })
+        v.col("t", ui.Box { w: .Fixed(room), gap: 3.0 }) { mut v =>
+            v.row("a", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                let title = if hit || chat { or(r.title, e.s("title")) } else { tr(s, mut p, r.title) }
+                let used = line_w(s, mut v, mut p, "t", title, if head { 12.0 } else { 13.0 }, if head { SEMIBOLD } else { MEDIUM },
+                    if head { l.hint } else { l.ink }, room)
+                if (hit || chat) && used < room - 40.0 {
+                    say(s, mut v, mut p, "s", if hit { s.clock().stamp(e.i("time")) } else { e.s("service") }, 12.0, REGULAR, l.hint, room - used - 5.0)
+                }
+            }
+            if hit { say_own(s, mut v, mut p, "p", s.tongue.preview(e.s("kind"), e.s("preview")), 12.0, REGULAR, l.sub, room) }
+        }
+        v.space()
+        if hit || chat { network(s, mut v, mut p, "n", e.s("network"), 16.0) }
+        for k in 0..keys.len() { key_cap(s, mut v, mut p, "k$k", keys[k]) }
+    }
+    let roll = p.roll.clone()
+    if !head { v.on_input() { move ev => match ev.kind { .Move => if on { .Pass } else { .Send(set("find:at", "$i")) }, _ => rolled(roll, ev.kind) } } }
+}
+/// What the listed results answer.
+priv fn find_for(s: State) -> str { "${s.var("palette")} ${find_filter(s)} ${s.edit("find:query").trim()}" }
+priv fn find_key(mut s: State, name: str) -> bool needs { Wire } {
+    if among(name, "Ctrl+J Ctrl+K") { find_open(mut s, if name == "Ctrl+J" { "commands" } else { "search" }, json("{}")); return true }
+    if name == "Return" && s.hits_for != find_for(s) { s.set("find:go", "1"); return true }
+    let n = s.hits.len().to_i64()
+    if n == 0 { return among(name, "Return Up Down") }
+    let i = s.num("find:at", if n > 1 { 1 } else { 0 })
+    if i >= n { i = 0 }
+    match name {
+        "Up" => find_move(mut s, i, -1)
+        "Down" => find_move(mut s, i, 1)
+        "Return" => {
+            let (head, msg) = s.hits[i.to_u64()].clone()
+            if head { return true }
+            let more = msg is .Act { op, .. } && among(op, "findMore findFold")
+            if !more { find_close(mut s) }
+            apply(mut s, move msg)
+        }
+        _ => return false
+    }
+    true
+}
+priv fn find_move(mut s: State, from: i64, by: i64) {
+    let n = s.hits.len().to_i64()
+    let i = from
+    for _ in 0..n { i = floor_mod(i + by, n); if !s.hits[i.to_u64()].0 { break } }
+    s.set("find:at", "$i")
+    reveal(mut s, "find", i)
+}
+priv fn find_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "findClose" => find_close(mut s)
+        "findGo" => { let _ = find_key(mut s, "Return") }
+        "findMore" => { let n = s.num("find:page", 64); s.set("find:page", "${n + 80}") }
+        "findFold" => { s.set(a, b); if a == "find:loose" { s.set("find:page", "") } }
+        "findSet" => {
+            if a == "account" { s.set("find:network", "") }
+            s.set("find:$a", b)
+            if a == "days" {
+                let from = if b.is_empty() {
+                    ""
+                } else {
+                    let c = s.clock()
+                    let d = date_of(c.now, c.at(c.now))
+                    let back = date_of((d.days - (number(b, 1)) + 1) * 86400000, 0)
+                    "${c.moment(back.y, back.m, back.d, 0, 0)}"
+                }
+                s.set("find:from", from)
+            }
+            s.set("find:page", "")
+            s.set("find:at", "")
+            to_top(mut s, "find")
+            s.want_focus = "find:query"
+        }
+        "search" => {
+            if !s.here.is_empty() { s.here = ""; s.shown = true; s.raise = true }
+            let j = if a.is_empty() {
+                json(if b.is_empty() { "{}" } else { b.clone() })
+            } else if a == "room" {
+                json("{\"room\":${q(b)}}")
+            } else if a == "media" {
+                json("{\"kind\":\"media\"}")
+            } else {
+                json("{\"chooseAccount\":true}")
+            }
+            find_open(mut s, "search", j)
+        }
+        "commands" => find_open(mut s, "commands", json("{}"))
+        "draftReply" => {
+            let text = s.edit("composer:main").trim()
+            let name = flat(text)
+            let list = s.pref().list("quickReplies")
+            list.push(json("{\"name\":${q(name[0..name.floor_char_boundary(min(40, name.len()))].clone())},\"text\":${q(text)},\"files\":[]}"))
+            s.link.tell("chat", "preference", "\"quickReplies\",${raw_list(list)}")
+            toast(mut s, "Created quick reply")
+        }
+        _ => return false
+    }
+    true
+}

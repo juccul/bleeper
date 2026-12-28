@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Bleeper
+Comment=Chat with your Beeper account
+Exec=bleeper %u
+MimeType=x-scheme-handler/bleeper;
+Icon=bleeper
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=bleeper

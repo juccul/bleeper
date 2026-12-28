@@ -1,0 +1,11 @@
+--- a/linux/wayland_linux.c
++++ b/linux/wayland_linux.c
+@@ -1004,5 +1004,8 @@
+ // The lowercase, dash-joined title as the window's app id.
+ static void app_id_of(const char *title, char *out, size_t cap) {
++    // A Flatpak's menu entry and icon have its own id.
++    const char *flatpak = getenv("FLATPAK_ID");
++    if (flatpak && *flatpak) { snprintf(out, cap, "%s", flatpak); return; }
+     size_t o = 0;
+     for (size_t i = 0; title[i] && o + 1 < cap; i++) {
+         char c = title[i];

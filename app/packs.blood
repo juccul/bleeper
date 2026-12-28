@@ -1,0 +1,243 @@
+namespace bleeper
+
+// Sticker packs. The open pack or the list to add from is the form `st`.
+
+priv fn pack_accounts(s: State) -> Vec<J> { [a.clone() for a in accounts(s) if a.s("state") == "CONNECTED" && a.get("capabilities").has("image_pack_import")] }
+priv fn pack_label(a: J) -> str { if a.s("name") == a.s("service") { a.s("name") } else { "${a.s("service")} · ${a.s("name")}" } }
+priv fn pack_owner(s: State, e: J) -> J {
+    if e.has("owner") {
+        for a in pack_accounts(s) { if a.s("loginID") == e.s("owner") && (!e.has("network") || e.s("network") == a.s("network")) { return a.clone() } }
+    }
+    J {}
+}
+priv fn pack_send(mut s: State, op: str, more: str) needs { Wire } {
+    if s.on("st:busy") { return }
+    s.serial += 1
+    let r = "st-${s.now}-${s.serial}"
+    s.set("st:busy", r)
+    s.set("st:op", op)
+    s.set("st:issue", "")
+    session_push(mut s, "stickerPack", r,
+        "{${if more.is_empty() { "" } else { "$more," }}\"op\":${q(op)},\"request\":${q(r)},\"account\":${q(s.json("st:account").s("id"))}}")
+}
+priv fn pack_view(mut s: State, e: J) { form_clear(mut s, "st"); s.set("st:open", "1"); s.set("st:pack", e.raw) }
+priv fn pack_preview(mut s: State, url: str) needs { Wire } {
+    let t = url.trim()
+    if t.is_empty() { return }
+    put(mut s, "st:url", t)
+    pack_send(mut s, "preview", "\"url\":${q(t)}")
+}
+/// Asks which pack to add for one account; with a link it goes straight to it.
+priv fn pack_add(mut s: State, a: J, url: str) needs { Wire } {
+    form_clear(mut s, "st")
+    s.set("st:open", "1")
+    s.set("st:account", a.raw)
+    put(mut s, "st:url", url)
+    if !url.is_empty() { pack_send(mut s, "preview", "\"url\":${q(url)}"); return }
+    s.serial += 1
+    let r = "packs-${s.now}-${s.serial}"
+    s.set("st:list", r)
+    session_push(mut s, "stickerPack", r, "{\"op\":\"list\",\"request\":${q(r)},\"account\":${q(a.s("id"))}}")
+    s.want_focus = "st:url"
+}
+priv fn pack_choose(mut s: State, e: J, x: f32, y: f32, h: f32) needs { Wire } {
+    let list: Vec<J> = [a.clone() for a in pack_accounts(s) if !e.has("network") || a.s("network") == e.s("network")]
+    if list.is_empty() { toast(mut s, "Connect an account that supports sticker packs."); return }
+    for a in list { if a.s("id") == e.s("account") && e.has("account") { pack_add(mut s, a, e.s("url")); return } }
+    if list.len() == 1 { pack_add(mut s, list[0], e.s("url")); return }
+    show_menu(mut s, [item(pack_label(a), act("packFor", a.raw, e.s("url"))) for a in list], x, y + h, 254.0, y)
+}
+/// Shows the pack a received sticker belongs to.
+priv fn pack_inspect(mut s: State, m: J) needs { Wire } {
+    open_settings(mut s, "Stickers", false)
+    for e in s.link.chat("stickerPacks", "\"\"").items() { if e.s("url") == m.s("packURL") && e.has("url") { pack_view(mut s, e); return } }
+    let to = json("{\"url\":${q(m.s("packURL"))},\"network\":${q(m.s("packNetwork"))},\"account\":${q(room_of(s, m.s("room")).s("account"))}}")
+    pack_choose(mut s, to, 300.0, 40.0, 30.0)
+}
+priv fn pack_heard(mut s: State, tag: str, data: J, why: str) needs { Wire } {
+    if s.on("st:list") && tag == s.var("st:list") {
+        s.set("st:list", "")
+        s.set("st:available", data.get("available").raw)
+        if !why.is_empty() && !s.on("st:pack") && !s.on("st:busy") { s.set("st:issue", why) }
+        return
+    }
+    if !s.on("st:busy") || tag != s.var("st:busy") { return }
+    let op = s.var("st:op")
+    s.set("st:busy", "")
+    s.set("st:op", "")
+    if !why.is_empty() { if s.on("st:open") { s.set("st:issue", why) } else { toast(mut s, why, true) }; return }
+    match op {
+        "preview" => s.set("st:pack", data.get("preview").raw)
+        "import" => { let name = s.json("st:pack").s("name"); form_clear(mut s, "st"); toast(mut s, "New sticker pack: $name installed.") }
+        "uninstall" => toast(mut s, "Sticker pack uninstalled")
+        _ => {}
+    }
+}
+priv fn pack_image(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, e: J, side: f32) {
+    let src = or(e.s("avatar"), e.s("src"))
+    let file = ""
+    if e.has("room") && e.has("id") {
+        file = s.files.lookup("m:$src") ?? ""
+        if file.is_empty() && !src.is_empty() { p.wants.push(.Media { room: e.s("room"), id: e.s("id"), key: src.clone(), thumb: true }) }
+    } else {
+        file = file_of(s, mut p, src)
+    }
+    v.row(key, centred(side, side)) { mut v =>
+        let moves = v.hover_within(v.scope_id()) && s.pref().b("animate")
+        let n = px(s, side)
+        let want = "st|$n|$moves|$file"
+        let shown = picture_if(s, mut p, file.is_empty(), want, "\"file\":${q(file)},\"w\":$n,\"h\":$n,\"animate\":$moves")
+        if shown is .Some(im) {
+            let k = min(1.0, side * s.scale / max(im.1, im.2)) / s.scale
+            v.image("p", ui.Size { w: im.1 * k, h: im.2 * k }, im.0)
+        } else {
+            glyph(mut v, "g", "sticker", 23.0, p.look.hint)
+        }
+    }
+}
+/// How a pack row behaves: `mine` is installed, `list` can be added, `got` came in a message.
+priv fn pack_row(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, e: J, w: f32, how: str) {
+    let l = p.look
+    let busy = s.on("st:busy")
+    let n = e.list("items").len().to_i64()
+    let own = pack_owner(s, e)
+    let parts: Vec<str> = [t.clone() for t in [if e.has("items") { plural(n, "sticker") } else { "" },
+        if e.b("global") { "All chats" } else if own.has("id") { pack_label(own) } else if e.has("network") { network_name(s,
+                e.s("network")) } else { "" }] if !t.is_empty()]
+    let side: f32 = if how == "mine" { 32.0 } else if how == "list" { 78.0 } else { 98.0 }
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fixed(62.0) }) { mut v =>
+        v.row("r", ui.Box { h: .Fixed(61.0), align: .Center, gap: 5.0 }) { mut v =>
+            v.row("m", ui.Box { w: .Fixed(w - side - 6.0), h: .Fill, align: .Center, gap: 12.0 }) { mut v =>
+                if how == "mine" { v.on_click(act("packView", e.raw)) } else if how == "list" { v.on_click(act("packLook", e.s("url"))) }
+                pack_image(s, mut v, mut p, "i", e, 40.0)
+                v.col("t", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                    say_own(s, mut v, mut p, "a", or(e.s("name"), e.s("url")), 13.0, MEDIUM, l.ink, w - side - 60.0)
+                    say(s, mut v, mut p, "b", std.text.join(parts, " · "), 12.0, REGULAR, l.hint, w - side - 60.0)
+                }
+            }
+            if how == "mine" { context(mut v, p.roll, "packMenu", e.raw) } else if how == "got" { opens(mut v, p.roll, "packAdd", e.raw) }
+            v.space()
+            if how == "list" { button(s, mut v, mut p, "b", "Preview", ButtonLook { off: busy }, act("packLook", e.s("url"))) }
+            else if how == "got" { button(s, mut v, mut p, "b", "View", ButtonLook { off: busy }, .Tick); if !busy { opens(mut v, p.roll, "packAdd", e.raw) } }
+            if how != "list" {
+                menu_button(s, mut v, mut p, "o", "ellipsis", IconLook { hint: "Sticker Pack Options", off: busy },
+                    if how == "mine" { "packMenu" } else { "packLink" }, e.raw)
+            }
+        }
+        rule(mut v, l, "line")
+    }
+}
+priv fn packs_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let mine = ask(s, mut p, "stickerPacks", "\"\"").items()
+    let urls: Vec<str> = [e.s("url") for e in mine if e.has("url")]
+    let got: Vec<J> = [e.clone() for e in ask(s, mut p, "receivedPacks", "").items() if !urls.contains(e.s("url"))]
+    let any = !pack_accounts(s).is_empty()
+    v.row("head", ui.Box { w: .Fixed(w), h: .Fixed(32.0), gap: 4.0, align: .Center }) { mut v =>
+        icon_button(s, mut v, mut p, "b", "arrow-left", IconLook { hint: "General" }, act("settings", "General"))
+        say(s, mut v, mut p, "t", "Stickers", 16.0, SEMIBOLD, l.ink)
+        v.space()
+        let off = !any || s.on("st:busy")
+        button(s, mut v, mut p, "a", "Add Sticker Pack", ButtonLook { kind: .Primary, glyph: "plus", off }, .Tick)
+        if !off { opens(mut v, p.roll, "packAdd", "{}") }
+    }
+    sheet(s, mut v, mut p, "use", w, "",
+        { mut v, mut p, w => sw(s, mut v, mut p, w, "Use sticker packs", "stickerPacks",
+                "Your packs from Telegram, Signal, WhatsApp and Matrix work here.") })
+    sheet(s, mut v, mut p, "mine", w, "Installed", { mut v, mut p, w =>
+        for i in 0..mine.len() { pack_row(s, mut v, mut p, "p$i", mine[i], w, "mine") }
+        if mine.is_empty() {
+            v.col("none", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 15.0) }) { mut v =>
+                center_text(s, mut v, mut p, "t", if any { "No sticker packs yet." } else { "Sticker packs need an account on a network that has them." },
+                    13.0, REGULAR, l.sub, w)
+            }
+        }
+    })
+    if !got.is_empty() {
+        sheet(s, mut v, mut p, "got", w, "Received", { mut v, mut p, w => for i in 0..got.len() { pack_row(s, mut v, mut p, "p$i", got[i], w, "got") } })
+    }
+}
+priv fn pack_card(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let w = min(422.0, p.w - 30.0)
+    let h = min(518.0, p.h - 40.0)
+    let iw = w - 36.0
+    let ih = h - 36.0
+    let e = s.json("st:pack")
+    let a = s.json("st:account")
+    let busy = s.on("st:busy")
+    let held = busy && s.var("st:op") == "import"
+    let seen = e.has("items")
+    let items = e.list("items")
+    let about = if a.has("id") { pack_label(a) } else { e.s("about") }
+    let issue = s.var("st:issue")
+    let low: f32 = if issue.is_empty() { 0.0 } else { 36.0 }
+    popup(mut v, mut p, "pack", hex(0, 0.196), if held { .Tick } else { act("packShut") }, w, h, 15.0) { mut v, mut p =>
+        place(mut v, "in", 18.0, 18.0, iw, ih) { mut v =>
+            v.row("t", ui.Box { h: .Fixed(32.0), gap: 4.0, align: .Center }) { mut v =>
+                if seen && a.has("id") { icon_button(s, mut v, mut p, "b", "arrow-left", IconLook { hint: "Back", off: busy }, act("packBack")) }
+                say(s, mut v, mut p, "t", if seen { e.s("name") } else { "Get a sticker pack" }, 16.0, SEMIBOLD, l.ink, iw - 76.0)
+                v.space()
+                icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Close", off: held }, act("packShut"))
+            }
+            if !about.is_empty() { place(mut v, "about", 0.0, 36.0, iw, 18.0) { mut v => say(s, mut v, mut p, "t", about, 13.0, REGULAR, l.sub, iw) } }
+            if !seen {
+                place(mut v, "find", 0.0, 67.0, iw, 36.0) { mut v => v.row("r", ui.Box { gap: 7.0, h: .Fixed(36.0) }) { mut v =>
+                    let bw = button_w(s, mut v, mut p, "Preview", 90.0)
+                    input(s, mut v, mut p, "st:url", FieldBox { w: iw - bw - 7.0, round: 9.0, hint: "Paste a sticker pack URL", clear: true, off: busy })
+                    button(s, mut v, mut p, "b", if busy { "Loading…" } else { "Preview" },
+                        ButtonLook { kind: .Primary, w: bw, h: 36.0, off: busy || s.edit("st:url").trim().is_empty() }, act("packLook", s.edit("st:url")))
+                } }
+                let mine = ask(s, mut p, "stickerPacks", "\"\"").items()
+                let list: Vec<J> = []
+                for r in s.json("st:available").items() {
+                    let have = false
+                    for m in mine { if m.s("url") == r.s("url") && (m.b("global") || m.s("owner") == a.s("loginID")) { have = true } }
+                    if !have { list.push(r.clone()) }
+                }
+                place(mut v, "head", 0.0, 130.0, iw, 18.0) { mut v =>
+                    say(s, mut v, mut p, "t", if s.on("st:list") { "Loading…" } else if list.is_empty() { "" } else { "Available sticker packs" }, 13.0,
+                        MEDIUM, l.sub)
+                }
+                place(mut v, "list", 0.0, 157.0, iw, ih - 165.0 - low) { mut v =>
+                    pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill }) { mut v =>
+                        for i in 0..list.len() { pack_row(s, mut v, mut p, "p$i", list[i], iw, "list") }
+                    }
+                }
+            } else {
+                let top: f32 = if about.is_empty() { 43.0 } else { 64.0 }
+                let cell = std.f32.floor(iw / 4.0)
+                place(mut v, "grid", 0.0, top, iw, ih - top - 54.0 - low) { mut v =>
+                    pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill }) { mut v =>
+                        for r in 0..(items.len() + 3) / 4 {
+                            v.row_ix(r, ui.Box { h: .Fixed(cell) }) { mut v =>
+                                for i in r * 4..min(items.len(), r * 4 + 4) { v.row_ix(i, centred(cell, cell)) { mut v =>
+                                    let id = v.scope_id()
+                                    pack_image(s, mut v, mut p, "i", items[i], cell - 12.0)
+                                    hint(s, mut v, mut p, items[i].s("name"), id, cell)
+                                } }
+                            }
+                        }
+                    }
+                }
+                let have = !a.has("id")
+                if !have {
+                    for m in ask(s, mut p, "stickerPacks", "\"\"").items() {
+                        if m.s("url") == e.s("url") && (m.b("global") || m.s("owner") == a.s("loginID")) { have = true }
+                    }
+                }
+                place(mut v, "foot", 0.0, ih - 33.0, iw, 33.0) { mut v => v.row("r", ui.Box { h: .Fixed(33.0), align: .Center }) { mut v =>
+                    say(s, mut v, mut p, "t", plural(items.len().to_i64(), "sticker"), 13.0, REGULAR, l.sub)
+                    v.space()
+                    button(s, mut v, mut p, "b", if have { "Done" } else if busy { "Installing…" } else { "Add Sticker Pack" },
+                        ButtonLook { kind: .Primary, h: 33.0, off: busy }, if have { act("packShut") } else { act("packImport", e.s("url")) })
+                } }
+            }
+            if !issue.is_empty() {
+                place(mut v, "bad", 0.0, ih - (if seen { 84.0 } else { 34.0 }), iw, 34.0) { mut v =>
+                    para(s, mut v, mut p, "t", issue, 13.0, REGULAR, l.danger, iw, 2)
+                }
+            }
+        }
+    }
+}

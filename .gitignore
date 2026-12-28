@@ -1,0 +1,6 @@
+.blood/
+.build/
+/pkg/
+/bleeper
+/bleeper-engine
+/bleeper-signin

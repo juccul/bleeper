@@ -1,0 +1,164 @@
+namespace lean
+
+/// The words of one interface language. A row is English and its translation;
+/// `{}` stands for any text and `#` for a number, taken over in order or by
+/// number as `{2}`.
+pub struct Tongue {
+    /// "de", or empty for English, which needs no table.
+    pub name: str = ""
+    exact: Map<str, str> = Map.new()
+    shapes: Vec<Shape> = []
+}
+priv struct Shape { parts: Vec<str> = [], digits: Vec<bool> = [], weight: u64 = 0, to: str = "" }
+
+pub const TONGUES: [str; 5] = ["de", "es", "fr", "ja", "pt"]
+/// The language a setting or a locale such as "pt_BR.UTF-8" means. Empty for English.
+pub fn tongue_of(text: str) -> str {
+    let low = std.text.ascii_lower_str(text)
+    for t in TONGUES { if low == t || low.starts_with("${t}_") || low.starts_with("$t-") || low.starts_with("$t.") { return t.clone() } }
+    ""
+}
+/// One language's column of the full table, as "English|translation" lines.
+pub fn column(table: str, name: str) -> str {
+    let at: u64 = 0
+    for i in 0..TONGUES.len() { if TONGUES[i] == name { at = i + 1 } }
+    if at == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(name)
+    for line in table.split("\n") {
+        let cells = line.split("|")
+        if cells.len() != TONGUES.len() + 1 { continue }
+        out.push_str("\n")
+        out.push_str(cells[0])
+        out.push_str("|")
+        out.push_str(cells[at])
+    }
+    out.to_str() catch { _ => "" }
+}
+/// Reads what `column` made.
+pub fn tongue(text: str) -> Tongue {
+    let t = Tongue {}
+    for line in text.split("\n") {
+        if t.name.is_empty() { t.name = line.clone(); continue }
+        let cells = line.replace("\\n", "\n").split("|")
+        if cells.len() != 2 { continue }
+        let from = cells[0].clone()
+        if from.contains("{}") || number_mark(from) {
+            let s = shape(from)
+            s.to = cells[1].clone()
+            t.shapes.push(move s)
+        } else { t.exact.insert(move from, cells[1].clone()) }
+    }
+    // The most specific one first.
+    t.shapes.sort_by(|a, b| b.weight.cmp(a.weight))
+    t
+}
+/// A `#` that stands for a number, not one that belongs to the text.
+priv fn number_at(b: [u8], i: u64) -> bool {
+    b[i] == '#' && (i + 2 >= b.len() || !(b[i + 1] >= 'a' && b[i + 1] <= 'z' && b[i + 2] >= 'a' && b[i + 2] <= 'z'))
+}
+priv fn number_mark(s: str) -> bool { let b: [u8] = s; for i in 0..b.len() { if number_at(b, i) { return true } }; false }
+priv fn shape(from: str) -> Shape {
+    let s = Shape {}
+    let b: [u8] = from
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let any = b[i] == '{' && i + 1 < b.len() && b[i + 1] == '}'
+        if !any && !number_at(b, i) { i += 1; continue }
+        s.parts.push(from[start..i].clone())
+        s.digits.push(!any)
+        s.weight += i - start + (if any { 0 } else { 1 })
+        i += if any { 2 } else { 1 }
+        start = i
+    }
+    s.weight += b.len() - start
+    s.parts.push(from[start..b.len()].clone())
+    s
+}
+/// Where `find` starts in `text`, from `at` on.
+priv fn seek(text: str, find: str, at: u64) -> Option<u64> {
+    let b: [u8] = text
+    let f: [u8] = find
+    let i = at
+    while i + f.len() <= b.len() { if b[i..i + f.len()] == f { return .Some(i) }; i += 1 }
+    .None
+}
+priv fn whole(s: str) -> bool { let b: [u8] = s; if b.len() == 0 { return false }; for c in b { if c < '0' || c > '9' { return false } }; true }
+/// What the placeholders stand for in a text, when it has this shape.
+priv fn Shape.read(s: Shape, text: str) -> Option<Vec<str>> {
+    let last = s.parts.len() - 1
+    if text.len() < s.weight || !text.starts_with(s.parts[0]) || !text.ends_with(s.parts[last]) { return .None }
+    let found: Vec<str> = []
+    let at = s.parts[0].len()
+    for k in 0..s.digits.len() {
+        let next = s.parts[k + 1]
+        let end = if k + 1 == last {
+            if text.len() < at + next.len() { return .None }
+            text.len() - next.len()
+        } else {
+            match seek(text, next, at + 1) { .Some(i) => i, .None => { return .None } }
+        }
+        if end <= at { return .None }
+        let one = text[at..end].clone()
+        if s.digits[k] && !whole(one) { return .None }
+        found.push(move one)
+        at = end + next.len()
+    }
+    .Some(move found)
+}
+/// The text in this language, or as it is when the table has nothing for it.
+pub fn Tongue.say(t: Tongue, text: str) -> str {
+    if t.name.is_empty() || text.is_empty() { return text.clone() }
+    match t.known(text) { .Some(s) => return move s, .None => {} }
+    // Facts in a row are looked up one by one.
+    if !text.contains(" · ") { return text.clone() }
+    std.text.join([t.known(e) ?? e.clone() for e in text.split(" · ")], " · ")
+}
+/// The one line that stands for a message in lists. Only what Bleeper words
+/// itself is translated, never what somebody wrote.
+pub fn Tongue.preview(t: Tongue, kind: str, text: str) -> str {
+    if t.name.is_empty() { return text.clone() }
+    for k in ["locked", "redacted", "voice", "sticker", "call", "image", "video", "audio", "location", "poll", "limited", "membership"] {
+        if kind == k { return t.say(if text == "Call" { "Voice call" } else { text }) }
+    }
+    text.clone()
+}
+priv fn Tongue.known(t: Tongue, text: str) -> Option<str> {
+    if t.exact.get_view(text) is .Some(s) { return .Some(s.to_owned()) }
+    for s in t.shapes {
+        let Some(found) = s.read(text) else { continue }
+        let out = std.bytes.Bytes.new()
+        let b: [u8] = s.to
+        let n: u64 = 0
+        let start: u64 = 0
+        let i: u64 = 0
+        while i < b.len() {
+            let which = n
+            let size: u64 = 0
+            if b[i] == '{' && i + 1 < b.len() && b[i + 1] == '}' { size = 2; n += 1 }
+            else if b[i] == '{' && i + 2 < b.len() && b[i + 2] == '}' && b[i + 1] >= '1' && b[i + 1] <= '9' { size = 3; which = (b[i + 1] - '1').to_u64() }
+            else if number_at(b, i) { size = 1; n += 1 }
+            if size == 0 { i += 1; continue }
+            out.push_str(s.to[start..i])
+            if which < found.len() { out.push_str(if t.exact.get_view(found[which]) is .Some(w) { w.to_owned() } else { found[which].clone() }) }
+            i += size
+            start = i
+        }
+        out.push_str(s.to[start..b.len()])
+        return .Some(out.to_str() catch { _ => text.clone() })
+    }
+    .None
+}
+
+test "interface words" {
+    let table = "Open|Öffnen|Abrir|Ouvrir|開く|Abrir\n{} in {}|{} in {}|{} en {}|{} dans {}|{2}の{1}|{} em {}\n# selected|# ausgewählt|# sel.|# sél.|#件を選択|# sel.\nOnline|Online|En línea|En ligne|オンライン|Online"
+    let t = tongue(column(table, "ja"))
+    assert t.say("Open") == "開く"
+    assert t.say("Ada in Work") == "WorkのAda"
+    assert t.say("12 selected") == "12件を選択"
+    assert t.say("x selected") == "x selected"
+    assert t.say("3 selected · Online · Ada") == "3件を選択 · オンライン · Ada"
+    assert tongue("").say("Open") == "Open"
+    assert tongue_of("pt_BR.UTF-8") == "pt" && tongue_of("en_US.UTF-8") == "" && tongue_of("ptx") == ""
+}

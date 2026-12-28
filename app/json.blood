@@ -1,0 +1,220 @@
+namespace bleeper
+
+@inline
+priv fn min<T: std.Ord>(move a: T, move b: T) -> T { std.num.min(a, b) }
+@inline
+priv fn max<T: std.Ord>(move a: T, move b: T) -> T { std.num.max(a, b) }
+@inline
+priv fn clamp<T: std.Ord + Copy>(x: T, lo: T, hi: T) -> T { if x < lo { lo } else if x > hi { hi } else { x } }
+/// The number a text spells, or another when it spells none.
+priv fn number(text: str, otherwise: i64 = 0) -> i64 { std.num.parse_i64(text) catch { _ => otherwise } }
+priv fn decimal(text: str, otherwise: f64 = 0.0) -> f64 { std.num.parse_f64(text) catch { _ => otherwise } }
+
+/// One JSON value from the engine, kept as text. Reads never fail: a missing
+/// member, or one of another type, reads as empty, as it would in a binding.
+pub struct J {
+    raw: str = ""
+    /// Where an object's members are, for values that are read often: a tag of
+    /// the key, then where the value starts and ends. Empty when not worked out.
+    at: Vec<u32> = []
+}
+impl std.Eq for J { fn eq(a: J, b: J) -> bool { a.raw == b.raw } }
+
+priv fn json(raw: str) -> J { J { raw: raw.clone() } }
+
+/// The text of one of a signal's arguments, empty when it was not given.
+priv fn arg(args: Vec<J>, i: u64) -> str { if i < args.len() { args[i].text() } else { "" } }
+
+/// Set in a member's end when its text has escapes.
+priv const ESCAPED: u32 = 0x80000000
+
+/// The value, ready for many reads.
+priv fn ready(move raw: str) -> J { let at = members_at(raw); J { raw: move raw, at: move at } }
+@inline
+priv fn key_tag(k: [u8]) -> u32 {
+    let n = k.len()
+    if n == 0 { return 0 }
+    (n.to_u32() & 255) | k[0].to_u32() << 8 | k[n / 2].to_u32() << 16 | k[n - 1].to_u32() << 24
+}
+/// Past a quoted text, and whether it has escapes. Zero when it never ends.
+priv fn past_text(b: [u8], from: u64) -> (u64, bool) {
+    let i = from + 1
+    let marked = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' { return (i + 1, marked) }
+        if c == '\\' { marked = true; i += 1 }
+        i += 1
+    }
+    (0, false)
+}
+/// Works out where members are. Only compact objects are taken: anything else
+/// gets no index and is read the slow way.
+priv fn members_at(raw: str) -> Vec<u32> {
+    let b: [u8] = raw
+    let out: Vec<u32> = []
+    if b.len() < 3 || b[0] != '{' || b.len() >= 0x7fffffff { return out }
+    let i: u64 = 1
+    loop {
+        if i >= b.len() || b[i] != '"' { return [] }
+        let (past, marked) = past_text(b, i)
+        if past == 0 || marked || past >= b.len() || b[past] != ':' { return [] }
+        let tag = key_tag(b[i + 1..past - 1])
+        let from = past + 1
+        i = from
+        let escaped = false
+        if i < b.len() && b[i] == '"' {
+            let (end, has) = past_text(b, i)
+            if end == 0 { return [] }
+            i = end
+            escaped = has
+        } else {
+            let depth: u64 = 0
+            while i < b.len() {
+                let c = b[i]
+                if c == '"' { let (end, _) = past_text(b, i); if end == 0 { return [] }; i = end; continue }
+                if c == ' ' || c == '\n' || c == '\t' || c == '\r' { return [] }
+                if c == '{' || c == '[' { depth += 1 }
+                else if c == '}' || c == ']' { if depth == 0 { break }; depth -= 1 }
+                else if c == ',' && depth == 0 { break }
+                i += 1
+            }
+        }
+        if i >= b.len() || i == from { return [] }
+        out.push(tag)
+        out.push(from.to_u32())
+        out.push(i.to_u32() | (if escaped { ESCAPED } else { 0 }))
+        if b[i] == '}' { break }
+        if b[i] != ',' { return [] }
+        i += 1
+    }
+    out
+}
+/// Where a member's value is, and whether it has escapes. Zeros when missing.
+priv fn J.where(j: J, key: str) -> (u64, u64, bool) {
+    let k: [u8] = key
+    let b: [u8] = j.raw
+    let tag = key_tag(k)
+    let i: u64 = 0
+    while i + 2 < j.at.len() {
+        if j.at[i] == tag {
+            let from = j.at[i + 1].to_u64()
+            if from >= k.len() + 3 && b[from - 2 - k.len()..from - 2] == k { return (from, (j.at[i + 2] & ~ESCAPED).to_u64(), j.at[i + 2] & ESCAPED != 0) }
+        }
+        i += 3
+    }
+    (0, 0, false)
+}
+
+pub fn J.cursor(j: J) -> std.json.Cursor from { j } { std.json.Cursor.new(j.raw) }
+
+priv fn json_of(c: std.json.Cursor) -> J {
+    let bytes = try c.raw()
+    let .Ok(raw) = bytes else { return J {} }
+    let text = try std.text.from_utf8_slice(raw)
+    if move text is .Ok(t) { J { raw: move t } } else { J {} }
+}
+pub fn J.get(j: J, key: str) -> J {
+    if j.raw.is_empty() { return J {} }
+    if !j.at.is_empty() { let (from, to, _) = j.where(key); return if to == 0 { J {} } else { J { raw: j.raw[from..to].clone() } } }
+    let found = try j.cursor().field(key)
+    if found is .Ok(c) { json_of(c) } else { J {} }
+}
+pub fn J.text(j: J) -> str {
+    if !j.raw.starts_with("\"") { return "" }
+    let v = try j.cursor().as_str()
+    if move v is .Ok(s) { move s } else { "" }
+}
+pub fn J.s(j: J, key: str) -> str {
+    if j.raw.is_empty() { return "" }
+    if !j.at.is_empty() {
+        let (from, to, escaped) = j.where(key)
+        let b: [u8] = j.raw
+        if to < from + 2 || b[from] != '"' { return "" }
+        if !escaped { return j.raw[from + 1..to - 1].clone() }
+        return J { raw: j.raw[from..to].clone() }.text()
+    }
+    let v = try j.cursor().str_or(key, "")
+    if move v is .Ok(s) { move s } else { "" }
+}
+pub fn J.b(j: J, key: str) -> bool {
+    if !j.at.is_empty() { let (from, to, _) = j.where(key); return to == from + 4 && j.raw[from..to] == "true" }
+    j.get(key).yes()
+}
+pub fn J.yes(j: J) -> bool { j.raw == "true" }
+/// JavaScript truthiness, for members that hold text or a number.
+pub fn J.some(j: J) -> bool {
+    !(j.raw.is_empty() || j.raw == "false" || j.raw == "null" || j.raw == "0" || j.raw == "\"\"")
+}
+pub fn J.has(j: J, key: str) -> bool {
+    if !j.at.is_empty() { let (from, to, _) = j.where(key); if to == 0 { return false }; if to - from > 5 { return true } }
+    j.get(key).some()
+}
+pub fn J.number(j: J) -> f64 {
+    let v = try std.num.parse_f64(j.raw)
+    if v is .Ok(n) { n } else { 0.0 }
+}
+pub fn J.f(j: J, key: str) -> f64 { j.get(key).number() }
+pub fn J.i(j: J, key: str) -> i64 {
+    let n = std.f64.round(j.get(key).number())
+    // What fits no whole number, NaN included, counts as nothing.
+    if n > -9.0e18 && n < 9.0e18 { n.to_i64() } else { 0 }
+}
+pub fn J.items(j: J) -> Vec<J> {
+    let out: Vec<J> = []
+    if !j.raw.starts_with("[") { return out }
+    let c = j.cursor()
+    loop {
+        let next = try c.next_elem()
+        let .Ok(.Some(value)) = next else { break }
+        out.push(json_of(value))
+    }
+    out
+}
+pub fn J.list(j: J, key: str) -> Vec<J> { j.get(key).items() }
+pub fn J.texts(j: J) -> Vec<str> { [e.text() for e in j.items()] }
+pub fn J.strs(j: J, key: str) -> Vec<str> { j.get(key).texts() }
+/// Members of an object, in order.
+pub fn J.members(j: J) -> Vec<(str, J)> {
+    let out: Vec<(str, J)> = []
+    if !j.raw.starts_with("{") { return out }
+    let c = j.cursor()
+    loop {
+        let next = try c.next_field()
+        let .Ok(.Some(m)) = next else { break }
+        let key = ""
+        key.push("\"")
+        let raw = try std.text.from_utf8_slice(m.key_raw)
+        if move raw is .Ok(k) { key.push(k) }
+        key.push("\"")
+        out.push((J { raw: move key }.text(), json_of(m.value)))
+    }
+    out
+}
+
+priv fn q(s: str) -> str { std.json.encode(s) }
+priv fn qs(items: Vec<str>) -> str { std.json.encode(items) }
+
+test "missing members read as empty" {
+    let j = json("{\"a\":\"x\\ny\",\"n\":4.0,\"l\":[1,\"b\"],\"t\":true,\"o\":{\"k\":null}}")
+    assert j.s("a") == "x\ny"
+    assert j.i("n") == 4
+    assert j.list("l").len() == 2
+    assert j.list("l")[1].text() == "b"
+    assert j.b("t")
+    assert j.s("zz") == "" && j.i("a") == 0 && !j.b("a")
+    assert !j.get("o").has("k")
+    assert j.members().len() == 5
+    // Reads go the same way with and without the index.
+    let k = ready("{\"a\":\"x\\ny\",\"n\":4.0,\"l\":[1,\"}b\"],\"t\":true,\"o\":{\"k\":null,\"a\":\"in\"},\"é\":\"ü\",\"e\":\"\",\"q\":\"\\\"\"}")
+    assert k.at.len() == 24
+    let slow = json(k.raw)
+    for key in ["a", "n", "l", "t", "o", "é", "e", "q", "k", "zz", ""] {
+        assert k.get(key) == slow.get(key) && k.s(key) == slow.s(key) && k.b(key) == slow.b(key) && k.has(key) == slow.has(key) && k.i(key) == slow.i(key)
+    }
+    assert k.s("é") == "ü" && k.s("q") == "\"" && k.s("a") == "x\ny" && k.get("o").s("a") == "in"
+    for odd in ["", "{}", "[1]", "{ \"a\":1}", "{\"a\": 1}", "{\"a\":1", "{\"a\"", "{\"a\":}"] { assert members_at(odd).is_empty() }
+}
+
+/// Where `x` first appears in `t`.
+priv fn spot(t: str, x: str) -> Option<u64> { match (try t.find(x)) { .Ok(i) => .Some(i), .Err(_) => .None } }

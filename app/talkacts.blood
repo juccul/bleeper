@@ -1,0 +1,865 @@
+namespace bleeper
+
+priv fn split_two(a: str) -> (str, str) { match spot(a, " ") { .Some(i) => (a[0..i].clone(), a[i + 1..a.len()].clone()), .None => (a.clone(), "") } }
+/// Asks for files with the desktop's own dialog; `heard` gets them by id.
+priv fn choose_files(mut s: State, id: str, mode: str, title: str, filter: str = "", at: str = "") needs { Wire } {
+    s.link.tell("nativeApp", "choose", "${q(id)},${q(mode)},${q(title)},${q(filter)},${q(at)}")
+}
+priv const MEDIA_FILES: str = "Photos and Videos (*.png *.jpg *.jpeg *.webp *.gif *.avif *.mp4 *.mkv *.webm *.mov *.m4v);;All Files (*)"
+
+priv fn talk_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "msg" => { let (k, rest) = split_two(a); let (what, id) = split_two(rest); message_op(mut s, k, what, id, b) }
+        "talk" => { let k = active_talk(s); talk_op(mut s, k, a, "") }
+        "talkIn" => { let (k, what) = split_two(a); talk_op(mut s, k, what, b) }
+        "fieldKey" => {
+            if !s.menus.is_empty() && menu_key(mut s, b) { return true }
+            if a.starts_with("composer:") {
+                let k = a[9..a.len()].clone()
+                if b == "Esc" { if !talk_back(mut s, k) { shortcut(mut s, b) }; return true }
+                if composer_key(mut s, k, b) { return true }
+            } else if form_key(mut s, a, b) { return true }
+            shortcut(mut s, b)
+        }
+        "seek" => {
+            let (id, long) = split_two(a)
+            let part = decimal(b)
+            let of = decimal(long)
+            s.link.tell("media", "seek", "${q(id)},${std.f64.round(part * of).to_i64()}")
+        }
+        "person" => open_panel(mut s, "person", a)
+        "reel" => {
+            let (room, id) = split_two(a)
+            s.set("reel", a)
+            s.set("reel:k", b)
+            s.link.tell("chat", "resolveMedia", "${q(room)},${q(id)}")
+        }
+        "refetch" => {
+            let (room, id) = split_two(a)
+            s.set("failed:$b", "")
+            s.files.insert("m:$b", "")
+            // A retry can hit the disk cache and return immediately, without a mediaReady signal.
+            query(mut s, .Media { room: room.clone(), id: id.clone(), key: b.clone(), thumb: false }, "chat", "download", "${q(room)},${q(id)},false")
+        }
+        "saveMedia" => { let (room, id) = split_two(a); save_media(mut s, room, id) }
+        "thread" => {
+            let into = or(room_of(s, a).s("mergedInto"), a)
+            let j = json(b)
+            let root = j.s("root")
+            let event = j.s("event")
+            if s.here.starts_with("w") { detach(mut s, a, root, event); return true }
+            let data = "{\"room\":${q(a)},\"root\":${q(root)},\"event\":${q(event)}}"
+            if into == s.app.view.selected {
+                s.set("composing", "")
+                close_thread(mut s)
+                let feed = s.link.chat("openFeed", "${q(a)},${q(root)},${q(event)}").text()
+                if feed.is_empty() { return true }
+                s.set("panel", "thread")
+                s.set("panelData", data)
+                s.talks.insert("thread", Draft { feed })
+                s.set("goto:thread", event)
+            } else { s.set("pendingThread", data); open_chat(mut s, into) }
+        }
+        _ => return false
+    }
+    true
+}
+/// Both detached windows and threads receive their own numbered timeline.
+priv fn live_feed(s: State, key: str) -> bool {
+    let feed = match spot(key, ".") { .Some(i) => key[0..i].clone(), .None => key.clone() }
+    for k in s.talks.keys_view() { if s.talks.get_view(k) is .Some(c) && c.feed == feed { return true } }
+    false
+}
+priv fn close_feed(mut s: State, k: str) needs { Wire } {
+    if s.talks.remove(k) is .Some(c) && c.feed.starts_with("feed:") {
+        if c.recording { s.link.tell("media", "cancelRecording") }
+        if !c.to.is_empty() { s.link.tell("chat", "typing", "${q(c.to)},false") }
+        s.link.tell(c.feed, "close")
+        s.tables.remove(c.feed)
+        for name in ["room", "hasMore", "hasNewer", "loading"] { let _ = s.props.remove("${c.feed}.$name") }
+    }
+    s.lists.remove("talk:$k")
+    s.edits.remove(field_of(k))
+    for name in ["draft", "drafted", "goto", "text"] { s.set("$name:$k", "") }
+    for name in ["foot", "input"] { let _ = s.rects.remove("$name:$k") }
+}
+priv fn close_thread(mut s: State) needs { Wire } { close_feed(mut s, "thread") }
+priv fn save_media(mut s: State, room: str, id: str) needs { Wire } {
+    let m = s.link.chat("message", "${q(room)},${q(id)}")
+    if !m.has("id") { return }
+    let folder = s.pref().s("downloadFolder")
+    let name = or(or(m.s("fileName"), m.s("body")), "download").replace("\\", "/")
+    while spot(name, "/") is .Some(at) { name = name[at + 1..name.len()].clone() }
+    while name.starts_with(".") { name = name[1..name.len()].clone() }
+    name = or(name[0..name.floor_char_boundary(min(200, name.len()))].clone(), "download")
+    if !s.pref().b("alwaysAsk") && !folder.is_empty() {
+        let url = s.link.chat("localUrl", q("$folder/$name")).text()
+        s.link.tell("chat", "saveAs", "${q(room)},${q(id)},${q(url)}")
+        return
+    }
+    choose_files(mut s, "save $room $id", "save", "Save Attachment", "", "$folder/$name")
+}
+priv fn message_op(mut s: State, k: str, op: str, id: str, b: str) needs { Wire } {
+    let m = message_of(s, k, id).to_owned()
+    let room = m.s("room")
+    match op {
+        "openFile" => {
+            if among(m.s("kind"), "audio voice") {
+                let previous = s.json("playing").s("id")
+                if !previous.is_empty() && previous != id { stop_voice(mut s, previous) }
+                s.set("playWhenReady", "")
+                s.set("playKey", "")
+                s.set("playOwner", k)
+                s.set("playing", m.raw)
+                quiet(mut s, FILM)
+                let src = m.s("src")
+                let file = s.files.lookup("m:$src") ?? ""
+                if file.is_empty() { file = s.link.chat("download", "${q(room)},${q(id)},false").text() }
+                if file.is_empty() { s.set("playWhenReady", id); s.set("playKey", src) } else { s.files.insert("m:$src", file.clone()); play(mut s, id, file) }
+            } else if is_pdf(m) { perform(mut s, "gallery", "$room $id", k) }
+            else if m.get("contactCard").some() && m.get("contactCard").raw != "false" { s.link.tell("chat", "openContact", "${q(room)},${q(id)}") }
+            else { s.link.tell("chat", "openFile", "${q(room)},${q(id)}") }
+        }
+        "vote" => {
+            if m.b("closed") { return }
+            let picks = picks_of(s, m)
+            let on = picks.contains(b)
+            if m.i("maxChoices") <= 1 { session_push(mut s, "vote", room, "{\"event\":${q(id)},\"answers\":${if on { "[]" } else { "[${q(b)}]" }}}"); return }
+            let next: Vec<str> = [e.clone() for e in picks if e != b]
+            if !on && picks.len().to_i64() < m.i("maxChoices") { next.push(b.clone()) }
+            s.set("picks:$id", qs(next))
+        }
+        "submitVote" => {
+            let picks = picks_of(s, m)
+            s.set("picks:$id", "")
+            session_push(mut s, "vote", room, "{\"event\":${q(id)},\"answers\":${qs(picks)}}")
+        }
+        "jump" => { let to = json(b); jump_to(mut s, k, to.s("id"), to.s("room")) }
+        "quote" => quote_message(mut s, k, m)
+        "reply" => start_reply(mut s, k, m)
+        "replyPrivate" => show_dialog(mut s, "private", "{\"message\":${m.raw}}")
+        "react" => react(mut s, k, m, b)
+        "thread" => open_thread(mut s, k, m)
+        "edit" => start_edit(mut s, k, m)
+        "remind" => show_dialog(mut s, "remind",
+            "{\"row\":${room_of(s, room).raw},\"message\":${if m.get("messageReminder").has("due") { m.get("messageReminder").raw } else { m.raw }}}")
+        "status" => {
+            if m.s("status") == "failed" {
+                let w = s.shape(s.here)
+                let _ = talk_menu(mut s, "msgMenu", "$k $id", w.w - 280.0, w.h / 2.0, 0.0, 0.0)
+            } else if !id.starts_with("~") {
+                show_dialog(mut s, "receipts", "{\"message\":${m.raw}}")
+            }
+        }
+        "receipts" => show_dialog(mut s, "receipts", "{\"message\":${m.raw}}")
+        "toggle" => with_talk(mut s, k) { mut c =>
+            c.choosing = true
+            if c.selection.contains(id) { c.selection = [e.clone() for e in c.selection if e != id] } else { c.selection.push(id.clone()) }
+        }
+        "double" => {
+            if m.b("redacted") || id.starts_with("~") || among(m.s("kind"), "image sticker video locked") { return }
+            with_talk(mut s, k) { mut c => c.sel_id = "" }
+            match s.pref().s("doubleMessage") {
+                "React" => { let e = s.pref().s("quickEmoji"); react(mut s, k, m, e) }
+                "Do nothing" => {}
+                "Picker" => perform(mut s, "picker", "$k react $id", "")
+                "Forward" => message_op(mut s, k, "forward", id, "")
+                "Menu" => { let at = [decimal(e, 200.0).to_f32() for e in words_of(b)]; if at.len() > 1 { message_menu(mut s, k, id, at[0], at[1]) } }
+                "Edit" => if m.b("mine") { start_edit(mut s, k, m) } else { start_reply(mut s, k, m) }
+                "Copy" => copy(mut s, stamped(s, m, false))
+                _ => start_reply(mut s, k, m)
+            }
+        }
+        "unselect" => with_talk(mut s, k) { mut c => c.sel_id = ""; c.sel_drag = false }
+        "select" => {
+            let at = std.num.parse_u64(b) catch { _ => 0 }
+            with_talk(mut s, k) { mut c => c.sel_id = id.clone(); c.sel_from = at; c.sel_to = at; c.sel_drag = true }
+        }
+        "extend" => { let at = std.num.parse_u64(b) catch { _ => 0 }; with_talk(mut s, k) { mut c => c.sel_to = at } }
+        "selected" => with_talk(mut s, k) { mut c => c.sel_drag = false; if c.sel_from == c.sel_to { c.sel_id = "" } }
+        "copy" => copy(mut s, stamped(s, m, b == "stamp" || b.is_empty() && s.pref().b("copyTimestamps")))
+        "forward" => show_dialog(mut s, "forward", "{\"messages\":[${m.raw}]}")
+        "delete" => confirm(mut s, "Delete Message?", "This can’t be undone. What other participants see depends on the network.", "Delete",
+            push("delete", room, id), true)
+        "removeForMe" => {
+            remove_for_me(mut s, k, [m])
+        }
+        "transcribe" => language(mut s, "transcribe", m, b)
+        "translate" => language(mut s, "translate", m, b)
+        "untranslate" => language(mut s, "removeTranslation", m, "")
+        "bookmark" => session_push(mut s, "bookmark", room, id)
+        "pin" => organize_only(mut s, room, "pinMessage", q(id))
+        _ => {}
+    }
+}
+priv fn delete_messages(mut s: State, k: str, list: Vec<J>) {
+    let all: Vec<Msg> = [push("delete", m.s("room"), m.s("id")) for m in list]
+    all.push(act("talkIn", "$k clear"))
+    confirm(mut s, if list.len() == 1 { "Delete Message?" } else { "Delete ${list.len()} messages?" },
+        "This can’t be undone. What other participants see depends on the network.", "Delete", .Many { list: all }, true)
+}
+priv fn remove_for_me(mut s: State, k: str, list: Vec<J>) {
+    let all: Vec<Msg> = [push("removeForMe", m.s("room"), m.s("id")) for m in list if !m.s("id").starts_with("~")]
+    if all.is_empty() { return }
+    let n = all.len()
+    all.push(act("talkIn", "$k clear"))
+    confirm(mut s, if n == 1 { "Remove Message for Me?" } else { "Remove $n messages for me?" },
+        "${if s.prop("chat.canBridge").yes() { "This removes the selection from Beeper on your devices." } else { "This removes the selection from this device." }} Other participants will still see it.", "Remove", .Many { list: all }, true)
+}
+priv fn language(mut s: State, op: str, m: J, lang: str) needs { Wire } {
+    let pr = s.pref()
+    if op != "removeTranslation" && !pr.b(if op == "transcribe" { "speech" } else { "textAI" }) { open_settings(mut s, "AI", false); return }
+    if op != "removeTranslation" { toast(mut s, if op == "transcribe" { "Transcribing…" } else { "Translating…" }) }
+    session_push(mut s, "language", m.s("room"),
+        "{\"action\":${q(op)},\"event\":${q(m.s("id"))},\"key\":\"message${s.now}${s.frame}\",\"language\":${q(lang)}}")
+}
+priv fn play(mut s: State, id: str, file: str) needs { Wire } {
+    s.set("playWhenReady", "")
+    let rate = number_of(s.var("speed"))
+    if rate <= 0.0 { rate = 1.0 }
+    s.set("play:$id", "{\"id\":${q(id)},\"playing\":true,\"pos\":0,\"dur\":0,\"rate\":$rate}")
+    s.link.tell("media", "play", "${q(id)},${q(file)},0,0")
+    if rate != 1.0 { s.link.tell("media", "rate", "${q(id)},$rate") }
+}
+/// Actions of a whole view, from its footer, its menus and shortcuts.
+priv fn talk_op(mut s: State, k: str, op: str, b: str) needs { Wire } {
+    let c = talk_of(s, k)
+    let r = room_in(s, k)
+    let route = route_of(s, k)
+    let here = "\"row\":${route.raw},\"thread\":${q(root_event(c))},\"reply\":${q(c.quote.s("id"))},\"broadcast\":${c.also}"
+    match op {
+        "send" => send_now(mut s, k)
+        "file" => choose_files(mut s, "attach $k", "many", "Choose Attachments")
+        "media" => choose_files(mut s, "attach $k", "many", "Choose Attachments", MEDIA_FILES)
+        "record" => record(mut s, k, false)
+        "dictate" => record(mut s, k, true)
+        "suggest" => ask_ai(mut s, k, "reply")
+        "summarize" => ask_ai(mut s, k, "summarize")
+        "emoji" => perform(mut s, "picker", "$k emoji", "")
+        "gif" => perform(mut s, "picker", "$k gif", "")
+        "sticker" => perform(mut s, "picker", "$k sticker", "")
+        "undoSend" => { let mine: Vec<J> = pending_sends(s, k); if !mine.is_empty() { s.link.tell("chat", "undoSend", q(mine[mine.len() - 1].s("id"))) } }
+        "nudge" => {
+            if !can_nudge(s, route) { return }
+            let me = s.prop("chat.profile")
+            let name = or(or(or(me.s("name"), me.s("fullName")), me.s("username")), s.prop("chat.me").text().replace("@", ""))
+            session_push(mut s, "nudge", c.to, name[0..name.floor_char_boundary(min(100, name.len()))].clone())
+        }
+        "location" => show_dialog(mut s, "location", "{$here}")
+        "poll" => show_dialog(mut s, "poll", "{$here}")
+        "contact" => show_dialog(mut s, "sendContact", "{\"k\":${q(k)}}")
+        "quickReply" => { let w = s.shape(s.here); reply_menu(mut s, k, w.w / 2.0, w.h - 60.0) }
+        "sendLater" => {
+            for f in c.files { if f.b("uploading") { toast(mut s, "Finish editing or uploading before scheduling."); return } }
+            if in_edit(c) || c.recording || c.sending > 0 { toast(mut s, "Finish editing or uploading before scheduling."); return }
+            if c.missing { toast(mut s, "Select the account for this draft again."); return }
+            if !unchanged(mut s, c) {
+                load_parts(mut s, k)
+                toast(mut s, "A file changed or is no longer available. Attach it again before scheduling.")
+                return
+            }
+            show_dialog(mut s, "schedule", "{$here,\"owner\":${q(c.room)},\"root\":${q(c.root)},\"files\":${raw_list(c.files)},\"body\":${q(s.edit(field_of(k)))},\"mentions\":${raw_list(c.mentions)}}")
+        }
+        "appearance" => show_dialog(mut s, "appearance", "{\"row\":${r.raw}}")
+        "queue" => show_dialog(mut s, "queue", "{\"row\":${route.raw},\"root\":${q(c.root)}}")
+        "bottom" => {
+            let m = if c.highlight.is_empty() { J {} } else { focused(s, k, false) }
+            if m.i("replyCount") > 0 && c.root.is_empty() { open_thread(mut s, k, m) } else { latest(mut s, k) }
+        }
+        "clear" => { clear_choice(mut s, k); s.want_focus = field_of(k) }
+        "more" => with_talk(mut s, k) { mut c => c.more = !c.more }
+        "also" => with_talk(mut s, k) { mut c => c.also = !c.also }
+        "board" => { with_talk(mut s, k) { mut c => c.chat_view = !c.chat_view }; clear_choice(mut s, k); latest(mut s, k); s.want_focus = field_of(k) }
+        "earlier" => call(mut s, c, "older")
+        "stopEdit" => cancel_edit(mut s, k)
+        "stopReply" => cancel_reply(mut s, k)
+        "dropFile" => { let i = std.num.parse_u64(b) catch { _ => 0 }; remove_file(mut s, k, i) }
+        "dropCard" => { with_talk(mut s, k) { mut c => c.ignored = c.url.clone(); c.card = J {} }; s.want_focus = field_of(k) }
+        "useSuggestion" => use_suggestion(mut s, k)
+        "clearTask" => clear_task(mut s, k)
+        "complete" => { let i = std.num.parse_u64(b) catch { _ => 0 }; complete(mut s, k, i) }
+        "pauseRecord" => { with_talk(mut s, k) { mut c => c.paused = !c.paused }; s.link.tell("media", "pauseRecording") }
+        "finishRecord" => s.link.tell("media", "finishRecording")
+        "cancelRecord" => { s.link.tell("media", "cancelRecording"); with_talk(mut s, k) { mut c => c.recording = false; c.dictating = false } }
+        "wrap" => { let j = json(b); wrap_text(mut s, k, j.s("a"), j.s("b")) }
+        "block" => block_text(mut s, k, b)
+        "useReply" => use_reply(mut s, k, json(b))
+        "insert" => insert_text(mut s, k, b)
+        "insertLink" => show_dialog(mut s, "text",
+            "{\"title\":\"Insert Link\",\"label\":\"https://\",\"button\":\"Insert\",\"do\":\"linkText\",\"with\":${q(k)}}")
+        "route" => {
+            s.link.tell("chat", "typing", "${q(c.to)},false")
+            if in_edit(c) { cancel_edit(mut s, k) }
+            with_talk(mut s, k) { mut c => c.quote = J {}; c.thread = ""; c.manual = true; c.missing = false; c.to = b.clone() }
+            save_parts(mut s, k)
+            s.want_focus = field_of(k)
+        }
+        "copyChosen" => {
+            let stamp = s.pref().b("copyTimestamps")
+            let lines: Vec<str> = [stamped(s, m, stamp) for m in chosen_messages(s, k)]
+            copy(mut s, std.text.join(lines, "\n"))
+            clear_choice(mut s, k)
+        }
+        "forwardChosen" => { let list = chosen_messages(s, k); if !list.is_empty() { show_dialog(mut s, "forward", "{\"messages\":${raw_list(list)}}") } }
+        "removeChosen" => { let list = chosen_messages(s, k); remove_for_me(mut s, k, list) }
+        "saveChosen" => { for m in chosen_messages(s, k) { if !m.s("src").is_empty() { save_media(mut s, m.s("room"), m.s("id")) } }; clear_choice(mut s, k) }
+        "deleteChosen" => {
+            let list = chosen_messages(s, k)
+            if list.is_empty() { return }
+            delete_messages(mut s, k, list)
+        }
+        "follow" => thread_control(mut s, c, if r.b("following") { "unfollow" } else { "follow" })
+        "threadRead" => thread_control(mut s, c, "read")
+        "followAll" => thread_control(mut s, c, if r.b("followAllThreads") { "some" } else { "all" })
+        "viewInChat" => { let id = c.room.clone(); let root = c.root.clone(); if k == "thread" { open_panel(mut s, "", "") }; open_chat(mut s, id, root) }
+        "copyLink" => copy(mut s, chat_link(r, c.root))
+        "popThread" => { perform(mut s, "detach", c.room, c.root); open_panel(mut s, "", "") }
+        "markRead" => if c.root.is_empty() { organize_only(mut s, c.room, "read") } else { thread_control(mut s, c, "read") }
+        "incognito" => if s.pref().b("incognito") {
+            s.link.tell("chat", "preference", "\"incognito\",false")
+        } else {
+            organize_only(mut s, c.room, "incognito", "false")
+        }
+        "download" => { let m = focused(s, k, false); if !m.s("src").is_empty() { save_media(mut s, m.s("room"), m.s("id")) } }
+        "edit" => { let m = focused(s, k, true); start_edit(mut s, k, m) }
+        "delete" => message_op(mut s, k, "delete", b, "")
+        "forward" => { let m = focused(s, k, false); if m.has("id") { message_op(mut s, k, "forward", m.s("id"), "") } }
+        "pickReaction" => {
+            let m = focused(s, k, false)
+            if m.has("id") && available(s, r, m, "reaction") { perform(mut s, "picker", "$k react ${m.s("id")}", "") }
+        }
+        "replies" => { let m = focused(s, k, false); if m.has("id") { open_thread(mut s, k, m) } }
+        "openLink" => { let m = focused(s, k, false); let url = first_url(m.s("body")); if !url.is_empty() { s.link.tell("chat", "openLink", q(url)) } }
+        "react" => { let m = focused(s, k, false); let e = s.pref().s("quickEmoji"); react(mut s, k, m, e) }
+        "reply" => { let m = focused(s, k, false); start_reply(mut s, k, m) }
+        "export" => {
+            let ids = table_ids(s, c.feed)
+            let lines: Vec<str> = []
+            for i in 0..ids.len() {
+                let m = table_row(s, c.feed, ids[ids.len() - 1 - i])
+                if !m.b("redacted") { let t = stamped(s, m, true); if !t.is_empty() { lines.push(t) } }
+            }
+            let file = s.link.chat("exportChat", "${q(or(r.s("title"), "chat"))},${q(std.text.join(lines, "\n"))}").text()
+            if !file.is_empty() { toast(mut s, "Exported to $file") }
+        }
+        _ => {}
+    }
+}
+priv fn thread_control(mut s: State, c: Draft, op: str) needs { Wire } { s.link.tell("chat", "threadAction", "${q(op)},${q(c.room)},${q(c.root)}") }
+priv fn can_nudge(s: State, route: J) -> bool { s.pref().b("nudges") && route.s("network") == "beeper" && !route.b("readOnly") && !route.b("notebook") }
+priv fn pending_sends(s: State, k: str) -> Vec<J> {
+    let c = talk_of(s, k)
+    [m.clone() for m in s.prop("chat.queue").items() if m.b("undo") && !m.b("failed") && m.s("owner") == c.room && m.s("root") == c.root]
+}
+priv fn reply_menu(mut s: State, k: str, x: f32, y: f32) {
+    let all = s.pref().list("quickReplies")
+    let list: Vec<Entry> = [item(r.s("name"), act("talkIn", "$k useReply", r.raw)) for r in all]
+    list.push(line())
+    list.push(item(if all.is_empty() { "Add Quick Reply…" } else { "Edit Quick Replies…" }, act("settings", "General"), "", "pencil"))
+    show_menu(mut s, move list, x, y, 252.0, y)
+}
+/// What each quick tool beside the message field does.
+priv fn quick_tool(name: str) -> (str, str) {
+    match name {
+        "Record Audio" => ("audio-lines", "record"), "Talk to Type" => ("mic-audio-lines", "dictate"), "Send Later" => ("clock",
+            "sendLater"), "Send File" => ("paperclip", "file"), "Photo or Video" => ("image", "media")
+        "Poll" => ("chart-bar", "poll"), "Contact" => ("contact-round", "contact"), "Location" => ("map-pin", "location"), "Nudge" => ("zap",
+            "nudge"), "Quick Replies" => ("text-quote", "quickReply")
+        "GIFs" => ("images", "gif"), "Stickers" => ("sticker", "sticker"), _ => ("smile", "emoji")
+    }
+}
+
+priv fn talk_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool needs { Wire } {
+    let below = y + h
+    match op {
+        "pileMenu" => { let (k, id) = split_two(a); let list = pile_entries(s, k, id); show_menu(mut s, move list, x, y, 230.0) }
+        "msgMenu" => { let (k, id) = split_two(a); message_menu(mut s, k, id, x, y) }
+        "reactAt" => {
+            let (k, id) = split_two(a)
+            let m = message_of(s, k, id)
+            if !available(s, room_in(s, k), m, "reaction") { return true }
+            let own = room_of(s, m.s("room")).get("features").strs("allowed_reactions")
+            if own.is_empty() { s.set("pickerAt", "$x $y"); perform(mut s, "picker", "$k react $id", "") }
+            else { show_menu(mut s, [item(e, act("msg", "$k react $id", e)) for e in own], x, below, 146.0, y) }
+        }
+        "plusMenu" => {
+            let k = a.clone()
+            let route = route_of(s, k)
+            let list: Vec<Entry> = [item("Attach File…", act("talkIn", "$k file"), key_for(s, "file", "Ctrl+O"), "paperclip"),
+                item("Photo or Video…", act("talkIn", "$k media"), "", "image"), item("Record Audio", act("talkIn", "$k record"), "", "mic"),
+                item("Talk to Type", act("talkIn", "$k dictate"), key_for(s, "dictate", ""), "mic-audio-lines")]
+            if s.pref().b("textAI") { list.push(item("Summarize Chat", act("talkIn", "$k summarize"), key_for(s, "summarize", ""), "sparkles")) }
+            if s.pref().b("textAI") && s.pref().b("replySuggestions") {
+                list.push(item("Suggest a Reply", act("talkIn", "$k suggest"), "/a", "bot-message-square"))
+            }
+            if route.get("access").b("poll") { list.push(item("Create Poll…", act("talkIn", "$k poll"), "", "chart-column-big")) }
+            if s.pref().b("shareLocation") { list.push(item("Share Location…", act("talkIn", "$k location"), "", "map-pin")) }
+            list.push(item("Send Contact…", act("talkIn", "$k contact"), "", "contact-round"))
+            if can_nudge(s, route) { list.push(item("Nudge", act("talkIn", "$k nudge"), "", "zap")) }
+            list.push(item("Quick Replies", .At { op: "quickTool", a: "$k Quick Replies", x, y, w: 0.0, h: 0.0 }, "’", "text-quote"))
+            list.push(item("Emoji", act("talkIn", "$k emoji"), "", "smile"))
+            list.push(item("GIFs", act("talkIn", "$k gif"), "", "images"))
+            if s.pref().b("stickerPacks") { list.push(item("Stickers", act("talkIn", "$k sticker"), "", "sticker")) }
+            list.push(line())
+            list.push(item("Send Later…", act("talkIn", "$k sendLater"), key_for(s, "sendLater", "Ctrl+Shift+L"), "clock"))
+            list.push(item("Chat Appearance…", act("talkIn", "$k appearance"), "", "palette"))
+            show_menu(mut s, move list, x, y, 252.0, y)
+        }
+        "quickTool" => {
+            let (k, name) = split_two(a)
+            let what = quick_tool(name).1
+            if what == "quickReply" { reply_menu(mut s, k, x, y) } else { s.set("pickerAt", "$x $y"); talk_op(mut s, k, what, "") }
+        }
+        "routeMenu" => {
+            let r = room_in(s, a)
+            let c = talk_of(s, a)
+            let from = r.strs("sources")
+            if !r.b("union") && from.len() < 2 { open_panel(mut s, "details", ""); return true }
+            let list: Vec<Entry> = []
+            for id in from {
+                let one = room_of(s, id)
+                let who = one.s("title")
+                for acct in s.prop("chat.accounts").items() { if acct.s("id") == one.s("account") { who = or(acct.s("name"), who) } }
+                list.push(option("${one.s("service")} · $who", id == c.to, act("talkIn", "$a route", id)))
+            }
+            show_menu(mut s, move list, x, y, 274.0, y)
+        }
+        "sendMenu" => show_menu(mut s, [item("Send Later…", act("talkIn", "$a sendLater"), key_for(s, "sendLater", "Ctrl+Shift+L"), "clock"),
+            item("Scheduled Messages", act("talkIn", "$a queue"), "", "calendar-clock")], x - 254.0, y, 254.0, y)
+        "threadMenu" => {
+            let r = room_in(s, a)
+            let list: Vec<Entry> = [item(if r.b("following") { "Unfollow Thread" } else { "Follow Thread" }, act("talkIn", "$a follow"), "",
+                if r.b("following") { "bell-off" } else { "bell" })]
+            if r.i("unread") > 0 { list.push(item("Mark as Read", act("talkIn", "$a threadRead"), "", "check-check")) }
+            list.push(item("View in Chat", act("talkIn", "$a viewInChat"), "", "message-square"))
+            list.push(item("Copy Link", act("talkIn", "$a copyLink"), "", "link"))
+            list.push(line())
+            list.push(option("Follow All Threads", r.b("followAllThreads"), act("talkIn", "$a followAll")))
+            show_menu(mut s, move list, x, below, 215.0, y)
+        }
+        "fieldMenu" => field_menu(mut s, a, x, y)
+        _ => return false
+    }
+    true
+}
+priv fn field_menu(mut s: State, id: str, x: f32, y: f32) needs { Wire } {
+    let e = s.edits.lookup(id) ?? Edit {}
+    let list: Vec<Entry> = []
+    if id.starts_with("composer:") {
+        let k = id[9..id.len()].clone()
+        if s.pref().b("spellcheck") && e.empty() {
+            for bad in talk_of(s, k).bad {
+                if e.caret < bad.0 || e.caret > bad.1 || bad.1 > e.text.len() { continue }
+                for t in s.link.chat("spelling", q(e.text[bad.0..bad.1].clone())).texts() {
+                    list.push(item(t, act("respell", id, "{\"from\":${bad.0},\"to\":${bad.1},\"text\":${q(t)}}")))
+                }
+            }
+            list.push(line())
+        }
+    }
+    if !e.undo.is_empty() { list.push(item("Undo", .Edit { id: id.clone(), op: .Undo }, "Ctrl+Z")) }
+    if !e.redo.is_empty() { list.push(item("Redo", .Edit { id: id.clone(), op: .Redo }, "Ctrl+Shift+Z")) }
+    if !e.empty() {
+        list.push(item("Cut", .Edit { id: id.clone(), op: .CutOut }, "Ctrl+X"))
+        list.push(item("Copy", .Edit { id: id.clone(), op: .Copy }, "Ctrl+C"))
+    }
+    list.push(item("Paste", .Edit { id: id.clone(), op: .Paste }, "Ctrl+V"))
+    list.push(item("Select All", .Edit { id: id.clone(), op: .All }, "Ctrl+A"))
+    if id.starts_with("composer:") {
+        let k = id[9..id.len()].clone()
+        list.push(line())
+        list.push(sub("Format", [wrapper(k, "Bold", "**", "**", "Ctrl+B"), wrapper(k, "Italic", "_", "_", "Ctrl+I"),
+            wrapper(k, "Strikethrough", "~~", "~~", "Ctrl+Shift+X"), wrapper(k, "Code", "`", "`", "Ctrl+Shift+C")
+            wrapper(k, "Code Block", "```\n", "\n```"), wrapper(k, "Spoiler", "||", "||"), item("Insert Link…", act("talkIn", "$k insertLink")), item("Quote",
+                act("talkIn", "$k block", "> ")), item("Bullet List", act("talkIn", "$k block", "- ")), item("Numbered List",
+                act("talkIn", "$k block", "1. "))]))
+        list.push(item("Send Later…", act("talkIn", "$k sendLater")))
+        if route_of(s, k).get("access").b("poll") { list.push(item("Create Poll…", act("talkIn", "$k poll"))) }
+    }
+    show_menu(mut s, move list, x, y, 248.0, y)
+}
+priv fn wrapper(k: str, name: str, a: str, b: str, key: str = "") -> Entry { item(name, act("talkIn", "$k wrap", "{\"a\":${q(a)},\"b\":${q(b)}}"), key) }
+
+priv fn message_menu(mut s: State, k: str, id: str, x: f32, y: f32) needs { Wire } {
+    let m = message_of(s, k, id).to_owned()
+    if id.is_empty() || !m.has("id") || dialog_at(s, s.here) >= 0 { return }
+    let pr = s.pref().to_owned()
+    let c = talk_of(s, k)
+    let r = room_in(s, k).to_owned()
+    let room = m.s("room")
+    let own = room_of(s, room).to_owned()
+    let kind = m.s("kind")
+    let mine = m.b("mine")
+    let failed = m.s("status") == "failed"
+    let pending = id.starts_with("~")
+    let gone = m.b("redacted")
+    let locked = kind == "locked"
+    let limited = kind == "limited"
+    let normal = !pending && !gone && !locked
+    let file = !m.s("src").is_empty()
+    let threaded = r.b("threadSupport")
+    let unread = r.i("unread") > 0 || r.b("marked")
+    let list: Vec<Entry> = []
+    let on = "$k"
+    if failed && !m.s("failure").is_empty() { list.push(heading(m.s("failure"))) }
+    if failed && !m.b("permanent") {
+        let parts = m.has("failedParts") && m.get("failedParts").raw != "0" && m.get("failedParts").raw != "false"
+        list.push(item(if parts { "Retry unsent parts" } else { "Retry" }, push(if parts { "retryParts" } else { "retryMessage" }, room, id)))
+    }
+    if locked { list.push(item("Restore Messages", push("showUnlock"))) }
+    if normal && available(s, r, m, "reply") { list.push(item("Reply…", act("msg", "$on reply $id"), key_for(s, "reply", "Ctrl+R"))) }
+    if normal && !mine && r.b("group") { list.push(item("Reply Privately…", act("msg", "$on replyPrivate $id"))) }
+    if normal && available(s, r, m, "reaction") { list.push(item("React…", .At { op: "reactAt", a: "$on $id", x, y, w: 0.0, h: 0.0 })) }
+    if normal && c.root.is_empty() && available(s, r, m, if threaded { "reply" } else { "thread" }) {
+        list.push(if threaded { item("Quote & Reply…", act("msg", "$on quote $id")) } else { item("Reply in Thread…", act("msg", "$on thread $id")) })
+    }
+    if mine && !gone && !pending && available(s, r, m, "edit") && among(kind, "text emote notice image video audio file") {
+        list.push(item(if file { "Edit Caption…" } else { "Edit…" }, act("msg", "$on edit $id"), key_for(s, "edit", "Ctrl+T")))
+    }
+    list.push(line())
+    if !locked && !limited {
+        let part = picked_text(s, k, id)
+        list.push(item("Copy", if part.is_empty() { act("msg", "$on copy $id") } else { act("copy", part) }, "Ctrl+C"))
+        list.push(item("Copy with Timestamp", act("msg", "$on copy $id", "stamp")))
+    }
+    if !pending { list.push(item("Copy Message Link", act("copy", chat_link(own, id)), "", "link")) }
+    if normal && !limited { list.push(item("Forward…", act("msg", "$on forward $id"), key_for(s, "forward", "Ctrl+Shift+F"))) }
+    if m.b("unresolved") && s.var("resolve:$id") != "loading" {
+        list.push(item(if s.var("resolve:$id") == "failed" { "Reload Media" } else { "Load Media" }, tell("resolveMedia", "${q(room)},${q(id)}"), "",
+            "refresh-cw"))
+    }
+    if file { list.push(item("Download…", act("saveMedia", "$room $id"), key_for(s, "download", "Ctrl+D"))) }
+    let langs = if pr.b("textAI") || pr.b("speech") { s.link.chat("languageOptions").texts() } else { let none: Vec<str> = []; none }
+    if normal && among(kind, "voice audio") {
+        list.push(item(if m.has("transcript") { "Transcribe Again" } else { "Transcribe" },
+            act("msg", "$on transcribe $id", if m.has("transcript") { pr.s("voiceLanguage") } else { "" })))
+        if pr.b("speech") {
+            list.push(sub("Transcription Language", [item(std.text.split(e, "|")[0], act("msg", "$on transcribe $id", last_part(e))) for e in langs]))
+        }
+    }
+    if normal && among(kind, "voice audio") { let now = s.json("play:$id").f("rate"); list.push(sub("Playback Speed", speeds(id, now))) }
+    if !m.s("transcript").is_empty() { list.push(item("Copy Transcript", act("copy", m.s("transcript")))) }
+    if normal && (!m.s("transcript").is_empty() || among(kind, "text notice emote")) {
+        if m.s("translation").is_empty() {
+            list.push(item(if pr.b("textAI") { "Translate to ${pr.s("language")}" } else { "Translate…" }, act("msg", "$on translate $id")))
+        } else {
+            list.push(item("Remove Translation", act("msg", "$on untranslate $id")))
+        }
+        let mine = pr.strs("languages")
+        if !mine.is_empty() { langs = [e.clone() for e in langs if mine.contains(std.text.split(e, "|")[0])] }
+        if pr.b("textAI") {
+            list.push(sub("Translate to", [item(std.text.split(e, "|")[0], act("msg", "$on translate $id", std.text.split(e, "|")[0])) for e in langs]))
+        }
+    }
+    if normal && kind == "sticker" && !m.s("packURL").is_empty() && m.s("packNetwork") == own.s("network") {
+        list.push(item("View Sticker Pack", act("inspectPack", m.raw)))
+    }
+    if normal {
+        let known = s.link.chat("customEmoji").items()
+        let seen: Vec<str> = []
+        let offers: Vec<(str, str)> = [(e.s("emoji"), e.s("name")) for e in m.list("reactions")]
+        for e in s.link.chat("messageEmoji", q(m.s("html"))).items() { offers.push((e.s("src"), e.s("name"))) }
+        for e in offers {
+            let name = e.1.replace(":", "")
+            let has = seen.contains(name)
+            for own in known { if own.s("src") == e.0 || own.s("name") == name { has = true } }
+            if !has && !name.is_empty() && e.0.starts_with("mxc:") {
+                seen.push(name.clone())
+                list.push(item("Add :$name: to Custom Emoji", tell("saveEmoji", "${q(name)},${q(e.0)}")))
+            }
+        }
+        if m.has("contactCard") && m.get("contactCard").raw != "false" {
+            list.push(item("Open Contact", tell("openContact", "${q(room)},${q(id)}"), "", "contact-round"))
+        }
+    }
+    if kind == "image" { list.push(item("Copy Image", tell("copyImage", "${q(room)},${q(id)}"))) }
+    if normal && !mine && (unread || r.b("incognito") || pr.b("incognito")) {
+        list.push(item("Mark as Read", push("readThrough", room, id), "", "check-check"))
+    }
+    if normal && !mine && !unread { list.push(item("Mark as Unread", act("organize", r.s("id"), "unread"))) }
+    if normal {
+        list.push(item(if m.get("messageReminder").has("due") { "Edit Reminder…" } else { "Remind Me…" }, act("msg", "$on remind $id")))
+        list.push(item(if r.strs("bookmarks").contains(id) { "Remove Bookmark" } else { "Bookmark" }, act("msg", "$on bookmark $id")))
+        if available(s, r, m, "pin") {
+            list.push(item(if r.strs("pinnedEvents").contains(id) { "Unpin Message" } else { "Pin Message" }, act("msg", "$on pin $id")))
+        }
+        if !limited { list.push(item("Select Messages", act("msg", "$on toggle $id"))) }
+    }
+    if kind == "poll" && mine && !m.b("closed") && available(s, r, m, "poll_end") { list.push(item("End Poll", push("endPoll", room, "{\"event\":${q(id)}}"))) }
+    if !pending && !gone { list.push(item("Remove for Me…", act("msg", "$on removeForMe $id"), "", "", true)) }
+    if mine && !gone && (pending || available(s, r, m, "delete")) { list.push(item("Delete…", act("msg", "$on delete $id"), "", "", true)) }
+    if normal && mine && available(s, r, m, "read_receipts") { list.push(item("Read Receipts…", act("msg", "$on receipts $id"), "", "check-check")) }
+    if m.i("lifetime") > 0 { list.push(heading(expiry(s, m))) }
+    if normal { for e in detected(s, r, m) { list.push(e.clone()) } }
+    let around = pile_entries(s, k, id)
+    if !around.is_empty() { list.push(line()); for e in around { list.push(e.clone()) } }
+    list.push(line())
+    let d = date_of(m.i("time"), s.off)
+    let t = Clock { now: 0, off: s.off, full: false }.time(m.i("time"))
+    let exact = if spot(t, " ") is .Some(at) { "${t[0..at]}:${two(d.s)}${t[at..t.len()]}" } else { t }
+    let way = if mine { "Sent" } else { "Received" }
+    list.push(heading(if s.tongue.name.is_empty() { "$way at ${d.m}/${d.d}/${d.y}, $exact" } else { "${s.t(way)} · ${s.clock().date(d.y, d.m, d.d)}, $exact" }))
+    list.push(line())
+    list.push(item("Report a Problem", act("settings", "Help"), key_for(s, "issue", "Ctrl+Shift+P")))
+    show_menu(mut s, move list, x, y, 320.0)
+}
+priv const RATES: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+priv fn rate_text(r: f64) -> str { if r <= 0.0 { "1" } else { "$r".replace(".0", "") } }
+priv fn speeds(id: str, now: f64) -> Vec<Entry> {
+    [option("${rate_text(r)}x", r == (if now <= 0.0 { 1.0 } else { now }), act("speed", id, "$r")) for r in RATES]
+}
+priv fn last_part(e: str) -> str { let p = std.text.split(e, "|"); p[p.len() - 1].clone() }
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn expiry(s: State, m: J) -> str {
+    let gone = m.i("disappears")
+    if gone == 0 { return "Disappears ${elapsed(m.i("lifetime"))} ${if m.b("recipientTimer") { "after a recipient reads it" } else { "after you read it" }}" }
+    let left = gone - s.now
+    if left <= 0 {
+        "Disappearing…"
+    } else if left < 60000 {
+        "Disappears in ${elapsed((left + 999) / 1000 * 1000)}"
+    } else {
+        "Disappears ${s.clock().when(gone)}"
+    }
+}
+/// The selected part of a message.
+priv fn picked_text(s: State, k: str, id: str) -> str {
+    let c = talk_of(s, k)
+    if c.sel_id != id || c.sel_from == c.sel_to { return "" }
+    let text = s.var("text:$k")
+    let a = min(c.sel_from, c.sel_to)
+    let b = max(c.sel_from, c.sel_to)
+    if b <= text.len() { text[text.floor_char_boundary(a)..text.floor_char_boundary(b)].clone() } else { "" }
+}
+
+/// Copies the text selected in a message, or the messages chosen.
+priv fn copy_picked(mut s: State, k: str) needs { Wire } {
+    let c = talk_of(s, k)
+    let text = picked_text(s, k, c.sel_id)
+    if !text.is_empty() {
+        copy(mut s, text)
+    } else if !c.selection.is_empty() {
+        perform(mut s, "talkIn", "$k copyChosen", "")
+    } else if !c.highlight.is_empty() {
+        perform(mut s, "msg", "$k copy ${c.highlight}", "")
+    }
+}
+
+/// Engine signals the chat views care about.
+priv fn talk_heard(mut s: State, name: str, args: Vec<J>) -> bool needs { Wire } {
+    let a = arg(args, 0)
+    let b = arg(args, 1)
+    let keys: Vec<str> = [k.clone() for k in s.talks.keys_view()]
+    match name {
+        "mediaPruned" => {
+            s.files.clear()
+            s.pics.retain() { _, pic => !pic.bad && pic.pending == 0 }
+            s.vars.retain() { key, _ => !key.starts_with("failed:") }
+            // The engine refreshes timeline rows. Draft quotes are held separately.
+            for k in keys {
+                let _ = s.talks.modify(k) { mut c =>
+                    if c.quote.has("localFile") {
+                        let fields: Vec<str> = ["${q(m.0)}:${m.1.raw}" for m in c.quote.members() if m.0 != "localFile"]
+                        c.quote = ready("{${std.text.join(fields, ",")}}")
+                    }
+                }
+            }
+        }
+        "mediaReady" => {
+            s.files.insert("m:$a", b.clone())
+            if s.files.contains(a) { s.files.insert(a.clone(), b.clone()) }
+            s.set("part:$a", "")
+            s.set("failed:$a", "")
+            if s.var("playKey") == a && s.on("playWhenReady") { let id = s.var("playWhenReady"); s.set("playKey", ""); play(mut s, id, b) }
+        }
+        "mediaResolve" => {
+            s.set("resolve:$a", b)
+            let (room, id) = split_two(s.var("reel"))
+            if id == a && b != "loading" { let k = s.var("reel:k"); s.set("reel", ""); if b.is_empty() { perform(mut s, "gallery", "$room $id", k) } }
+        }
+        "mediaError" => { s.set("failed:$a", "1"); s.set("part:$a", ""); if s.var("playKey") == a { s.set("playKey", ""); s.set("playWhenReady", "") } }
+        "progress" => { let total = args[2].number(); if total > 0.0 { s.set("part:$a", "${args[1].number() / total}") } }
+        "jumpTo" => {
+            let row = args[0].number()
+            let ids = table_ids(s, "messages")
+            if row >= 0.0 && row.to_u64() < ids.len() {
+                let id = ids[row.to_u64()].clone()
+                s.set("goto:main", id)
+                with_talk(mut s, "main") { mut c => c.highlight = id; c.flash = s.now + 1700; c.chat_view = true }
+            }
+        }
+        "submitted" => {
+            let root = args[2].text()
+            for k in keys {
+                let c = talk_of(s, k)
+                let mine = room_in(s, k).strs("sources").contains(a) || c.room == a
+                if mine && c.root == root { latest(mut s, k) }
+                if a != c.to || root != root_event(c) && !(root.is_empty() && in_edit(c)) { continue }
+                let r = room_in(s, k).to_owned()
+                if c.sending > 0 {
+                    with_talk(mut s, k) { mut c => c.sending = 0 }
+                    if s.edit_now(field_of(k)).rev != c.sending_rev { continue }
+                    if in_edit(c) {
+                        cancel_edit(mut s, k)
+                    } else {
+                        write_text(mut s, k, "")
+                        store_draft(mut s, k, "")
+                        with_talk(mut s, k) { mut c => close_modes(mut c, r) }
+                        save_parts(mut s, k)
+                    }
+                    s.want_focus = field_of(k)
+                }
+            }
+        }
+        "languageResult" => {
+            let error = args[4].text()
+            let text = args[3].text()
+            if !error.is_empty() { toast(mut s, error, true) } else if among(args[2].text(), "translate transcribe") { s.toast = "" }
+            if s.on("ask:$a") {
+                let asked = s.json("ask:$a")
+                s.set("ask:$a", "")
+                let found = false
+                for k in keys {
+                    let c = talk_of(s, k)
+                    if c.task != a || c.room != b { continue }
+                    found = true
+                    if !error.is_empty() || text.is_empty() { clear_task(mut s, k); continue }
+                    with_talk(mut s, k) { mut c => c.task = ""; c.suggestion = text.clone() }
+                    if args[2].text() == "dictate" && asked.s("input") == s.edit(field_of(k)) && !in_edit(c) { use_suggestion(mut s, k) }
+                }
+                if !found && error.is_empty() && !text.is_empty() {
+                    s.set("result:${asked.s("room")}", "{\"text\":${q(text)},\"title\":${q(asked.s("title"))},\"input\":${q(asked.s("input"))}}")
+                }
+            }
+        }
+        "linkReady" => for k in keys { let c = talk_of(s, k); if a == c.url && a != c.ignored { with_talk(mut s, k) { mut c => c.card = args[1].clone() } } }
+        "messageRemoved" => for k in keys {
+            let c = talk_of(s, k)
+            if a != c.to { continue }
+            if c.editing.s("id") == b { cancel_edit(mut s, k) }
+            if c.quote.s("id") == b { cancel_reply(mut s, k) }
+        }
+        "draftDiscarded" => for k in keys {
+            let c = talk_of(s, k)
+            if c.room == a && c.root.is_empty() {
+                with_talk(mut s, k) { mut c => c.before_edit = "" }
+                if !in_edit(c) { write_text(mut s, k, ""); load_parts(mut s, k) }
+            }
+        }
+        "draftRestored" => for k in keys {
+            let c = talk_of(s, k)
+            if c.room == a && c.root == b && !in_edit(c) { write_text(mut s, k, args[2].text()); load_parts(mut s, k); s.want_focus = field_of(k) }
+        }
+        "draftScheduled" => for k in keys {
+            let c = talk_of(s, k)
+            if c.room != a || c.root != b || in_edit(c) { continue }
+            if c.sending > 0 {
+                with_talk(mut s, k) { mut c => c.sending = 0 }
+                if s.edit_now(field_of(k)).rev != c.sending_rev { continue }
+            }
+            if s.edit(field_of(k)) == args[2].text() { write_text(mut s, k, "") }
+        }
+        "compositionChanged" => for k in keys { let c = talk_of(s, k); if c.room == a && c.root == b { load_parts(mut s, k) } }
+        "attachmentSubmitted" => for k in keys {
+            let c = talk_of(s, k)
+            let body = args[3].text()
+            if c.room == a && c.root == b && args[4].text().is_empty() && !in_edit(c) && !body.is_empty() && s.edit(field_of(k)) == body {
+                write_text(mut s, k, "")
+            }
+        }
+        "filesChosen" => {
+            let list = args[1].texts()
+            if list.is_empty() { return true }
+            let (what, rest) = split_two(a)
+            if what == "attach" { attach(mut s, rest, list) }
+            else if what == "save" {
+                let (room, id) = split_two(rest)
+                let url = s.link.chat("localUrl", q(list[0])).text()
+                s.link.tell("chat", "saveAs", "${q(room)},${q(id)},${q(url)}")
+            }
+            else { return false }
+        }
+        "playback" => {
+            if s.on("play:$a") {
+                s.set("play:$a", "{\"id\":${q(a)},\"playing\":${args[1].raw},\"pos\":${args[2].raw},\"dur\":${args[3].raw},\"rate\":${args[4].raw},\"muted\":${args[5].raw}}")
+            }
+        }
+        "ended" => {
+            if !s.on("play:$a") { return true }
+            s.set("play:$a", "")
+            s.link.tell("media", "stop", q(a))
+            // The next voice message follows on its own.
+            for k in keys {
+                if k != s.var("playOwner") { continue }
+                let ids = table_ids(s, talk_of(s, k).feed)
+                for i in 1..ids.len() {
+                    if ids[i] == a && s.pref().b("autoVoice") && message_of(s, k, a).s("kind") == "voice" {
+                        let next = message_of(s, k, ids[i - 1])
+                        if next.s("kind") == "voice" && !next.b("redacted") { message_op(mut s, k, "openFile", next.s("id"), "") }
+                    }
+                }
+            }
+        }
+        "failed" => {
+            if a.is_empty() {
+                let before = s.vars.len()
+                s.vars.retain() { key, _ => !key.starts_with("play:") }
+                if s.vars.len() == before { return true }
+            } else { s.set("play:$a", "") }
+            toast(mut s, b, true)
+        }
+        "recording" => for k in keys {
+            if talk_of(s, k).recording { with_talk(mut s, k) { mut c => c.record_ms = std.f64.round(args[1].number()).to_i64(); c.paused = a == "paused" } }
+        }
+        "recorded" => for k in keys {
+            let c = talk_of(s, k)
+            if !c.recording || c.record_file != a { continue }
+            with_talk(mut s, k) { mut c => c.recording = false; c.dictating = false }
+            if c.dictating { ask_ai(mut s, k, "dictate", "", a); continue }
+            let voice = s.link.chat("draftAttachment", "${q(a)},${args[1].raw}")
+            if !voice.has("id") { toast(mut s, "Couldn’t open the recording."); continue }
+            with_talk(mut s, k) { mut c => c.files.push(voice.clone()) }
+            save_parts(mut s, k)
+            s.want_focus = field_of(k)
+        }
+        "recordingFailed" => {
+            let recording = false
+            for k in keys {
+                if talk_of(s, k).recording && (a.is_empty() || talk_of(s, k).record_file == a) {
+                    recording = true
+                    with_talk(mut s, k) { mut c => c.recording = false; c.dictating = false }
+                }
+            }
+            if !a.is_empty() { s.link.tell("chat", "discardRecording", q(a)) }
+            if recording { toast(mut s, or(b, "Recording failed. Check your microphone."), true) }
+        }
+        "nudged" => {
+            let mine = args[1].yes()
+            for k in keys {
+                let c = talk_of(s, k)
+                if c.room != a && !room_in(s, k).strs("sources").contains(a) { continue }
+                s.set("shake", "${s.now + 510}")
+                if !mine && k == "main" && !s.pref().b("nudgeSeen") {
+                    s.link.tell("chat", "preference", "\"nudgeSeen\",true")
+                    confirm(mut s, "You got nudged!", "Want to disable nudges? You can change this later in General settings.", "Disable Nudges",
+                        pref("nudges", "false"))
+                }
+            }
+        }
+        "contactOpened" => for k in keys {
+            let c = talk_of(s, k)
+            if c.room == a || room_in(s, k).strs("sources").contains(a) { show_dialog(mut s, "contactCard", "{\"people\":${args[2].raw}}"); return true }
+        }
+        "notificationSound" => s.link.tell("media", "chime", "${q(a)},${clamp(s.pref().f("volume").to_f32() / 100.0, 0.0, 1.0)}")
+        _ => return false
+    }
+    true
+}
+priv fn talk_switched(mut s: State, before: str) needs { Wire } {
+    if !s.talks.contains("main") { s.talks.insert("main", Draft {}) }
+    if !s.app.view.selected.is_empty() {
+        let recent: Vec<str> = [s.app.view.selected.clone()]
+        for id in s.recent { if id != s.app.view.selected && recent.len() < 30 { recent.push(id.clone()) } }
+        s.recent = move recent
+    }
+}

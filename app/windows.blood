@@ -1,0 +1,895 @@
+namespace bleeper
+
+// Starting chats, merging them, notebooks, unread threads and chat windows.
+
+priv fn accounts(s: State) -> Vec<J> { s.prop("chat.accounts").items() }
+priv fn account_of(s: State, id: str) -> J { for a in accounts(s) { if a.s("id") == id { return a.clone() } }; J {} }
+priv fn network_name(s: State, id: str) -> str {
+    for e in s.prop("chat.spaces").items() { if e.s("network") == id { return e.s("name") } }
+    let key = network_key(id)
+    for e in NETWORK_NAMES { if e.0 == key { return e.1.clone() } }
+    id.clone()
+}
+
+/// Networks go by many bridge names; this is the plain one.
+priv fn network_key(id: str) -> str {
+    let k = id.lower()
+    for name in ["instagram", "whatsapp", "telegram", "signal", "linkedin", "tumblr", "slack", "discord", "imessage"] {
+        if spot(k, name) is .Some(_) { return name.clone() }
+    }
+    if spot(k, "facebook") is .Some(_) || k == "meta" || k == "fb" { return "messenger" }
+    match k {
+        "twitter" | "twittergo" => "x",
+        "gmessages" | "sms" | "android-sms" | "androidsms" => "googlemessages",
+        "gvoice" => "googlevoice",
+        "gchat" => "googlechat",
+        "" | "hungryserv" | "matrix" => "beeper",
+        _ => k
+    }
+}
+const NETWORK_NAMES: [(str, str); 25] = [
+    ("beeper", "Beeper"), ("whatsapp", "WhatsApp"), ("instagram", "Instagram"), ("telegram", "Telegram"), ("signal", "Signal"),
+    ("messenger", "Messenger"), ("discord", "Discord"), ("slack", "Slack"), ("x", "X"), ("linkedin", "LinkedIn"),
+    ("googlemessages", "Google Messages"), ("googlechat", "Google Chat"), ("googlevoice", "Google Voice"), ("imessage", "iMessage"), ("irc", "IRC"),
+    ("wechat", "WeChat"), ("line", "LINE"), ("viber", "Viber"), ("threads", "Threads"), ("kakaotalk", "KakaoTalk"),
+    ("tumblr", "Tumblr"), ("bluesky", "Bluesky"), ("snapchat", "Snapchat"), ("reddit", "Reddit"), ("groupme", "GroupMe")
+]
+
+// New chat. The form is `new`.
+
+priv fn begin_chat(mut s: State, j: J) {
+    form_clear(mut s, "new")
+    s.set("new:mode", or(j.s("mode"), "direct"))
+    s.set("new:account", j.s("account"))
+    s.set("new:quote", j.s("quote"))
+    put(mut s, "new:search", j.s("text"))
+    s.set("new:due", "1")
+    s.want_focus = "new:search"
+}
+priv fn new_mode(mut s: State, mode: str) {
+    s.set("new:mode", mode)
+    s.set("new:people", "")
+    s.set("new:results", "")
+    s.set("new:at", "")
+    put(mut s, "new:search", "")
+    put(mut s, "new:name", "")
+    let me = s.prop("chat.me").text()
+    if mode == "group" {
+        let found = false
+        for a in new_accounts(s) { if a.s("id") == s.var("new:account") { found = true } }
+        if !found { s.set("new:account", me) }
+    }
+    if mode == "join" { s.set("new:account", me) } else { s.set("new:due", "1") }
+    s.want_focus = "new:search"
+}
+priv fn new_accounts(s: State) -> Vec<J> {
+    let group = s.var("new:mode") == "group"
+    let me = s.prop("chat.me").text()
+    let bridge = s.prop("chat.canBridge").yes()
+    let out: Vec<J> = []
+    for a in accounts(s) {
+        let able = a.get("capabilities")
+        if a.s("id") == me || bridge && !among(a.s("state"), "LOGGED_OUT DISABLED BAD_CREDENTIALS UNCONFIGURED")
+                && (!group || able.members().is_empty() || able.get("group_creation").has("group")) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+priv fn new_people(s: State) -> Vec<J> { s.json("new:people").items() }
+priv fn new_rules(s: State) -> (J, u64, u64) {
+    let g = account_of(s, s.var("new:account")).get("capabilities").get("group_creation").get("group")
+    let n = g.get("participants")
+    let least = if n.has("min_length") { n.i("min_length").to_u64() } else if n.b("required") { 1 } else { 0 }
+    (g, least, n.i("max_length").to_u64())
+}
+priv fn new_ready(s: State) -> bool {
+    if s.on("new:working") || !s.prop("chat.online").yes() { return false }
+    let mode = s.var("new:mode")
+    if mode == "join" { return !s.edit("new:search").trim().is_empty() }
+    let n = new_people(s).len()
+    if mode != "group" { return n == 1 }
+    let (g, least, most) = new_rules(s)
+    let name = !s.edit("new:name").trim().is_empty()
+    let known = false
+    for a in new_accounts(s) { if a.s("id") == s.var("new:account") { known = true } }
+    (n > 0 || name) && n >= least && (most == 0 || n <= most) && (!g.get("name").b("required") || name) && known
+}
+priv fn new_start(mut s: State) needs { Wire } {
+    if !new_ready(s) { return }
+    let mode = s.var("new:mode")
+    let people = new_people(s)
+    let ids: Vec<str> = [e.s("id") for e in people]
+    let name = if mode == "group" { s.edit("new:name").trim() } else if people.is_empty() { "" } else { people[0].s("name") }
+    let text = s.edit("new:search").trim()
+    let data = "{\"account\":${q(or(s.var("new:account"), s.prop("chat.me").text()))},\"group\":${mode == "group"},\"join\":${q(if mode == "join" { text } else { "" })},\"participants\":${qs(ids)},\"name\":${q(name)},\"encrypted\":${!s.on("new:plain")},\"draft\":${q(if mode == "direct" { s.var("new:quote") } else { "" })}}"
+    s.set("new:working", "${s.now + 30000}")
+    session_push(mut s, "newChat", "", data)
+}
+priv fn new_choose(mut s: State, row: J) needs { Wire } {
+    if row.s("id").is_empty() || s.on("new:working") { return }
+    let group = s.var("new:mode") == "group"
+    let there = row.s("existing")
+    if !group && !there.is_empty() {
+        let quote = s.var("new:quote")
+        if !quote.is_empty() { let old = room_of(s, there).s("draft"); s.link.tell("chat", "draft", "${q(there)},${q("$quote$old")}") }
+        open_chat(mut s, there)
+        return
+    }
+    let now = new_people(s)
+    if group {
+        if !now.is_empty() && now[0].s("account") != row.s("account") { toast(mut s, "Select contacts on the same account."); return }
+        s.set("new:account", row.s("account"))
+        let next: Vec<J> = [e.clone() for e in now if e.s("id") != row.s("id")]
+        let (_, _, most) = new_rules(s)
+        if next.len() == now.len() { if most > 0 && now.len() >= most { toast(mut s, "Select up to $most people."); return }; next.push(row.clone()) }
+        s.set("new:people", raw_list(next))
+        put(mut s, "new:search", "")
+        s.set("new:due", "1")
+        s.want_focus = "new:search"
+    } else {
+        s.set("new:people", raw_list([row.clone()]))
+        s.set("new:account", row.s("account"))
+        new_start(mut s)
+    }
+}
+priv fn new_step(mut s: State, by: i64) {
+    let n = s.json("new:results").items().len().to_i64()
+    if n == 0 { return }
+    let at = s.num("new:at", if by > 0 { -1 } else { 0 })
+    at = floor_mod(at + by, n)
+    s.set("new:at", "$at")
+    reveal(mut s, "new", at)
+}
+priv fn new_key(mut s: State, id: str, name: str) -> bool needs { Wire } {
+    if name == "Down" || name == "Up" { new_step(mut s, if name == "Down" { 1 } else { -1 }); return true }
+    if name == "Ctrl+Return" { new_start(mut s); return true }
+    if name != "Return" { return false }
+    if id == "new:name" { s.want_focus = "new:search"; return true }
+    let mode = s.var("new:mode")
+    if mode == "join" { new_start(mut s); return true }
+    let list = s.json("new:results").items()
+    let at = s.num("new:at", -1)
+    let typed = !s.edit("new:search").is_empty()
+    if at >= 0 && at.to_u64() < list.len() { new_choose(mut s, list[at.to_u64()]) }
+    else if !list.is_empty() && typed { new_choose(mut s, list[0]) }
+    else if mode != "group" && !typed { new_mode(mut s, "group") } else { new_start(mut s) }
+    true
+}
+priv fn new_chat(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, h: f32) {
+    let l = p.look
+    let mode = s.var("new:mode")
+    let group = mode == "group"
+    let join = mode == "join"
+    let account = s.var("new:account")
+    let me = s.prop("chat.me").text()
+    let text = s.edit("new:search")
+    let find = account_of(s, account).get("capabilities").get("resolve_identifier")
+    let people = new_people(s)
+    let (rules, least, most) = new_rules(s)
+    let iw = w - 28.0
+    let list = s.json("new:results").items()
+    let at = s.num("new:at", -1)
+    let options: Vec<(str, str)> = []
+    if !group { options.push(("", "All accounts")) }
+    for a in new_accounts(s) { options.push((a.s("id"), "${a.s("service")} · ${a.s("name")}")) }
+    v.col("new", ui.Box { pad: ui.Insets { top: 9.0 }, ..fixed(w, h) }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(36.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            let room = w - 18.0
+            if mode != "direct" { icon_button(s, mut v, mut p, "back", "arrow-left", IconLook { hint: "Back" }, act("newMode", "direct")); room -= 38.0 }
+            let label = if account.is_empty() { s.t("All accounts") } else { account_label(s, account, account_of(s, account).s("network")) }
+            let cw = if join { 0.0 } else { min(std.f32.ceil(span_of(mut v, p, label, 11.0, MEDIUM)) + 43.0, room * 0.42) }
+            input(s, mut v, mut p, "new:search",
+                FieldBox { w: room - (if join { 0.0 } else { cw + 8.0 }), size: 13.0, bare: true, clear: true, glyph: if join { "link" } else { "search" },
+                    hint: if join { "Matrix room ID, alias, or link" } else if find.b("any_phone")
+                        || find.b("lookup_phone") { "Name or phone number" } else if find.b("lookup_username") { "Name or username" } else { "Search contacts" } })
+            if !join {
+                choice(s, mut v, mut p, "account", label, choices(account, "newAccount", "", options, 274.0),
+                    ChoiceLook { w: cw, h: 24.0, size: 11.0, weight: MEDIUM })
+            }
+        }
+        v.col("options", ui.Box { h: .Hug, gap: 1.0, pad: ui.Insets { left: 8.0, right: 20.0, top: 7.0 } }) { mut v =>
+            if mode == "direct" && text.is_empty() {
+                item_row(s, mut v, mut p, "o1", iw, RowLook { label: "New Group", glyph: "user-round-plus", weight: SEMIBOLD, picked: at < 0 },
+                    act("newMode", "group"))
+                item_row(s, mut v, mut p, "o2", iw, RowLook { label: "New Merged Chat", glyph: "linked-chats", weight: SEMIBOLD }, act("merge"))
+                if s.prop("chat.canNotebook").yes() && (account.is_empty() || account == me) {
+                    item_row(s, mut v, mut p, "o3", iw, RowLook { label: "New Notebook", glyph: "notebook-pen", weight: SEMIBOLD }, act("newNotebook"))
+                }
+                item_row(s, mut v, mut p, "o4", iw, RowLook { label: "New Blast", glyph: "megaphone", weight: SEMIBOLD },
+                    act("dialog", "forward", "{\"blast\":true,\"title\":\"New Blast\"}"))
+                item_row(s, mut v, mut p, "o5", iw, RowLook { label: "Join a Matrix room", glyph: "link", weight: SEMIBOLD }, act("newMode", "join"))
+            }
+            if join {
+                v.col("note", ui.Box { pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                    para(s, mut v, mut p, "t", "Enter a room address such as #room:beeper.com or a matrix.to link.", 13.0, REGULAR, l.hint, iw - 12.0)
+                }
+            }
+            if group {
+                if rules.get("name").get("allowed").raw != "false" {
+                    input(s, mut v, mut p, "new:name",
+                        FieldBox { w: iw, hint: if rules.get("name").b("required") { "Group name (required)" } else { "Group name" } })
+                }
+                if account == me {
+                    v.row("lock", ui.Box { h: .Fixed(38.0), gap: 10.0, align: .Center }) { mut v =>
+                        say(s, mut v, mut p, "t", "End-to-end encryption", 13.0, REGULAR, l.ink)
+                        toggle(mut v, p, "f", !s.on("new:plain"), flip_var(s, "new:plain"))
+                    }
+                }
+                if !people.is_empty() {
+                    // Chips wrap; more than three lines scroll.
+                    let lines: Vec<Vec<u64>> = [[]]
+                    let x: f32 = 0.0
+                    for i in 0..people.len() {
+                        let cw = min(iw, std.f32.ceil(span_of(mut v, p, people[i].s("name"), 13.0, MEDIUM)) + 51.0)
+                        if x > 0.0 && x + cw > iw { lines.push([]); x = 0.0 }
+                        lines[lines.len() - 1].push(i)
+                        x += cw + 5.0
+                    }
+                    pane(mut v, p.win.clone(), "chips", ui.Box { h: .Fixed(min(120.0, lines.len().to_f32() * 35.0)), gap: 5.0 }) { mut v =>
+                        for r in 0..lines.len() {
+                            v.row_ix(r, ui.Box { h: .Fixed(30.0), gap: 5.0 }) { mut v =>
+                                for i in lines[r] {
+                                    button(s, mut v, mut p, "c$i", people[i].s("name"), ButtonLook { own: true, glyph: "x" }, act("newChoose", people[i].raw))
+                                }
+                            }
+                        }
+                    }
+                }
+                if least > 0 || most > 0 {
+                    let n = people.len()
+                    v.row("count", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets { left: 5.0 } }) { mut v =>
+                        say(s, mut v, mut p, "t", "$n selected${if n < least { " · Choose at least $least" } else if most > 0 { " · Up to $most people" } else { "" }}", 12.0, REGULAR, l.hint)
+                    }
+                }
+            }
+            if !join { v.row("head", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets { left: 5.0 } }) { mut v =>
+                say(s, mut v, mut p, "t", if !list.is_empty() { "Contacts" } else if s.on("new:due")
+                        || s.on("new:searching") { "Searching…" } else if s.on("new:problem") { s.var("new:problem") } else if text.is_empty()
+                        && !find.b("contact_list") && !account.is_empty() && account != me { "Enter a contact to search" } else { "No results found" }, 11.0,
+                    REGULAR, l.hint, iw)
+            } }
+            p.ids.push(("box:newTop", v.scope_id()))
+        }
+        let used = match s.rects.lookup("newTop") { .Some(r) => r.h, .None => 230.0 }
+        let room = max(10.0, h - 9.0 - 36.0 - used - 42.0)
+        v.row("matches", ui.Box { h: .Fixed(room), pad: ui.Insets { left: 8.0 } }) { mut v =>
+            if !join {
+                let tall: Vec<f32> = [if e.s("hint").is_empty() { 36.0 } else { 52.0 } for e in list]
+                vlist(s, mut v, mut p, "new", iw + 12.0, room, tall) { mut v, mut p, i =>
+                    let e = list[i]
+                    let on = false
+                    for c in people { if c.s("id") == e.s("id") && c.s("account") == e.s("account") { on = true } }
+                    item_row(s, mut v, mut p, "r", iw,
+                        RowLook { label: e.s("name"), detail: e.s("hint"), network: e.s("network"), face: e.s("name"), avatar: e.s("avatar"),
+                            picked: at == i.to_i64(), chosen: on, check: group, hint: account_label(s, e.s("account"), e.s("network")) },
+                        act("newChoose", e.raw))
+                }
+            }
+        }
+        v.row("go", ui.Box { h: .Fixed(42.0), justify: .End, align: .Center, pad: ui.Insets { right: 8.0 } }) { mut v =>
+            button(s, mut v, mut p, "b", if s.on("new:working") { "Connecting…" } else if group { "Create Group   Ctrl Enter" } else if join { "Join Room" } else { "Start chat   Ctrl Enter" }, ButtonLook { kind: .Primary, h: 26.0, size: 12.0, off: !new_ready(s) }, act("newStart"))
+        }
+    }
+}
+priv fn account_label(s: State, id: str, network: str) -> str {
+    let n: u64 = 0
+    let one = J {}
+    for a in accounts(s) { if a.s("network") == network { n += 1; if a.s("id") == id { one = a.clone() } } }
+    if n < 2 || !one.has("id") { network_name(s, network) } else { "${network_name(s, network)} · ${or(one.s("name"), one.s("identifier"))}" }
+}
+
+// Merging chats. The form is `merge`.
+
+priv fn merge_left(s: State) -> i64 {
+    let most = s.prop("chat.mergeLimit").number().to_i64()
+    if most < 0 { -1 } else { max(0, most - s.prop("chat.mergedChats").items().len().to_i64()) }
+}
+priv fn merge_ids(s: State) -> Vec<str> { picked_ids(s, "merge:chosen") }
+priv fn merge_title(s: State) -> str {
+    let n = merge_ids(s).len()
+    match s.var("merge:stage") {
+        "remove" => "Unmerge Chats"
+        "intro" => "Merged Chats"
+        _ => if s.on("merge:owner") { "Edit Merged Chat" } else { "Merge $n Chats" }
+    }
+}
+priv fn merge_open(mut s: State, mode: str, id: str) needs { Wire } {
+    let row = if among(mode, "edit split") { room_of(s, id).to_owned() } else { J {} }
+    if mode == "split" && !row.b("union") {
+        confirm(mut s, "Unmerge Chats?", "The original chats will appear separately in your inbox.", "Unmerge", act("only", id, "{\"op\":\"unmerge\"}"), true)
+        return
+    }
+    let ids: Vec<str> = if mode == "chosen" {
+        s.chosen.clone()
+    } else if mode == "one" {
+        [id.clone()]
+    } else if row.b("union") {
+        if row.strs("children").is_empty() { row.strs("sources") } else { row.strs("children") }
+    } else {
+        []
+    }
+    if !row.b("union") { for k in ids { if !room_of(s, k).b("mergeable") { toast(mut s, "Choose direct chats that aren’t already merged."); return } } }
+    form_clear(mut s, "merge")
+    let owner = row.s("id")
+    s.set("merge", "1")
+    s.set("merge:owner", owner)
+    s.set("merge:chosen", qs(ids))
+    let first = if ids.is_empty() { "" } else { ids[0].clone() }
+    s.set("merge:primary", or(or(row.s("defaultSource"), row.s("defaultSourceId")), first))
+    if row.b("deriveNames") { s.set("merge:derive", "1") }
+    if !owner.is_empty() { s.set("merge:titled", "1") }
+    put(mut s, "merge:name", if owner.is_empty() { room_of(s, s.var("merge:primary")).s("title") } else { row.s("title") })
+    let capped = owner.is_empty() && merge_left(s) == 0
+    let stage = if mode == "split" {
+        "remove"
+    } else if capped || owner.is_empty() && ids.is_empty() && s.prop("chat.mergedChats").items().is_empty() && !s.pref().b("mergeIntro") {
+        "intro"
+    } else if ids.len() >= 2 {
+        "identity"
+    } else {
+        "pick"
+    }
+    merge_stage(mut s, stage)
+}
+priv fn merge_stage(mut s: State, stage: str) {
+    s.set("merge:stage", stage)
+    s.set("merge:issue", "")
+    s.want_focus = if stage == "pick" { "merge:search" } else if stage == "identity" { "merge:name" } else { "root:merge" }
+}
+priv fn merge_ready(s: State) -> bool {
+    if s.on("merge:busy") { return false }
+    let stage = s.var("merge:stage")
+    let n = merge_ids(s).len()
+    !s.on("merge:owner") && merge_left(s) == 0 || among(stage, "intro remove")
+        || n >= 2 && (stage == "pick" || s.on("merge:primary")) && s.prop("chat.online").yes()
+}
+priv fn merge_next(mut s: State) needs { Wire } {
+    if !merge_ready(s) { return }
+    let stage = s.var("merge:stage")
+    let owner = s.var("merge:owner")
+    if owner.is_empty() && merge_left(s) == 0 { shut(mut s, "merge"); open_settings(mut s, "Beeper Plus", false); return }
+    if stage == "intro" { s.link.tell("chat", "preference", "\"mergeIntro\",true"); merge_stage(mut s, "pick"); return }
+    if stage == "pick" { merge_stage(mut s, "identity"); return }
+    s.set("merge:busy", "1")
+    s.set("merge:issue", "")
+    session_push(mut s, "mergeChats", owner,
+        "{\"op\":${q(if stage == "remove" { "remove" } else if owner.is_empty() { "create" } else { "edit" })},\"title\":${q(s.edit("merge:name").trim())},\"rooms\":${or(s.var("merge:chosen"), "[]")},\"primary\":${q(s.var("merge:primary"))},\"deriveNames\":${s.on("merge:derive")}}")
+}
+priv fn merge_back(mut s: State) needs { Wire } {
+    if s.on("merge:busy") { return }
+    if s.var("merge:stage") == "identity" { merge_stage(mut s, "pick") } else { shut(mut s, "merge") }
+}
+priv fn merge_flip(mut s: State, id: str) {
+    if id.is_empty() || s.on("merge:busy") { return }
+    let ids = merge_ids(s)
+    let next: Vec<str> = [e.clone() for e in ids if e != id]
+    if next.len() == ids.len() { next.push(id.clone()) }
+    if !next.contains(s.var("merge:primary")) { s.set("merge:primary", if next.is_empty() { "" } else { next[0].clone() }) }
+    s.set("merge:chosen", qs(next))
+    if !s.on("merge:titled") { let t = room_of(s, s.var("merge:primary")).s("title"); put(mut s, "merge:name", t) }
+    s.set("merge:issue", "")
+    s.set("merge:at", "")
+    put(mut s, "merge:search", "")
+    s.want_focus = "merge:search"
+}
+priv fn merge_about(s: State, r: J) -> str {
+    let name = account_of(s, r.s("account")).s("name")
+    let net = or(r.s("service"), "Beeper")
+    if name.is_empty() || name == r.s("service") { net } else { "$net · $name" }
+}
+priv fn merge_found(s: State, mut p: Pen) -> Vec<J> {
+    ask(s, mut p, "mergeCandidates", "${q(s.var("merge:owner"))},${q(s.edit("merge:search"))},${or(s.var("merge:chosen"), "[]")}").items()
+}
+priv fn merge_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let stage = s.var("merge:stage")
+    let owner = s.var("merge:owner")
+    let ids = merge_ids(s)
+    let left = merge_left(s)
+    let capped = owner.is_empty() && left == 0
+    let busy = s.on("merge:busy")
+    let online = s.prop("chat.online").yes()
+    let issue = if s.on("merge:issue") { s.var("merge:issue") } else if online { "" } else { "Reconnect to manage merged chats." }
+    let w = p.w - 8.0
+    let h = p.h - 4.0 - 58.0 - (if issue.is_empty() { 6.0 } else { 44.0 })
+    window(s, mut v, mut p, l.sidebar) { mut v, mut p => v.col("c", ui.Box { h: .Fill, pad: ui.Insets { left: 4.0, top: 4.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(l.canvas), radius: 12.0, clip_children: true })
+        v.stack("body", ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+            if among(stage, "intro remove") {
+                let iw = w - 42.0
+                v.col("about", ui.Box { h: .Fill, justify: .Center, gap: 16.0, pad: ui.Insets.xy(21.0, 0.0) }) { mut v =>
+                    para(s, mut v, mut p, "t", if stage == "remove" { "Unmerge ${s.edit("merge:name")}?" } else if capped { "Merged chat limit reached" } else { "All your chats with one person in one conversation" }, 20.0, SEMIBOLD, l.ink, iw, 0, .Center)
+                    v.row("nets", ui.Box { justify: .Center }) { mut v =>
+                        let nets: Vec<str> = if stage == "remove" {
+                            [or(room_of(s, id).s("network"), "beeper") for id in ids]
+                        } else {
+                            ["whatsapp", "telegram", "instagram"]
+                        }
+                        for i in 0..min(3, nets.len()) { v.col_ix(i, centred(48.0, 54.0)) { mut v => network(s, mut v, mut p, "n", nets[i], 44.0) } }
+                    }
+                    let row = room_of(s, owner)
+                    let lost = !row.s("draft").is_empty() || row.has("draftSummary")
+                    para(s, mut v, mut p, "x", if stage == "remove" { "The original chats and all their messages will appear separately in your inbox.${if lost { " The unsent merged draft will be discarded." } else { "" }}" } else if capped { "Separate an existing merged chat or upgrade your Beeper plan to merge more." } else { "${if left < 0 { "" } else { "${plural(left, "merged chat")} available. " }}Choose which account to send from. You can separate your chats at any time." }, 13.0, REGULAR, l.sub, iw, 0, .Center)
+                    if stage == "intro" {
+                        v.row("more", ui.Box { justify: .Center }) { mut v =>
+                            button(s, mut v, mut p, "b", "Learn more", ButtonLook { kind: .Subtle },
+                                act("link", "https://help.beeper.com/en_US/beeper-plus/merge-chats-getting-started-guide"))
+                        }
+                    }
+                }
+            } else if stage == "pick" {
+                let text = s.edit("merge:search")
+                let found = merge_found(s, mut p)
+                let at = s.num("merge:at", if text.is_empty() { -1 } else { 0 })
+                let iw = w - 12.0
+                // Chosen chats first, then a caption, then the others.
+                let head: u64 = if text.is_empty() { ids.len() } else { 0 }
+                let extra: u64 = if head > 0 { 1 } else { 0 }
+                let tall: Vec<f32> = [52.0 for _ in 0..head]
+                if extra > 0 { tall.push(32.0) }
+                for _ in found { tall.push(52.0) }
+                if found.is_empty() { tall.push(70.0) }
+                place(mut v, "find", 6.0, 5.0, iw, 42.0) { mut v =>
+                    input(s, mut v, mut p, "merge:search", FieldBox { w: iw, h: 42.0, glyph: "search", bare: true, clear: true, hint: "Search contact" })
+                }
+                place(mut v, "list", 6.0, 53.0, iw, h - 59.0) { mut v => vlist(s, mut v, mut p, "merge", iw, h - 59.0, tall) { mut v, mut p, i =>
+                    if i < head {
+                        let r = room_of(s, ids[i])
+                        item_row(s, mut v, mut p, "r", iw - 7.0,
+                            RowLook { label: or(r.s("title"), ids[i]), detail: merge_about(s, r), chosen: true, check: true, network: r.s("network"),
+                                face: or(r.s("title"), ids[i]), avatar: r.s("avatar") }, act("mergeFlip", ids[i]))
+                    }
+                    else if i < head + extra {
+                        v.row("cap", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 9.0 } }) { mut v =>
+                            say(s, mut v, mut p, "t", if !found.is_empty() && found[0].b("suggested") { "Suggested chats" } else { "Other chats" }, 12.0,
+                                REGULAR, l.hint)
+                        }
+                    }
+                    else if i - head - extra < found.len() {
+                        let r = found[i - head - extra]
+                        item_row(s, mut v, mut p, "r", iw - 7.0,
+                            RowLook { label: r.s("title"), detail: merge_about(s, r), check: true, picked: at == (i - head - extra).to_i64(),
+                                network: r.s("network"), face: r.s("title"), avatar: r.s("avatar"), hint: if r.b("suggested") { "Suggested" } else { "" } },
+                            act("mergeFlip", r.s("id")))
+                    }
+                    else {
+                        v.col("none", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                            para(s, mut v, mut p, "t", if !text.is_empty() { "No matching direct chats" } else if !ids.is_empty() { "No more direct chats available" } else { "Direct messages you can merge will appear here." }, 13.0, REGULAR, l.hint, iw - 20.0, 0, .Center)
+                        }
+                    }
+                } }
+            } else {
+                let iw = w - 28.0
+                let mine = room_of(s, owner)
+                let main = room_of(s, s.var("merge:primary"))
+                let edit = s.json("merge:photo")
+                let own = !edit.s("file").is_empty()
+                pane(mut v, p.win.clone(), "identity", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+                    v.row("photo", ui.Box { w: .Fixed(iw), justify: .Center }) { mut v => v.stack("p", fixed(108.0, 68.0)) { mut v =>
+                        place(mut v, "a", 22.0, 0.0, 64.0, 64.0) { mut v =>
+                            if own { cropped(s, mut v, mut p, "c", edit.s("file"), 64.0, edit.f("zoom"), edit.f("x"), edit.f("y")) }
+                            else {
+                                avatar(s, mut v, mut p, "a", Face { label: or(s.edit("merge:name"), "?"),
+                                    url: if !edit.b("remove") && !mine.s("avatar").is_empty() { mine.s("avatar") } else { main.s("avatar") }, size: 64.0,
+                                    back: l.canvas })
+                            }
+                        }
+                        place(mut v, "b", 65.0, 43.0, 24.0, 24.0) { mut v =>
+                            icon_button(s, mut v, mut p, "b", "camera",
+                                IconLook { size: 24.0, icon: 14.0, round: 12.0, ink: WHITE, fill: l.blue, hint: "Choose Photo" },
+                                act("photoInto", "merge:photo", "{\"title\":\"Merged Chat Photo\",\"notice\":\"Only you can see this photo.\"}"))
+                        }
+                        if own || edit.raw.is_empty() && !mine.s("sharedAvatar").is_empty() {
+                            place(mut v, "x", 94.0, 21.0, 14.0, 24.0) { mut v =>
+                                icon_button(s, mut v, mut p, "b", "x", IconLook { size: 14.0, h: 24.0, icon: 14.0, hint: "Use Default Photo" },
+                                    set("merge:photo", if owner.is_empty() { "" } else { "{\"target\":\"shared\",\"remove\":true}" }))
+                            }
+                        }
+                    } }
+                    input(s, mut v, mut p, "merge:name", FieldBox { w: iw, hint: "Chat name" })
+                    v.row("n", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v => say(s, mut v, mut p, "t", "Default network", 13.0, SEMIBOLD, l.ink) }
+                    for id in ids {
+                        let r = room_of(s, id)
+                        item_row(s, mut v, mut p, "r:$id", iw,
+                            RowLook { label: or(r.s("title"), id), detail: merge_about(s, r), network: r.s("network"), check: true,
+                                chosen: id == s.var("merge:primary") }, set("merge:primary", id))
+                    }
+                    button(s, mut v, mut p, "choose", "Choose Chats", ButtonLook { kind: .Subtle, glyph: "plus" }, act("mergeBack"))
+                    item_row(s, mut v, mut p, "names", iw,
+                        RowLook { label: "Use chat names on messages", size: 12.0, hint: if s.on("merge:derive") { "On" } else { "Off" } },
+                        flip_var(s, "merge:derive"))
+                    para(s, mut v, mut p, "help", "Replies stay on the original network. You can switch accounts in the message field.", 12.0, REGULAR,
+                        l.hint, iw)
+                    if !owner.is_empty() { button(s, mut v, mut p, "split", "Unmerge Chats", ButtonLook { kind: .Subtle, ink: l.danger }, act("mergeSplit")) }
+                }
+            }
+        }
+        if !issue.is_empty() {
+            v.col("bad", ui.Box { h: .Fixed(38.0), justify: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                para(s, mut v, mut p, "t", issue, 12.0, REGULAR, l.danger, w - 12.0, 2, .Center)
+            }
+        }
+        v.row("buttons", ui.Box { h: .Fill, align: .End, gap: 8.0, pad: ui.Insets { left: 10.0, right: 14.0, bottom: 14.0 } }) { mut v =>
+            let room = p.w - 28.0
+            if stage != "pick" {
+                let to = if stage == "identity" { "Back" } else { "Cancel" }
+                let bw = button_w(s, mut v, mut p, to, 72.0)
+                button(s, mut v, mut p, "back", to, ButtonLook { w: bw, off: busy }, act("mergeBack"))
+                room -= bw + 8.0
+            }
+            button(s, mut v, mut p, "next",
+                if busy { "Saving…" } else if capped { "View Beeper Plus" } else { match stage { "intro" => "Get Started", "pick" => "Continue",
+                        "remove" => "Unmerge Chats", _ => if owner.is_empty() { "Merge Chats" } else { "Save Changes" } } },
+                ButtonLook { kind: if stage == "remove" { .PrimaryDanger } else { .Primary }, w: room, off: !merge_ready(s) }, act("mergeNext"))
+        }
+    } }
+}
+/// What every side window shares: its ground, keys, menus and dialogs.
+priv fn window(s: State, mut v: ui.View<Msg>, mut p: Pen, back: ui.Color, body: |mut ui.View<Msg>, mut Pen| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(back) })
+    v.stack("window", ui.Box { h: .Fill, style: st }) { mut v =>
+        layer(mut p, "window:${p.win}", v.scope_id())
+        body(mut v, mut p)
+        photo_picker(s, mut v, mut p)
+        dialogs(s, mut v, mut p)
+        menus(s, mut v, mut p)
+        toasts(s, mut v, mut p)
+    }
+    root_keys(mut v, "window:${p.win}")
+}
+priv fn root_keys(mut v: ui.View<Msg>, win: str) {
+    // Between a chat switch and the new field taking focus, there may be no
+    // focused node to receive on_input. Focused editors still get first use.
+    if win == "home" || win.starts_with("window:w") { v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, act("key", "Ctrl+A")) }
+    v.on_input() { move e => match e.kind {
+        .Key { key, repeat: _ } => { let name = key_name(key, e.mods); if name.is_empty() { .Pass } else { .Send(act("key", name)) } }
+        .Text { text } => .Send(act("typed", text))
+        .Focus => .Send(set("rooted", win))
+        .Blur => .Send(act("unrooted", win))
+        _ => .Pass
+    } }
+}
+
+// A new notebook. The form is `book`.
+
+priv const COVERS: [str; 7] = ["#F1F3F4", "#FFF4B8", "#FFD6C9", "#D3F2DD", "#D0E8FF", "#E5D9FF", "#FFD9EC"]
+priv fn book_ready(s: State) -> bool {
+    !s.edit("book:title").trim().is_empty() && !s.on("book:busy") && s.prop("chat.online").yes() && s.prop("chat.canNotebook").yes()
+}
+priv fn book_create(mut s: State) needs { Wire } {
+    if !book_ready(s) { return }
+    s.set("book:busy", "1")
+    s.set("book:issue", "")
+    let t = s.edit("book:title").trim()
+    session_push(mut s, "notebook", "", t)
+}
+priv fn book_window(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let w = p.w - 40.0
+    let at = s.num("book:color").to_u64()
+    let edit = s.json("book:photo")
+    let own = !edit.s("file").is_empty()
+    let color = parse_color(COVERS[at], l.input)
+    let issue = if s.on("book:issue") { s.var("book:issue") } else if s.prop("chat.online").yes() { "" } else { "Reconnect to create a notebook." }
+    let photo = act("photoInto", "book:photo", "{\"title\":\"Notebook Photo\",\"notice\":\"Drag to position the cover.\"}")
+    window(s, mut v, mut p, l.paper) { mut v, mut p =>
+        v.col("c", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 23.0, bottom: 18.0 } }) { mut v =>
+            v.row("cover", ui.Box { justify: .Center }) { mut v =>
+                v.stack("c", ui.Box { style: v.style(ui.Style { bg: .Some(color), radius: 19.0 }), ..fixed(72.0, 72.0) }) { mut v =>
+                    v.on_click(photo.clone())
+                    if own { cropped(s, mut v, mut p, "p", edit.s("file"), 72.0, edit.f("zoom"), edit.f("x"), edit.f("y")) }
+                    else {
+                        place(mut v, "g", 17.0, 17.0, 38.0, 38.0) { mut v => glyph(mut v, "g", "notebook-pen", 38.0, ui.Color.over_srgb(color, hex(0), 0.47)) }
+                    }
+                }
+            }
+            input(s, mut v, mut p, "book:title", FieldBox { w, hint: "Notebook name", off: s.on("book:busy") })
+            v.row("colors", ui.Box { h: .Fixed(29.0), gap: 9.0, justify: .Center }) { mut v =>
+                for i in 0..COVERS.len() {
+                    let on = !own && at == i
+                    let c = v.style(ui.Style { radius: 14.5, bg: .Some(parse_color(COVERS[i], l.input)), border_w: if on { 2.0 } else { 1.0 },
+                        border: .Some(if on { l.blue } else { l.outline }) })
+                    v.row_ix(i, ui.Box { style: c, ..centred(29.0, 29.0) }) { mut v =>
+                        v.on_click(.Many { list: [set("book:color", "$i"), set("book:photo", "")] })
+                        if on { glyph(mut v, "g", "check", 15.0, hex(0x343746)) }
+                    }
+                }
+                icon_button(s, mut v, mut p, "add", "image-plus", IconLook { size: 29.0, icon: 16.0, round: 14.5, fill: l.soft, hint: "Choose Photo" },
+                    photo.clone())
+            }
+            if !issue.is_empty() { para(s, mut v, mut p, "bad", issue, 12.0, REGULAR, l.danger, w, 3) }
+            v.space()
+            v.row("go", ui.Box { h: .Fixed(30.0), gap: 8.0, justify: .End }) { mut v =>
+                button(s, mut v, mut p, "a", "Cancel", ButtonLook { off: s.on("book:busy") }, .Shut { win: "book" })
+                button(s, mut v, mut p, "b", if s.on("book:busy") { "Creating…" } else { "Create" }, ButtonLook { kind: .Primary, off: !book_ready(s) },
+                    act("bookCreate"))
+            }
+        }
+    }
+}
+
+// Unread threads.
+
+priv fn thread_list(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("threadList") { return }
+    let l = p.look
+    let list = s.prop("chat.unreadThreads").items()
+    let w = min(490.0, p.w - 36.0)
+    let h = min(min(583.0, p.h - 50.0), max(164.0, list.len().to_f32() * 92.0 + 83.0))
+    let iw = w - 28.0
+    let at = s.num("threadAt")
+    popup(mut v, mut p, "threads", hex(0, 0.19), set("threadList", ""), w, h, 18.0) { mut v, mut p =>
+        v.col("c", ui.Box { h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(45.0), gap: 5.0, pad: ui.Insets { left: 8.0 } }) { mut v =>
+                v.row("t", ui.Box { h: .Fixed(35.0), align: .Center }) { mut v => say(s, mut v, mut p, "t", "Unread Threads", 16.0, SEMIBOLD, l.ink) }
+                if !list.is_empty() {
+                    button(s, mut v, mut p, "all", "Mark All as Read", ButtonLook { kind: .Subtle }, tell("threadAction", "\"readAll\",\"\",\"\""))
+                }
+                icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Close" }, set("threadList", ""))
+            }
+            if list.is_empty() {
+                v.row("none", ui.Box { h: .Fixed(60.0), align: .Center, justify: .Center }) { mut v =>
+                    say(s, mut v, mut p, "t", "You’re all caught up.", 13.0, REGULAR, l.sub)
+                }
+            }
+            let tall: Vec<f32> = [92.0 for _ in list]
+            if !list.is_empty() { vlist(s, mut v, mut p, "threads", iw, h - 73.0, tall) { mut v, mut p, i =>
+                let e = list[i]
+                let r = room_of(s, e.s("room"))
+                let st = v.style(ui.Style { radius: 11.0, bg: if at == i.to_i64() { .Some(l.selected) } else { .None }, hover_bg: .Some(l.selected) })
+                v.stack("e", ui.Box { style: st, ..fixed(iw, 89.0) }) { mut v =>
+                    v.on_click(act("threadGo", e.raw))
+                    place(mut v, "a", 9.0, 11.0, 36.0, 36.0) { mut v =>
+                        avatar(s, mut v, mut p, "a", Face { label: r.s("title"), url: r.s("avatar"), group: r.b("group"), service: r.s("network"), size: 36.0,
+                            back: l.paper })
+                    }
+                    let tw = iw - 106.0
+                    place(mut v, "t", 56.0, 11.0, tw, 70.0) { mut v => v.col("c", ui.Box { gap: 5.0 }) { mut v =>
+                        say_own(s, mut v, mut p, "a", or(r.s("title"), s.t("Chat")), 14.0, SEMIBOLD, l.ink, tw)
+                        say_own(s, mut v, mut p, "b", e.s("first"), 13.0, REGULAR, l.sub, tw)
+                        v.row("r", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                            glyph(mut v, "g", "corner-down-right", 13.0, l.hint)
+                            say_own(s, mut v, mut p, "t", "${e.s("name")}: ${e.s("body")}", 13.0, REGULAR, l.ink, tw - 18.0)
+                        }
+                    } }
+                    v.col("side", ui.Box { h: .Fill, align: .End, pad: ui.Insets { top: 13.0, right: 8.0 }, gap: 11.0 }) { mut v =>
+                        let n = "${e.i("unread")}"
+                        let c = v.style(ui.Style { radius: 9.5, bg: .Some(l.blue) })
+                        v.row("n", ui.Box { style: c, ..centred(max(19.0, span_of(mut v, p, n, 11.0, SEMIBOLD) + 10.0), 19.0) }) { mut v =>
+                            say_own(s, mut v, mut p, "t", n, 11.0, SEMIBOLD, WHITE)
+                        }
+                        menu_button(s, mut v, mut p, "m", "ellipsis", IconLook { hint: "Options" }, "threadRow", e.raw)
+                    }
+                }
+                context(mut v, p.roll, "threadRow", e.raw)
+            } }
+        }
+    }
+}
+
+// Chats in their own windows.
+
+priv fn detach(mut s: State, room: str, root: str, event: str = "") needs { Wire } {
+    if room.is_empty() { return }
+    for o in s.outs { if o.room == room && o.root == root { return } }
+    let n: u64 = 1
+    for o in s.outs { if o.n >= n { n = o.n + 1 } }
+    let feed = s.link.chat("openFeed", "${q(room)},${q(root)},${q(event)}").text()
+    if feed.is_empty() { return }
+    s.set("goto:w$n", event)
+    s.outs.push(Out { n, room: room.clone(), root: root.clone(), feed: feed.clone() })
+    s.talks.insert("w$n", Draft { feed })
+}
+/// Lists a space in a window of its own.
+priv fn detach_space(mut s: State, space: str) {
+    let n: u64 = 1
+    for o in s.outs { if o.space == space { return }; if o.n >= n { n = o.n + 1 } }
+    let name = "Inbox"
+    for e in all_spaces(s) { if e.id == space { name = e.name.clone() } }
+    if space == space_id(s) { name = space_title(s) }
+    s.outs.push(Out { n, room: "", space: space.clone(), name })
+}
+priv fn space_window(s: State, mut v: ui.View<Msg>, mut p: Pen, o: Out) {
+    let l = p.look
+    let w = p.w
+    window(s, mut v, mut p, l.sidebar) { mut v, mut p => v.col("c", ui.Box { h: .Fill }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(CHAT_HEAD), align: .Center, pad: ui.Insets { left: 18.0, right: 12.0 } }) { mut v =>
+            say_own(s, mut v, mut p, "n", o.name, 16.0, SEMIBOLD, l.ink, w - 30.0)
+        }
+        let ids: Vec<str> = [e.text() for e in ask(s, mut p, "spaceChats", q(o.space)).items()]
+        if ids.is_empty() { v.col("none", amid()) { mut v => say(s, mut v, mut p, "t", "No chats here", 15.0, MEDIUM, l.ink) }; return }
+        let tall: Vec<f32> = [row_h(s) for _ in ids]
+        v.col("rows", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            p.redact = s.on("redacted")
+            vlist(s, mut v, mut p, "space:${p.win}", w - 12.0, p.h - CHAT_HEAD, tall) { mut v, mut p, i =>
+                chat_row(s, mut v, mut p, ids[i], room_of(s, ids[i]), w - 20.0)
+            }
+            p.redact = false
+        }
+    } }
+}
+priv fn room_window(s: State, mut v: ui.View<Msg>, mut p: Pen, n: u64) {
+    let page_now = s.panel(p.win)
+    let info_target: f32 = if page_now.is_empty() { 0.0 } else { 290.0 }
+    let info = v.spring("panel-w", info_target, T_SLIDE)
+    let (panel_page, panel_full): (str, f32) = if !page_now.is_empty() { (page_now.clone(), 290.0) } else { s.panel_last.lookup(p.win) ?? ("", 0.0) }
+    let show_info = info > 0.5 && !panel_page.is_empty() && panel_full > 0.0
+    let w = p.w - (if show_info && p.w > 700.0 { info + 6.0 * ui.clamp01(info / 40.0) } else { 0.0 })
+    let h = p.h
+    let l = p.look
+    for o in s.outs { if o.n == n && !o.space.is_empty() { space_window(s, mut v, mut p, o); return } }
+    window(s, mut v, mut p, l.paper) { mut v, mut p =>
+        if s.talks.contains(p.win) { let key = p.win.clone(); conversation(s, mut v, mut p, Talk { w, h, key }) }
+        if show_info {
+            let ps = v.style(ui.Style { clip_children: true, opacity: ui.clamp01(info / 120.0) })
+            place(mut v, "info", p.w - info, 0.0, info, h) { mut v =>
+                v.row("pw", ui.Box { w: .Fixed(info), h: .Fill, style: ps }) { mut v => panel_shown(s, mut v, mut p, panel_page, panel_full) }
+            }
+        }
+        pop_layers(s, mut v, mut p)
+    }
+}
+
+// Links into the app.
+
+priv fn follow(mut s: State, j: J) needs { Wire } {
+    match j.s("action") {
+        "focus" => return
+        "settings" => { open_settings(mut s, "General", false); return }
+        "subscriptions" => { open_settings(mut s, "Beeper Plus", false); return }
+        "connect" => { open_settings(mut s, "Integrations", false); return }
+        "refresh-user" => { s.link.tell("chat", "settingsAction", "\"profile\",{}"); return }
+        "search" => { perform(mut s, "search", "", "{\"term\":${q(j.s("text"))}}"); return }
+        "compose" => {
+            if !j.s("account").is_empty() && !account_of(s, j.s("account")).has("id") { toast(mut s, "This account isn’t connected."); return }
+            perform(mut s, "newChat", "{\"account\":${q(j.s("account"))},\"text\":${q(j.s("recipient"))},\"quote\":${q(j.s("text"))}}", "")
+            return
+        }
+        _ => {}
+    }
+    let id = if j.s("action") == "fill-textarea" { s.app.view.selected.clone() } else { j.s("room") }
+    let known = room_of(s, id).has("id")
+    if !known && j.s("action") == "join" {
+        perform(mut s, "newChat", "{\"mode\":\"join\",\"text\":${q(id)},\"account\":${q(s.prop("chat.me").text())}}", "")
+        return
+    }
+    if !known { toast(mut s, "Couldn’t find this chat in your account."); return }
+    open_chat(mut s, id, j.s("event"))
+    let text = j.s("text")
+    if text.is_empty() { return }
+    let had = room_of(s, id).s("draft")
+    if !had.is_empty() && had != text {
+        confirm(mut s, "Replace draft?", "This link contains a draft for ${room_of(s, id).s("title")}.", "Replace", act("draftFill", id, text), true)
+    } else {
+        perform(mut s, "draftFill", id, text)
+    }
+}
+
+priv fn window_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "newMode" => new_mode(mut s, a)
+        "newAccount" => {
+            s.set("new:people", "")
+            s.set("new:account", b)
+            s.set("new:results", "")
+            s.set("new:problem", "")
+            s.set("new:due", "1")
+            s.want_focus = "new:search"
+        }
+        "newChoose" => new_choose(mut s, json(a))
+        "newStart" => new_start(mut s)
+        "merge" => merge_open(mut s, a, b)
+        "mergeFlip" => merge_flip(mut s, a)
+        "mergeBack" => merge_back(mut s)
+        "mergeNext" => merge_next(mut s)
+        "mergeSplit" => merge_stage(mut s, "remove")
+        "newNotebook" => { form_clear(mut s, "book"); s.set("newBook", "1"); s.want_focus = "book:title" }
+        "bookCreate" => book_create(mut s)
+        "photoInto" => { let j = json(b); photo_begin(mut s, "", "shared", j.s("title"), j.s("notice"), a) }
+        "unreadThreads" => { s.set("threadList", "1"); s.set("threadAt", ""); s.want_focus = "root:" }
+        "threadGo" => {
+            s.set("threadList", "")
+            let j = json(a)
+            perform(mut s, "thread", j.s("room"), "{\"root\":${q(j.s("root"))},\"event\":${q(j.s("id"))}}")
+        }
+        "threadShow" => { s.set("threadList", ""); open_chat(mut s, a, b) }
+        "threadOut" => { s.set("threadList", ""); detach(mut s, a, b) }
+        "detach" => detach(mut s, a, b)
+        "detachSpace" => detach_space(mut s, a)
+        "detachInfo" => { let to = if s.panel(s.desk()) == "details" { "" } else { "details" }; open_panel(mut s, to, "") }
+        "follow" => follow(mut s, json(a))
+        "dragTalk" => {
+            let from = decimal(s.var("grab:$a"))
+            let by = decimal(b)
+            still(mut s)
+            let off = match s.lists.get_view(a) { .Some(roll) => roll.offset(), .None => return true }
+            slide(mut s, a, (from + by).to_f32() - off)
+        }
+        "dragBar" => { still(mut s); let from = decimal(s.var("grab:$a")); let by = decimal(b); s.set("off:$a", "${from + by} ${s.now}") }
+        _ => return false
+    }
+    true
+}
+priv fn window_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if op != "threadRow" { return false }
+    let j = json(a)
+    let r = j.s("room")
+    let root = j.s("root")
+    show_menu(mut s, [item("Mark as Read", tell("threadAction", "\"read\",${q(r)},${q(root)}"), "", "check-check"),
+        item("Unfollow Thread", tell("threadAction", "\"unfollow\",${q(r)},${q(root)}"), "", "bell-off")
+        item("View in Chat", act("threadShow", r, root), "", "message-circle"), item("Open in New Window", act("threadOut", r, root), "",
+            "external-link")], x, y + h, 219.0, y)
+    true
+}
+priv fn window_heard(mut s: State, from: str, name: str, args: Vec<J>) -> bool needs { Wire } {
+    let a = arg(args, 0)
+    match name {
+        "directory" => {
+            if s.var("new:mode") == "join" || a != s.edit("new:search").trim() { return true }
+            s.set("new:results", args[1].raw)
+            s.set("new:searching", if args[2].yes() { "" } else { "1" })
+            s.set("new:problem", args[3].text())
+        }
+        "actionDone" => if a == "newChat" { s.set("new:working", "") }
+        "mergeFinished" => {
+            if !s.on("merge:busy") { return true }
+            s.set("merge:busy", "")
+            let why = args[1].text()
+            if !why.is_empty() { s.set("merge:issue", why); return true }
+            let gone = s.var("merge:stage") == "remove"
+            let photo = s.var("merge:photo")
+            if !gone && !photo.is_empty() { session_push(mut s, "photo", a, photo) }
+            let text = if gone { "Chats separated" } else if s.on("merge:owner") { "Merged chat updated" } else { "Chats merged" }
+            shut(mut s, "merge")
+            cancel_selection(mut s)
+            open_panel(mut s, "", "")
+            open_chat(mut s, a)
+            toast(mut s, text)
+        }
+        "notebookCreated" => {
+            if !s.on("book:busy") { return true }
+            s.set("book:busy", "")
+            if !args[1].text().is_empty() { s.set("book:issue", args[1].text()); return true }
+            let at = s.num("book:color").to_u64()
+            let photo = or(s.var("book:photo"), "{\"target\":\"shared\",\"color\":${q(COVERS[at])}}")
+            session_push(mut s, "photo", a, photo)
+            shut(mut s, "book")
+            change_space(mut s, "notebooks")
+            open_chat(mut s, a)
+        }
+        "removed" => {
+            for o in s.outs { if o.feed == from { let win = "w${o.n}"; shut(mut s, win); return true } }
+            if talk_of(s, "thread").feed == from && s.panel("") == "thread" { open_panel(mut s, "", "") }
+        }
+        _ => return false
+    }
+    true
+}
+/// Work these screens left for shortly after typing.
+priv fn window_sync(mut s: State) needs { Wire } {
+    if s.on("composing") && s.on("new:due") {
+        let at = s.num("new:due")
+        if at == 1 { s.set("new:due", "${s.now + 175}") } else if s.now >= at {
+            s.set("new:due", "")
+            if s.var("new:mode") != "join" {
+                s.set("new:searching", "1")
+                s.link.tell("chat", "lookup", "${q(s.edit("new:search"))},${q(s.var("new:account"))}")
+            }
+        }
+    }
+    if s.on("note:due") { let at = s.num("note:due"); if s.now >= at { note_keep(mut s) } }
+    if s.on("pop:due") { let at = s.num("pop:due"); if s.now >= at { s.set("pop:due", ""); gif_find(mut s) } }
+    if s.on("pop:fetching") {
+        let at = s.num("pop:fetching")
+        if s.now > at { s.set("pop:fetching", ""); s.set("pop:request", ""); s.set("pop:issue", "The image took too long to load.") }
+    }
+    if s.on("new:working") { let at = s.num("new:working"); if s.now > at { s.set("new:working", "") } }
+    if !s.prop("chat.online").yes() {
+        if s.on("merge:busy") { s.set("merge:busy", ""); s.set("merge:issue", "Reconnect to finish merging.") }
+        if s.on("book:busy") { s.set("book:busy", ""); s.set("book:issue", "Reconnect and check your notebooks.") }
+    }
+}
+priv fn window_wait(s: State) -> bool {
+    s.on("notesDue") || s.on("note:due") || s.on("composing") && (s.on("new:due") || s.on("new:working")) || s.on("pop:due") || s.on("pop:fetching") || s.on("search:due")
+}

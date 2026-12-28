@@ -1,0 +1,81 @@
+namespace signin.windows
+
+// The sign-in program on Windows; `win/window.c` draws it.
+
+extern service Pane {
+    fn open(@ptr title: [u8], @ptr address: [u8], @ptr first: [u8], @ptr sites: [u8], @ptr connect: [u8], dark: i32) -> i32 = "bls_open"
+    fn turn() -> i32 = "bls_turn"
+    fn loaded() -> i32 = "bls_loaded"
+    fn address() -> u64 = "bls_address"
+    fn cookies() -> u64 = "bls_cookies"
+    fn say(@ptr place: [u8], @ptr hint: [u8], go: i32) = "bls_say"
+    fn close() = "bls_close"
+}
+
+/// Only the cookies this step asked for.
+priv fn pick(all: str, domain: str, mut fields: Vec<signin.Field>) {
+    for i in 0..fields.len() { fields[i].value = "" }
+    for line in all.split("\n") {
+        let c = line.split("\t")
+        if c.len() != 3 { continue }
+        let host = signin.plain(c[0])
+        if !signin.within(host, domain) { continue }
+        for i in 0..fields.len() {
+            if fields[i].name == c[1] && (fields[i].domain.is_empty() || fields[i].domain == host) { fields[i].value = c[2].clone() }
+        }
+    }
+}
+priv fn sign_in(ask: signin.Ask) -> str needs { std.sys.Host, Pane, signin.Words } {
+    let title = signin.cstr("Connect ${ask.service} — Bleeper")
+    let address = signin.cstr(ask.url)
+    let first = signin.cstr("https://${signin.safe_host(ask.url)}")
+    let sites = signin.cstr(signin.lines_of(signin.sites_of(ask.domain)))
+    let connect = signin.cstr(if ask.local { "Connect on Device" } else { "Connect to Cloud" })
+    let pattern: u64 = 0
+    if !ask.pattern.is_empty() {
+        let p = signin.cstr(ask.pattern)
+        pattern = signin.Words.pattern(p.view_of(), 0, 0, 0)
+        if pattern == 0 { return "{\"unsupported\":true}" }
+    }
+    if Pane.open(title.view_of(), address.view_of(), first.view_of(), sites.view_of(), connect.view_of(), if ask.dark { 1 } else { 0 }) == 0 {
+        return "{\"unsupported\":true}"
+    }
+    let until = std.sys.Clock.wall().ns / 1000000 + 600000
+    let fields = ask.fields.clone()
+    let state = ""
+    let answer = ""
+    while answer.is_empty() {
+        let news = Pane.turn()
+        if news & 2 != 0 { answer = "gone" }
+        if news & 4 != 0 { answer = "{\"unsupported\":true}" }
+        if std.sys.Clock.wall().ns / 1000000 > until { answer = "{\"cancelled\":true}" }
+        if news & 1 != 0 { pick(signin.long_text(Pane.cookies()), ask.domain, mut fields) }
+        let place = signin.text_at(Pane.address())
+        let host = signin.safe_host(place)
+        let loaded = Pane.loaded()
+        let there = loaded == 1 && signin.within(host, ask.domain) && signin.answered(fields)
+        if there && pattern != 0 { let a = signin.cstr(place); there = signin.Words.fits(pattern, a.view_of(), 0, 0) != 0 }
+        let now = if there { "ready" } else if loaded == 0 { "loading" } else if loaded == 1 { "waiting" } else { "failed" }
+        if "$now $host" != state {
+            state = "$now $host"
+            let where = signin.cstr(if host.is_empty() { ask.domain } else { "https://$host" })
+            let what = signin.cstr(signin.hint_for(now, ask))
+            Pane.say(where.view_of(), what.view_of(), if there { 1 } else { 0 })
+        }
+        let pressed = news >> 4
+        if pressed == 1 && there { answer = signin.session(fields) }
+        if pressed == 2 { answer = "{\"cancelled\":true}" }
+    }
+    // The answer first: clearing up takes a moment.
+    if answer != "gone" { let _ = try std.sys.Stdio.write_out("$answer\n") }
+    Pane.close()
+    ""
+}
+priv fn run() -> u8 needs { std.sys.Host, Pane, signin.Words } {
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(131072))
+    let line = input.next_line() ?? .None
+    let answer = match signin.read_ask(line ?? "") { .Some(a) => sign_in(a), .None => "{\"unsupported\":true}" }
+    if !answer.is_empty() { let _ = try std.sys.Stdio.write_out("$answer\n") }
+    0
+}
+pub fn main() -> u8 { provide { std.sys.Host, Pane, signin.Words } { run() } }

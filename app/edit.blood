@@ -1,0 +1,342 @@
+namespace bleeper
+
+/// A text field's contents, selection and history. Every field in the app is
+/// one of these, single-line or not.
+pub struct Edit {
+    text: str = ""
+    anchor: u64 = 0
+    caret: u64 = 0
+    /// Text an input method is still composing, drawn at the caret.
+    marked: str = ""
+    goal: f32 = -1.0
+    undo: Vec<(str, u64)> = []
+    redo: Vec<(str, u64)> = []
+    typing: bool = false
+    rev: u64 = 0
+}
+pub enum EditOp {
+    Insert { text: str }
+    Mark { text: str }
+    Press { at: u64, extend: bool, clicks: u32 }
+    Drag { at: u64 }
+    Move { to: u64, extend: bool, goal: f32 }
+    Cut { from: u64, to: u64 }
+    Erase { back: bool, word: bool }
+    Focus { on: bool }
+    Undo
+    Redo
+    Copy
+    CutOut
+    Paste
+    All
+}
+pub fn Edit.from(e: Edit) -> u64 { if e.anchor < e.caret { e.anchor } else { e.caret } }
+pub fn Edit.to(e: Edit) -> u64 { if e.anchor < e.caret { e.caret } else { e.anchor } }
+pub fn Edit.empty(e: Edit) -> bool { e.anchor == e.caret }
+pub fn Edit.selected(e: Edit) -> str { e.text[e.from()..e.to()].clone() }
+pub fn Edit.write(mut e: Edit, text: str) {
+    if e.text == text { return }
+    e.remember(false)
+    e.text = text.clone()
+    e.caret = text.len()
+    e.anchor = e.caret
+    e.rev += 1
+}
+pub fn Edit.remember(mut e: Edit, typing: bool) {
+    if typing && e.typing { return }
+    e.undo.push((e.text.clone(), e.caret))
+    if e.undo.len() > 200 { e.undo = e.undo.slice(50, e.undo.len()) }
+    e.redo.clear()
+    e.typing = typing
+}
+pub fn Edit.swap(mut e: Edit, from: u64, to: u64, text: str, typing: bool = false) {
+    // Menus and queued input may still refer to the layout before the last edit.
+    if from > to || to > e.text.len() || e.text.floor_char_boundary(from) != from || e.text.floor_char_boundary(to) != to { return }
+    e.remember(typing && !text.contains(" ") && from == to)
+    let next = e.text[0..from].clone()
+    next.push(text)
+    next.push(e.text[to..e.text.len()])
+    e.text = move next
+    e.caret = from + text.len()
+    e.anchor = e.caret
+    e.goal = -1.0
+    e.rev += 1
+}
+priv fn prev_char(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = s.floor_char_boundary(at - 1)
+    while i > 0 {
+        let c = std.text.decode_char(s, i).c
+        let before = s.floor_char_boundary(i - 1)
+        if joins(c) || std.text.decode_char(s, before).c == 0x200d { i = before } else { break }
+    }
+    i
+}
+priv fn next_char(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let end = emoji_end(s, at)
+    if end > at { end } else { at + std.text.decode_char(s, at).len }
+}
+priv fn wordy(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128 || b == '_' || b == '\'' }
+priv fn word_left(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !wordy(s.byte(i - 1)) { i -= 1 }
+    while i > 0 && wordy(s.byte(i - 1)) { i -= 1 }
+    i
+}
+priv fn word_right(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !wordy(s.byte(i)) { i += 1 }
+    while i < s.len() && wordy(s.byte(i)) { i += 1 }
+    i
+}
+priv fn line_start(s: str, at: u64) -> u64 { let i = at; while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }; i }
+priv fn line_end(s: str, at: u64) -> u64 { let i = at; while i < s.len() && s.byte(i) != '\n' { i += 1 }; i }
+/// Applies an operation that needs no clipboard. True when the text changed.
+pub fn Edit.run(mut e: Edit, move op: EditOp) -> bool {
+    let rev = e.rev
+    match move op {
+        .Insert { text } => { let from = e.from(); let to = e.to(); e.marked = ""; e.swap(from, to, text, true) }
+        .Mark { text } => { e.marked = text }
+        .Press { at, extend, clicks } => {
+            let at = unshown(e.text, at, false)
+            e.typing = false
+            e.goal = -1.0
+            if clicks == 2 { e.anchor = word_left(e.text, next_char(e.text, at)); e.caret = word_right(e.text, e.anchor) }
+            else if clicks >= 3 { e.anchor = line_start(e.text, at); e.caret = line_end(e.text, at) }
+            else { e.caret = at; if !extend { e.anchor = at } }
+        }
+        .Drag { at } => { e.caret = unshown(e.text, at, false) }
+        .Move { to, extend, goal } => { e.typing = false; e.caret = unshown(e.text, to, false); e.goal = goal; if !extend { e.anchor = e.caret } }
+        .Cut { from, to } => { if from != to { e.swap(from, to, "") } }
+        .Erase { back, word } => {
+            // Resolve the selection when applying the key, including a queued Ctrl+A.
+            let from = e.from()
+            let to = e.to()
+            if from == to {
+                if back { from = if word { word_left(e.text, from) } else { prev_char(e.text, from) } }
+                else { to = if word { word_right(e.text, to) } else { next_char(e.text, to) } }
+            }
+            if from != to { e.swap(from, to, "") }
+        }
+        .Focus { on } => { if !on { e.marked = ""; e.anchor = e.caret } }
+        .Undo => {
+            if move (try e.undo.pop()) is .Ok(last) {
+                e.redo.push((e.text.clone(), e.caret))
+                e.text = last.0
+                e.caret = last.1
+                e.anchor = e.caret
+                e.typing = false
+                e.rev += 1
+            }
+        }
+        .Redo => {
+            if move (try e.redo.pop()) is .Ok(last) {
+                e.undo.push((e.text.clone(), e.caret))
+                e.text = last.0
+                e.caret = last.1
+                e.anchor = e.caret
+                e.rev += 1
+            }
+        }
+        .All => { e.typing = false; e.goal = -1.0; e.marked = ""; e.anchor = 0; e.caret = e.text.len() }
+        _ => {}
+    }
+    e.rev != rev
+}
+
+pub struct FieldLook { size: f32 = 13.0, w: f32 = 200.0, hint: str = "", lines: u64 = 1, secret: bool = false, face: u8 = REGULAR, color: ui.Color = CLEAR,
+    center: bool = false, bad: Vec<(u64, u64)> = [], names: Vec<(u64, u64)> = [] }
+
+priv fn caret_lit(s: State) -> bool {
+    let since = s.now - s.caret_at
+    since < 530 || since % 1060 < 530 || resting(s)
+}
+
+/// Draws an editor and turns input into edits. Enter, Escape, Tab and Up or
+/// Down at the edge reach the screen as `fieldKey` actions, so each one decides
+/// what they mean. Returns its height.
+priv fn editor(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, o: FieldLook) -> f32 {
+    let l = p.look
+    let e = s.edit_now(id)
+    let color = if o.color.a > 0.0 { o.color } else { l.ink }
+    let shown = if o.secret { let t = ""; for _ in 0..std.text.char_count(e.text) { t.push("•") }; t } else { e.text.clone() }
+    let caret = if o.secret { std.text.char_count(e.text[0..e.caret].clone()) * 3 } else { e.caret }
+    let from = if o.secret { std.text.char_count(e.text[0..e.from()].clone()) * 3 } else { e.from() }
+    let to = if o.secret { std.text.char_count(e.text[0..e.to()].clone()) * 3 } else { e.to() }
+    let spans: Vec<Span> = []
+    let at: u64 = 0
+    for n in o.names {
+        if n.0 < at || n.1 > shown.len() { continue }
+        spans.push(Span { text: shown[at..n.0].clone(), face: o.face, color })
+        spans.push(Span { text: shown[n.0..n.1].clone(), face: MEDIUM, color: l.blue })
+        at = n.1
+    }
+    if !e.marked.is_empty() {
+        let mid = if caret < at { at } else { caret }
+        spans.push(Span { text: shown[at..mid].clone(), face: o.face, color })
+        spans.push(Span { text: e.marked.clone(), face: o.face, color, under: true })
+        at = mid
+    }
+    spans.push(Span { text: shown[at..shown.len()].clone(), face: o.face, color })
+    let wide = if o.lines == 1 { 99999.0 } else { o.w - 2.0 }
+    let block = p.block(mut v, "edit:$id", spans, o.size, wide, 0, true)
+    let rows = if block.rows.len() > o.lines { o.lines } else { block.rows.len() }
+    let h = rows.to_f32() * block.line
+    let (cx, cr) = block.caret(caret + e.marked.len())
+    let active = s.focus == id && s.shape(p.win).focused
+    // Keep the caret in view without a scroll position of its own.
+    let dx = if o.lines == 1 && cx > o.w - 3.0 { cx - o.w + 3.0 } else { 0.0 }
+    let first = if cr >= rows { cr + 1 - rows } else { 0 }
+    let long = o.lines > 4 && !id.starts_with("composer:") && shown.is_empty() && !o.hint.is_empty() && words_w(s, mut v, mut p, o.hint, o.size, o.face) > o.w
+    let clip = v.style(ui.Style { clip_children: !long })
+    let shift = if o.center && block.w < o.w { std.f32.round((o.w - block.w) / 2.0) } else { 0.0 }
+    if v.hover_within(v.scope_id().child("f:$id")) { p.cursor = .Text }
+    v.stack("f:$id", ui.Box { style: clip, ..fixed(o.w, h) }) { mut v =>
+        if !v.is_probe {
+            p.ids.push((id.clone(), v.scope_id()))
+            p.order.push(id.clone())
+        }
+        if shown.is_empty() && e.marked.is_empty() && !o.hint.is_empty() {
+            if long { v.col("hints", ui.Box { h: .Hug }) { mut v => para(s, mut v, mut p, "t", o.hint, o.size, o.face, l.hint, o.w) } }
+            else {
+                v.row("hint", ui.Box { h: .Fill, align: .Center, justify: if o.center { .Center } else { .Start } }) { mut v =>
+                    say(s, mut v, mut p, "t", o.hint, o.size, o.face, l.hint, o.w)
+                }
+            }
+        }
+        v.col("rows", ui.Box { w: .Fixed(o.w), h: .Fixed(h) }) { mut v =>
+            for r in first..min(first + rows, block.rows.len()) {
+                let row = block.rows[r]
+                v.stack_ix(r, fixed(o.w, block.line)) { mut v =>
+                    if from != to && from < row.end + 1 && to > row.at {
+                        let a = if from > row.at { block.caret(from).0 } else { 0.0 }
+                        let b = if to < row.end { block.caret(to).0 } else { row.w + (if to > row.end { 4.0 } else { 0.0 }) }
+                        if b > a { fill(mut v, "sel", max(0.0, a - dx + shift), 0.0, b - a, block.line, ui.Style { bg: .Some(wash(l.blue, 0.3)) }) }
+                    }
+                    let one = Block { rows: [row.clone()], w: row.w, size: block.size, line: block.line }
+                    if dx > 0.0 {
+                        // A field scrolled sideways draws only what fits.
+                        v.row("t", ui.Box { w: .Fixed(o.w), h: .Fixed(block.line), align: .Center }) { mut v =>
+                            for run in row.runs {
+                                let start = run.text.len()
+                                for st in run.stops { if st.1 >= dx { start = st.0 - run.at; break } }
+                                if start < run.text.len() { v.text("r", run.text[start..run.text.len()].clone(), v.style(ink(o.size, run.face, color))) }
+                            }
+                        }
+                    } else {
+                        v.row("t", ui.Box { w: .Fixed(o.w), h: .Fixed(block.line), pad: ui.Insets { left: shift } }) { mut v =>
+                            paint(s, mut v, mut p, "p", one, spans)
+                        }
+                    }
+                    for bad in o.bad {
+                        if bad.0 >= row.at && bad.1 <= row.end {
+                            let a = block.caret(bad.0).0
+                            fill(mut v, "bad${bad.0}", a, block.line - 3.0, block.caret(bad.1).0 - a, 1.5, ui.Style { bg: .Some(hex(0xe94754)), radius: 1.0 })
+                        }
+                    }
+                    if active && r == cr && from == to && caret_lit(s) {
+                        fill(mut v, "caret", min(cx - dx + shift, o.w - 1.5), 1.0, 1.0, block.line - 2.0, ui.Style { bg: .Some(l.ink) })
+                    }
+                }
+            }
+        }
+    }
+    v.on_input() { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => {
+                if button is .Left {
+                    let hit = unshown(e.text, block.hit(ev.x + dx - shift, ev.y + first.to_f32() * block.line), o.secret)
+                    .Send(.Edit { id: id.clone(), op: .Press { at: hit, extend: ev.mods.shift, clicks } })
+                } else if button is .Right { .Send(.At { op: "fieldMenu", a: id.clone(), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, w: 0.0, h: 0.0 }) }
+                else { .Pass }
+            }
+            .Move => {
+                if s.var("pressing") != id { return .Pass }
+                let hit = unshown(e.text, block.hit(ev.x + dx - shift, ev.y + first.to_f32() * block.line), o.secret)
+                if hit != e.caret { .Send(.Edit { id: id.clone(), op: .Drag { at: hit } }) } else { .Pass }
+            }
+            .Up { button: _ } | .Cancel => if s.var("pressing") == id { .Send(set("pressing", "")) } else { .Pass }
+            .Text { text: typed } => .Send(.Edit { id: id.clone(), op: .Insert { text: typed } })
+            .Composing { text: part, caret: _ } => .Send(.Edit { id: id.clone(), op: .Mark { text: part } })
+            .Focus => .Send(.Edit { id: id.clone(), op: .Focus { on: true } })
+            .Blur => .Send(.Edit { id: id.clone(), op: .Focus { on: false } })
+            .Key { key, repeat: _ } => {
+                // Once the arrows have picked an emoji they keep moving between emoji.
+                if id == "pop:query" && s.on("pop:at") && (key is .Left || key is .Right) { return .Send(act("fieldKey", id, key_name(key, ev.mods))) }
+                if key is .Right && e.text.is_empty() && id.starts_with("composer:") { return .Send(act("fieldKey", id, key_name(key, ev.mods))) }
+                if key is .Delete && e.text.is_empty() && id.starts_with("composer:") { return .Send(act("fieldKey", id, key_name(key, ev.mods))) }
+                // Return ends a line in tall fields; the message field sends instead.
+                if key is .Enter && o.lines > 1 && !id.starts_with("composer:") && !ev.mods.cmd && !ev.mods.opt {
+                    return .Send(.Edit { id: id.clone(), op: .Insert { text: "\n" } })
+                }
+                let done = key_op(e, block, key, ev.mods, o.lines > 1)
+                if done is .Some(op) { .Send(.Edit { id: id.clone(), op }) } else {
+                    let name = key_name(key, ev.mods)
+                    if name.is_empty() { .Pass } else { .Send(act("fieldKey", id, name)) }
+                }
+            }
+            _ => .Pass
+        }
+    }
+    h
+}
+priv fn unshown(text: str, at: u64, secret: bool) -> u64 {
+    if !secret { return if at > text.len() { text.len() } else { text.floor_char_boundary(at) } }
+    let i: u64 = 0
+    for _ in 0..at / 3 { if i < text.len() { i += std.text.decode_char(text, i).len } }
+    i
+}
+/// Editing keys every field understands.
+priv fn key_op(e: Edit, block: Block, key: ui.KeyIn, m: ui.Mods, tall: bool) -> Option<EditOp> {
+    let t = e.text
+    let at = e.caret
+    match key {
+        .Left => if m.cmd { hop(m, word_left(t, at)) } else if !m.shift && !e.empty() { hop(m, e.from()) } else { hop(m, prev_char(t, at)) }
+        .Right => if m.cmd { hop(m, word_right(t, at)) } else if !m.shift && !e.empty() { hop(m, e.to()) } else { hop(m, next_char(t, at)) }
+        .Home => hop(m, if m.cmd { 0 } else { line_start(t, at) })
+        .End => hop(m, if m.cmd { t.len() } else { line_end(t, at) })
+        .Up => vertical(e, block, m, true, tall)
+        .Down => vertical(e, block, m, false, tall)
+        .Backspace => .Some(.Erase { back: true, word: m.cmd })
+        .Delete => .Some(.Erase { back: false, word: m.cmd })
+        .Space => if m.cmd || m.ctrl || m.opt { .None } else { .Some(.Insert { text: " " }) }
+        .Char { ch } => {
+            if !m.cmd || m.opt { return .None }
+            if m.shift { return if ch == 'z' || ch == 'Z' { .Some(.Redo) } else { .None } }
+            match ch {
+                'a' | 'A' => .Some(.All)
+                'c' => .Some(.Copy)
+                'x' => .Some(.CutOut)
+                'v' => .Some(.Paste)
+                'z' => .Some(.Undo)
+                'y' => .Some(.Redo)
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+priv fn hop(m: ui.Mods, to: u64) -> Option<EditOp> { .Some(.Move { to, extend: m.shift, goal: -1.0 }) }
+priv fn vertical(e: Edit, block: Block, m: ui.Mods, up: bool, tall: bool) -> Option<EditOp> {
+    if !tall || m.cmd || m.opt { return .None }
+    let (x, r) = block.caret(e.caret)
+    let goal = if e.goal >= 0.0 { e.goal } else { x }
+    if up && r == 0 || !up && r + 1 >= block.rows.len() { return .None }
+    let y = (if up { r.to_f32() - 0.5 } else { r.to_f32() + 1.5 }) * block.line
+    .Some(.Move { to: block.hit(goal, y), extend: m.shift, goal })
+}
+/// A key as preferences spell it: `Ctrl+Shift+E`.
+priv fn key_name(key: ui.KeyIn, m: ui.Mods) -> str {
+    let out = ""
+    if m.cmd { out.push("Ctrl+") }
+    if m.opt { out.push("Alt+") }
+    if m.ctrl { out.push("Meta+") }
+    if m.shift { out.push("Shift+") }
+    out.push(match key {
+        .Tab => "Tab", .Enter => "Return", .Escape => "Esc", .Backspace => "Backspace", .Space => "Space", .Insert => "Ins", .Delete => "Del"
+        .Home => "Home", .End => "End", .PageUp => "PgUp", .PageDown => "PgDown", .Left => "Left", .Right => "Right", .Up => "Up", .Down => "Down"
+        .F { n } => "F$n", .Char { ch } => upper(char_text(ch)), .Hotkey { id: _ } => return ""
+    })
+    out
+}

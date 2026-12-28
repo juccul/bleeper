@@ -1,0 +1,265 @@
+namespace bleeper
+
+/// A list the engine keeps: ids in order and one JSON object per id.
+pub struct Table { order: Vec<str> = [], order_rev: u64 = 0, rows: Map<str, J> = Map.new() }
+pub fn Table.row(t: Table, id: str) -> Option<view J> from { t } { t.rows.get_view(id) }
+pub fn Table.len(t: Table) -> u64 { t.order.len() }
+
+/// An uploaded picture. More than one frame makes it animated, swapping into one GPU texture.
+pub struct Pic {
+    id: ui.ImageId = ui.ImageId.none()
+    frames: Vec<u8> = []
+    frame_count: u64 = 0
+    shown_ix: u64 = 0
+    pw: u64 = 0
+    ph: u64 = 0
+    delays: Vec<i64> = []
+    w: f32 = 0.0
+    h: f32 = 0.0
+    used: u64 = 0
+    pending: i64 = 0
+    bad: bool = false
+    total: i64 = 0
+}
+
+@derive(Copy)
+pub struct Shape { w: f32 = 0.0, h: f32 = 0.0, scale: f32 = 1.0, focused: bool = false }
+pub struct Answer { value: J = J {}, tide: u64 = 0, at: i64 = 0, rev: u64 = 0, wait: bool = false }
+/// A chat or thread in its own window.
+pub struct Out { n: u64, room: str, root: str = "", feed: str = "", space: str = "", name: str = "" }
+pub fn State.shape(s: State, win: str) -> Shape { s.wins.lookup(win) ?? Shape { w: s.w, h: s.h, scale: s.scale, focused: false } }
+
+/// A chat under a held button, and where the pointer has carried it.
+pub struct Press { id: str = "", x: f32 = 0.0, y: f32 = 0.0, px: f32 = 0.0, py: f32 = 0.0, at: i64 = 0, moved: bool = false, movable: bool = false }
+
+pub struct State {
+    link: Link = Link {}
+    app: App = App {}
+    props: Map<str, J> = Map.new()
+    /// What a missing value reads as.
+    none: J = J {}
+    tables: Map<str, Table> = Map.new()
+    files: Map<str, str> = Map.new()
+    pics: Map<str, Pic> = Map.new()
+    /// Screen state that only the interface knows: open pages, choices, drafts.
+    vars: Map<str, str> = Map.new()
+    edits: Map<str, Edit> = Map.new()
+    talks: Map<str, Draft> = Map.new()
+    /// Message markup the engine has read.
+    rich: Map<str, J> = Map.new()
+    /// Where named parts were laid out last frame.
+    rects: Map<str, ui.Rect> = Map.new()
+    lists: Map<str, Roll> = Map.new()
+    menus: Vec<Menu> = []
+    dialogs: Vec<Dialog> = []
+    toast: str = ""
+    toast_bad: bool = false
+    toast_until: i64 = 0
+    focus: str = ""
+    /// Keys typed after choosing a room but before its draft reaches the window.
+    draft_keys: Vec<EditOp> = []
+    chosen: Vec<str> = []
+    last_chosen: str = ""
+    recent: Vec<str> = []
+    ids: Map<str, ui.Id> = Map.new()
+    frame: u64 = 0
+    /// When something was last typed, pressed or moved.
+    active: i64 = 0
+    /// Freed memory went back to the system since.
+    slim: bool = false
+    /// When unused program code last did.
+    leaned: i64 = 0
+    now: i64 = 0
+    off: i64 = 0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    scale: f32 = 1.0
+    focused: bool = true
+    /// Something happened since the last turn.
+    touched: bool = true
+    system_dark: bool = false
+    quit: bool = false
+    jobs: Vec<Job> = []
+    uploads: Vec<J> = []
+    trim_pics: bool = false
+    raise: bool = false
+    /// Another chat was chosen in this turn.
+    chose: bool = false
+    zone_at: i64 = 0
+    zones: Zones = Zones {}
+    /// Each window's size and focus, by its prefix. The main window's is empty.
+    wins: Map<str, Shape> = Map.new()
+    /// The window in use: menus, dialogs and notices open there.
+    here: str = ""
+    menu_win: str = ""
+    pop_win: str = ""
+    /// Request numbers for answers that arrive later.
+    serial: i64 = 0
+    toast_win: str = ""
+    /// Engine answers screens draw from, renewed after the engine changes.
+    answers: Map<str, Answer> = Map.new()
+    tide: u64 = 1
+    later: bool = false
+    /// Requests on their way: what each answer is for.
+    asked: Map<str, Want> = Map.new()
+    /// Lists on the move, and how often they were stopped.
+    /// The chat the pointer was last on.
+    hot: str = ""
+    glides: Map<str, Glide> = Map.new()
+    cuts: u64 = 0
+    outs: Vec<Out> = []
+    game: Game = Game {}
+    album: Album = Album {}
+    /// When confetti was last thrown, and in which window.
+    party: i64 = 0
+    party_win: str = ""
+    order: Vec<str> = []
+    closing: Vec<str> = []
+    focusing: bool = false
+    id_wins: Map<str, Win> = Map.new()
+    cursor: ui.PointerCursor = .Default
+    hinting: bool = false
+    moving: bool = false
+    want_focus: str = ""
+    press: Press = Press {}
+    /// The text this program last put on the clipboard.
+    copied: str = ""
+    /// Frames the wanted part has been missing for, and when a part last got the keys.
+    want_miss: i64 = 0
+    focus_at: i64 = 0
+    /// Begin the visible part of the blink cycle on a focus or editing event.
+    caret_at: i64 = 0
+    shown: bool = true
+    big: bool = false
+    wait_till: i64 = 0
+    zoomed: i64 = 100
+    hits: Vec<(bool, Msg)> = []
+    hits_for: str = ""
+    grid: Vec<GridRow> = []
+    grid_key: str = ""
+    film: Film = Film {}
+    /// The window and layer keys go to, and the field each layer last had them in.
+    seat: str = ""
+    at_win: str = ""
+    back: Map<str, str> = Map.new()
+    /// Last non-empty panel page and target width per window, kept briefly so closing panels glide out cleanly.
+    panel_last: Map<str, (str, f32)> = Map.new()
+    /// The words of the interface language.
+    tongue: lean.Tongue = lean.Tongue {}
+}
+pub fn State.prop(s: State, key: str) -> view J from { s } { match s.props.get_view(key) { .Some(j) => j, .None => s.none } }
+pub fn State.pref(s: State) -> view J from { s } { s.prop("chat.prefs") }
+pub fn State.chat(s: State) -> view J from { s } { s.prop("chat.active") }
+pub fn State.var(s: State, key: str) -> str { s.vars.lookup(key) ?? "" }
+/// The number a variable holds.
+pub fn State.num(s: State, key: str, otherwise: i64 = 0) -> i64 { number(s.var(key), otherwise) }
+/// The JSON a variable holds.
+pub fn State.json(s: State, key: str) -> J { J { raw: s.var(key) } }
+pub fn State.on(s: State, key: str) -> bool { !s.var(key).is_empty() }
+/// The open side panel, its data, and the chat it belongs to, in one window.
+pub fn State.panel(s: State, win: str) -> str { s.var("${win}panel") }
+pub fn State.panel_data(s: State, win: str) -> J { let t = s.var("${win}panelData"); json(if t.is_empty() { "{}" } else { t }) }
+/// The window whose chat an action means: this one if it shows a chat, or the main one.
+pub fn State.desk(s: State) -> str { if s.here.starts_with("w") { s.here.clone() } else { "" } }
+pub fn State.edit(s: State, key: str) -> str { match s.edits.get_view(key) { .Some(e) => e.text.clone(), .None => "" } }
+/// Rendering and input hit testing only need the current value, never the undo stack.
+pub fn State.edit_now(s: State, key: str) -> Edit {
+    let .Some(e) = s.edits.get_view(key) else { return Edit {} }
+    Edit { text: e.text.clone(), anchor: e.anchor, caret: e.caret, marked: e.marked.clone(), goal: e.goal, rev: e.rev }
+}
+pub fn State.clock(s: State) -> Clock { Clock { now: s.now, off: s.off, full: s.pref().s("clock") == "24-hour", zones: s.zones, lang: lang_ix(s.tongue.name) } }
+pub fn State.set(mut s: State, key: str, value: str) {
+    if value.is_empty() { let _ = s.vars.remove(key) } else { s.vars.insert(key.clone(), value.clone()) }
+}
+
+/// Work that needs the window itself, done between frames.
+pub enum Job {
+    Copy { text: str }
+    Cut { id: str, text: str, rev: u64, from: u64, to: u64 }
+    Paste { id: str }
+    Cursor { text: bool }
+}
+
+/// A menu entry. Sub-menus are entries with children.
+pub struct Entry { text: str = "", glyph: str = "", key: str = "", danger: bool = false, check: u8 = 0, kind: u8 = 0, children: Vec<Entry> = [],
+    msg: Msg = .Tick }
+pub struct Menu { x: f32, y: f32, w: f32, entries: Vec<Entry>, on: i64 = -1, above: f32 = 0.0 }
+priv fn item(text: str, msg: Msg, key: str = "", glyph: str = "", danger: bool = false) -> Entry {
+    Entry { text: text.clone(), msg: msg.clone(), key: key.clone(), glyph: glyph.clone(), danger }
+}
+priv fn option(text: str, on: bool, msg: Msg) -> Entry { Entry { text: text.clone(), msg: msg.clone(), check: if on { 2 } else { 1 } } }
+priv fn heading(text: str) -> Entry { Entry { text: text.clone(), kind: 2 } }
+priv fn line() -> Entry { Entry { kind: 1 } }
+priv fn sub(text: str, move children: Vec<Entry>, glyph: str = "") -> Entry { Entry { text: text.clone(), glyph: glyph.clone(), children: move children } }
+
+pub struct Dialog { kind: str, data: J = J {}, title: str = "", text: str = "", win: str = "", button: str = "", option: str = "", danger: bool = false,
+    msg: Msg = .Tick }
+
+/// A scrolled list of rows with their own heights. The row at the top stays
+/// put while others change, and a list resting at its end follows it.
+pub struct Roll {
+    list: ui.VList
+    ids: Vec<str> = []
+    order_rev: Option<u64> = .None
+    heights: Map<str, f32> = Map.new()
+    view: f32 = 0.0
+    guess: f32 = 60.0
+    stick: bool = false
+    follow: bool = false
+}
+priv fn roll(guess: f32, stick: bool) -> Roll { Roll { list: ui.VList.from(0, 0, [], [], 100.0, 200.0), guess, stick, follow: stick } }
+pub fn Roll.tall(r: Roll, id: str) -> f32 { r.heights.lookup(id) ?? r.guess }
+pub fn Roll.total(r: Roll) -> f32 { ui.engine.points(r.list.rows.total()) }
+pub fn Roll.offset(r: Roll) -> f32 { ui.engine.points(r.list.offset()) }
+pub fn Roll.most(r: Roll) -> f32 { let m = r.total() - r.view; if m > 0.0 { m } else { 0.0 } }
+pub fn Roll.at_end(r: Roll) -> bool { r.offset() >= r.most() - 24.0 }
+pub fn Roll.viewport(mut r: Roll, view: f32) {
+    if r.view == view { return }
+    r.view = view
+    r.list.view = ui.engine.height_units(view)
+    if r.follow { r.end() } else { let at = r.list.offset(); let _ = r.list.scroll_to(at) }
+}
+pub fn Roll.sync(mut r: Roll, ids: Vec<str>, view: f32) {
+    if r.ids == ids { r.viewport(view); return }
+    let anchor = if r.ids.is_empty() { "" } else { r.ids[min(r.list.anchor.row, r.ids.len() - 1)].clone() }
+    let within = r.list.anchor.within
+    r.ids = ids.clone()
+    r.view = view
+    let tall: Vec<i64> = [ui.engine.units(r.tall(id)) for id in ids]
+    let heads: Vec<bool> = [false for _ in ids]
+    r.list = ui.VList.from(ids.len() + 1, 0, tall, heads, view, 200.0)
+    if r.follow { r.end(); return }
+    let top: i64 = 0
+    for id in ids { if id == anchor { r.list.scroll_to(top + within); return }; top += ui.engine.units(r.tall(id)) }
+}
+pub fn Roll.end(mut r: Roll) { let end = r.list.rows.total(); r.list.scroll_to(end); if r.stick { r.follow = true } }
+pub fn Roll.scroll(mut r: Roll, dy: f32) { r.list.scroll_by(dy); if r.stick { r.follow = if dy < 0.0 { r.offset() >= r.most() - 2.0 } else { r.at_end() } } }
+/// Takes a row's drawn height. True when that moves anything.
+pub fn Roll.measured(mut r: Roll, i: u64, id: str, h: f32) -> bool {
+    if i >= r.ids.len() || r.ids[i] != id || r.tall(id) == h { return false }
+    r.heights.insert(id.clone(), h)
+    r.list.resize(i, h)
+    if r.follow { r.end() }
+    true
+}
+pub fn Roll.show(mut r: Roll, id: str, middle: bool = false) {
+    let top: f32 = 0.0
+    for i in r.ids {
+        let h = r.tall(i)
+        if i == id {
+            let off = r.offset()
+            if middle { r.list.scroll_to(ui.engine.units(top - (r.view - h) / 2.0)); r.follow = false }
+            else if top < off { let _ = r.list.scroll_to(ui.engine.units(top)) }
+            else if top + h > off + r.view { let _ = r.list.scroll_to(ui.engine.units(top + h - r.view)) }
+            return
+        }
+        top += h
+    }
+}
+/// The row nearest the middle of the view.
+pub fn Roll.middle(r: Roll) -> str {
+    let y = r.offset() + r.view / 2.0
+    let top: f32 = 0.0
+    for id in r.ids { top += r.tall(id); if top >= y && id != "top" { return id.clone() } }
+    ""
+}

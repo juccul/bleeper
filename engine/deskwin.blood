@@ -1,0 +1,86 @@
+namespace engine
+
+// The desktop on Windows, which win/desk.c speaks to. Lines go both ways over
+// one socket in place of the message bus; \x1f parts their fields.
+
+pub fn Eng.tell(mut e: Eng, fields: Vec<str>) needs { All } {
+    if e.bus.live() { e.bus.pipe.line(std.text.join([f.replace("\r", "").replace("\n", "\u{1e}") for f in fields], "\u{1f}")) }
+}
+pub fn Eng.win_open(mut e: Eng) needs { All } {
+    let fd = Sys.desk_open()
+    if fd < 0 { return }
+    e.bus = Bus { pipe: Pipe { fd }, greeted: true }
+    e.desk.watcher = true
+    e.desk.watcher_known = true
+    e.desk.stale = true
+    if e.on("globalShortcuts") { e.bind_shortcuts(true) }
+}
+pub fn Eng.win_refresh(mut e: Eng) needs { All } {
+    let custom = e.prefs.s("appIcon")
+    let icon = if !custom.is_empty() && file_info(custom).regular { custom } else { "" }
+    let unread = e.s.totals.i("inbox")
+    let tip = if unread > 0 { e.t("Bleeper · $unread unread") } else { "Bleeper" }
+    let on = e.on("tray")
+    if !on && !e.desk.shown.is_empty() { e.desk.shown = ""; e.tell(["tray", "0", "", "", "", ""]) }
+    if on && (e.desk.shown.is_empty() || icon != e.desk.icon || tip != e.desk.tip) {
+        if e.desk.shown.is_empty() { e.desk.shown = "pending:" }
+        e.desk.icon = icon.clone()
+        e.desk.tip = tip.clone()
+        e.tell(["tray", "1", tip, icon, e.t("Show Bleeper"), e.t("Quit")])
+    }
+    let kind = e.prefs.s("badge")
+    let badge = if kind == "None" { 0 } else if kind == "Unread Messages" { unread } else { e.s.totals.i("unreadChats") }
+    if badge != e.desk.badge { e.desk.badge = badge; e.tell(["badge", "$badge"]) }
+}
+/// Shows a notification under a number of its own; clicks come back with it.
+pub fn Eng.win_note(mut e: Eng, channel: str, event: str, heading: str, body: str, actions: Vec<str>, silent: bool) needs { All } {
+    let key = "${e.next()}"
+    for k in e.desk.notes.keys() { if !channel.is_empty() && (e.desk.notes.get_cloned(k) ?? "") == channel { key = k.clone() } }
+    let buttons = ""
+    let i: u64 = 2
+    while i + 1 < actions.len() {
+        buttons.push("<action content=\"${escape_html(actions[i + 1])}\" arguments=\"${actions[i]}\"/>")
+        i += 2
+    }
+    let xml = "<toast launch=\"default\"><visual><binding template=\"ToastGeneric\"><text>${escape_html(heading)}</text><text>${escape_html(body)}</text></binding></visual>${if buttons.is_empty() { "" } else { "<actions>$buttons</actions>" }}<audio ${if silent { "silent=\"true\"" } else { "src=\"ms-winsoundevent:Notification.IM\"" }}/></toast>"
+    e.desk.notes.insert(key.clone(), channel.clone())
+    if event.is_empty() { let _ = e.desk.note_events.remove(key) } else { e.desk.note_events.insert(key.clone(), event.clone()) }
+    e.desk.texts.insert(key.clone(), "$heading · $body")
+    e.tell(["note", key, xml])
+}
+pub fn Eng.win_work(mut e: Eng) needs { All } {
+    e.bus.pipe.fill()
+    for l in e.bus.pipe.lines() {
+        let f = utf8(l.view_of()).replace("\u{1e}", "\n").split("\u{1f}")
+        let n = f.len()
+        match f[0] {
+            "scheme" => if n > 1 { e.set_scheme(f[1] == "1") }
+            "tray" => if n > 1 && !e.desk.shown.is_empty() { e.desk.shown = f[1].clone() }
+            "menu" => if n > 1 { if f[1] == "quit" { e.alive = false } else { e.show() } }
+            "note" => if n > 2 { e.note_action(f[1], f[2]) }
+            "closed" => if n > 1 { e.desk.notes.remove(f[1]); e.desk.texts.remove(f[1]); let _ = e.desk.note_events.remove(f[1]) }
+            // Without the system's notifications the message is shown inside the app.
+            "unshown" => if n > 1 { e.desk.notes.remove(f[1]); if e.desk.texts.remove(f[1]) is .Some(t) { e.notice(t) } }
+            "files" => if n > 1 { e.files_chosen(f[1], [f[k].clone() for k in 2..n]) }
+            "hotkey" => if n > 1 { e.show(); e.chat("globalShortcut", [txt(f[1])]) }
+            "nohotkeys" => if e.on("globalShortcuts") {
+                e.preference("globalShortcuts", yes(false))
+                e.notice("Another app already uses the global shortcuts.")
+            }
+            "place" => if n > 2 { e.located(parse(f[1]).float(), parse(f[2]).float(), "") } else {
+                e.located(0.0, 0.0, if n > 1 { "Location access was denied." } else { UNKNOWN_PLACE })
+            }
+            _ => {}
+        }
+    }
+    if e.bus.pipe.ended { e.bus.pipe.shut() }
+}
+
+/// Fonts that come with Windows, for the scripts Inter does not have.
+pub fn win_fonts(sample: str) -> str {
+    match sample {
+        "540" | "10d0" | "2801" => "Segoe UI", "5d0" | "627" => "Segoe UI", "e01" | "e81" => "Leelawadee UI", "1780" => "Leelawadee UI"
+        "1000" => "Myanmar Text", "1200" => "Ebrima", "ac00" => "Malgun Gothic", "4e00" => "Microsoft YaHei UI", "2713" => "Segoe UI Symbol"
+        "1d400" => "Cambria Math", _ => "Nirmala UI"
+    }
+}

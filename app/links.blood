@@ -1,0 +1,73 @@
+namespace bleeper
+
+// Links may select a destination or prepare a draft. Sending, account changes,
+// file selection and room membership always go through normal app controls.
+@derive(std.Json)
+priv struct Destination {
+    action: str
+    network: str = ""
+    account: str = ""
+    room: str = ""
+    event: str = ""
+    recipient: str = ""
+    text: str = ""
+}
+
+priv fn part(value: str) -> str {
+    let output = ""
+    let decoded = try std.url.decode_component(value, mut output)
+    let .Ok(_) = decoded else { return "" }
+    if output.contains("\0") { return "" }
+    output
+}
+
+priv fn matrix_destination(path: str) -> Option<Destination> {
+    let raw = std.text.strip_prefix(path, "/") ?? path.clone()
+    let parts = raw.split("?")[0].split("/")
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let id = part(parts[0])
+    if !id.contains(":") { return .None }
+    if id.starts_with("@") {
+        return .Some(Destination { action: "compose", network: "beeper", recipient: id })
+    }
+    if !id.starts_with("!") && !id.starts_with("#") { return .None }
+    let event = if parts.len() == 2 { part(parts[1]) } else { "" }
+    .Some(Destination { action: "join", room: id, event: event })
+}
+
+priv fn destination(raw: str) -> Option<Destination> {
+    if raw.is_empty() || raw.len() > 16384 || raw.contains("\n") || raw.contains("\r") { return .None }
+    let .Ok(link) = try std.url.parse(raw) else { return .None }
+    if !link.userinfo.is_empty() || !link.port.is_none() { return .None }
+    if link.scheme == "https" && link.host == "matrix.to" && link.path == "/" {
+        let .Some(fragment) = link.fragment else { return .None }
+        return matrix_destination(fragment)
+    }
+    if link.scheme != "bleeper" && link.scheme != "beeper" { return .None }
+    let action = link.host
+    let path = std.text.strip_prefix(link.path, "/") ?? ""
+    let parts = path.split("/")
+    let query = if link.query is .Some(params) { params.clone() } else { "" }
+    let text = std.url.query_param(query, "text") ?? ""
+    let account = std.url.query_param(query, "accountID") ?? ""
+    match action {
+        "select-thread" | "highlight-message" => {
+            if parts.len() < 2 || parts.len() > 3 { return .None }
+            let room = part(parts[1])
+            if room.is_empty() { return .None }
+            let event = if parts.len() == 3 { part(parts[2]) } else { "" }
+            .Some(Destination { action: "open", network: part(parts[0]), account: account, room: room, event: event, text: text })
+        }
+        "compose" => {
+            if parts.len() > 3 { return .None }
+            let network = if parts.is_empty() { "" } else { part(parts[0]) }
+            let recipient = if parts.len() == 3 { part(parts[2]) } else { "" }
+            .Some(Destination { action: "compose", network: network, account: account, recipient: recipient, text: text })
+        }
+        "join-matrix-room" => { matrix_destination(path) }
+        "subscriptions" | "connect" | "settings" | "focus" | "fill-textarea" | "refresh-user" | "search" => {
+            .Some(Destination { action: action.clone(), text: text })
+        }
+        _ => { .None }
+    }
+}

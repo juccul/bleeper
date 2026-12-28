@@ -1,0 +1,11 @@
+/// The private browser window for networks that sign in on a website. A
+/// program of its own, so that nothing else ever loads a browser.
+Package {
+    name: "signin"
+    version: "0.4.0"
+    entry: "signin.main"
+    ffi: Ffi { symbols: ["gtk_*", "gdk_*", "webkit_*", "soup_*", "g_*", "bleeper_*", "strlen", "memcpy", "poll", "bls_*"],
+        linux: Link { libs: ["webkit2gtk-4.1", "gtk-3", "gdk-3", "gio-2.0", "gobject-2.0", "glib-2.0", "soup-3.0"] },
+        windows: Link { c_sources: ["win/window.c"], c_flags: ["-std=c23", "-DUNICODE", "-DCOBJMACROS", "-DCINTERFACE", "-D_CRT_SECURE_NO_WARNINGS"],
+            libs: ["glib-2.0", "WebView2LoaderStatic", "user32", "gdi32", "shell32", "ole32", "advapi32", "dwmapi", "comctl32", "shlwapi", "version"] } }
+}

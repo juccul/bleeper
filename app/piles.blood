@@ -1,0 +1,174 @@
+namespace bleeper
+
+// Photos and videos sent in a row, shown as one arrangement of tiles.
+// The engine marks the newest of them with `pile`, the ids from the oldest on.
+
+priv struct Tile { x: f32, y: f32, w: f32, h: f32, tilt: f32 = 0.0 }
+priv const PILE_GAP: f32 = 6.0
+/// Four and more fill a square of four. Two or three lie fanned out, each with its own shape.
+priv fn pile_tiles(shapes: Vec<(f32, f32)>, most: f32) -> (Vec<Tile>, f32, f32) {
+    let w = min(280.0, most)
+    let n = min(4, shapes.len())
+    let out: Vec<Tile> = []
+    if n > 3 {
+        let side = std.f32.floor((w - PILE_GAP) / 2.0)
+        for i in 0..n { out.push(Tile { x: (i % 2).to_f32() * (side + PILE_GAP), y: (i / 2).to_f32() * (side + PILE_GAP), w: side, h: side }) }
+        return (move out, w, side * 2.0 + PILE_GAP)
+    }
+    let two = n == 2
+    let tall = w * 0.86
+    let side = min(w * (if two { 0.68 } else { 0.51 }), tall * 0.86)
+    let top: f32 = 100000.0
+    let low: f32 = 0.0 - top
+    for i in 0..n {
+        let (sw, sh) = shapes[i]
+        let h = if sw <= 0.0 || sh <= 0.0 { side } else if sw > sh * 1.1 { side * 10.0 / 11.0 } else if sh > sw * 1.1 { side * 1.1 } else { side }
+        let off = i.to_f32() - (n.to_f32() - 1.0) / 2.0
+        let turn = off * (if two { 0.14 } else { 0.1 })
+        let cx = w / 2.0 + off * w * (if two { 0.22 } else { 0.19 })
+        let cy = tall * (if two { 0.5 + off * 0.08 } else { 0.5 + std.f32.abs(off) * 0.04 })
+        let reach = (std.f32.abs(side * std.f32.sin(turn)) + std.f32.abs(h * std.f32.cos(turn))) / 2.0
+        top = min(top, cy - reach)
+        low = max(low, cy + reach)
+        out.push(Tile { x: cx - side / 2.0, y: cy - h / 2.0, w: side, h, tilt: turn * 180.0 / 3.14159265 })
+    }
+    for i in 0..n { out[i].y -= top }
+    (move out, w, std.f32.ceil(low - top))
+}
+priv fn pile_of(s: State, k: str, m: J) -> Vec<J> {
+    let out: Vec<J> = []
+    for id in m.strs("pile") { let one = message_of(s, k, id); if one.has("id") { out.push(one.to_owned()) } }
+    out
+}
+priv fn pile_size(s: State, k: str, m: J, most: f32) -> (f32, f32) {
+    let (_, w, h) = pile_tiles([(x.f("width").to_f32(), x.f("height").to_f32()) for x in pile_of(s, k, m)], most)
+    (w, h)
+}
+priv fn pile_view(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, most: f32, c: Draft) {
+    let list = pile_of(s, k, m)
+    let (tiles, _, _) = pile_tiles([(x.f("width").to_f32(), x.f("height").to_f32()) for x in list], most)
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        let hidden = if i + 1 == tiles.len() { list.len() - tiles.len() } else { 0 }
+        let turned = if t.tilt != 0.0 { v.style(ui.Style { rotation: t.tilt }) } else { ui.StyleId.none() }
+        v.stack_ix(i, ui.Box { w: .Fixed(t.x + t.w), h: .Fixed(t.y + t.h), pad: ui.Insets { left: t.x, top: t.y } }) { mut v =>
+            v.stack("t", ui.Box { style: turned, ..fixed(t.w, t.h) }) { mut v => pile_tile(s, mut v, mut p, k, list[i], t.w, t.h, hidden, c) }
+        }
+    }
+}
+priv fn pile_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, w: f32, h: f32, hidden: u64, c: Draft) {
+    let l = p.look
+    let id = m.s("id")
+    let src = m.s("src")
+    let video = m.s("kind") == "video"
+    let on = c.selection.contains(id) || c.highlight == id
+    let failed = s.on("failed:$src")
+    let file = media_file(s, mut p, m, true, s.pref().b("autoMedia") && !failed)
+    let shown = false
+    let base = v.style(ui.Style { radius: 14.0, bg: .Some(if video { hex(0) } else { l.soft }), border_w: 0.5, border: .Some(l.outline), clip_children: true })
+    v.stack("p", ui.Box { style: base, ..fixed(w, h) }) { mut v =>
+        if !file.is_empty() {
+            let nw = px(s, w)
+            let nh = px(s, h)
+            if picture(s, mut p, "g|$nw|$nh|$file", "\"file\":${q(file)},\"w\":$nw,\"h\":$nh,\"cover\":true,\"radius\":${px(s, 14.0)}") is .Some(im) {
+                shot(mut v, p, "i", ui.Size { w, h }, im.0, 14.0)
+                shown = true
+            }
+        }
+        if !shown && !video {
+            let waiting = s.pref().b("autoMedia") && !failed
+            place(mut v, "get", (w - 40.0) / 2.0, (h - 40.0) / 2.0, 40.0, 40.0) { mut v =>
+                v.col("b", ui.Box { style: v.style(ui.Style { radius: 20.0, bg: .Some(l.bubble) }), ..centred(40.0, 40.0) }) { mut v =>
+                    glyph(mut v, "g", if waiting { "clock" } else if failed { "refresh-cw" } else { "download" }, 20.0, l.blue)
+                }
+            }
+        }
+        if video {
+            place(mut v, "go", (w - 32.0) / 2.0, (h - 32.0) / 2.0, 32.0, 32.0) { mut v => glyph(mut v, "g", "play", 32.0, WHITE) }
+            if m.i("duration") > 0 { tag(s, mut v, mut p, "len", duration(m.i("duration")), 6.0, h - 24.0, false, w) }
+        }
+        if hidden > 0 { tag(s, mut v, mut p, "more", "+$hidden", 8.0, h - 32.0, true, w) }
+        if on {
+            v.rect("on", ui.Box { style: v.style(ui.Style { radius: 14.0, border_w: 2.0, border: .Some(l.blue), bg: .Some(wash(l.blue, 0.1)) }),
+                ..fixed(w, h) })
+        }
+    }
+    let at = "${m.s("room")} $id"
+    let run = if c.choosing { act("msg", "$k toggle $id") } else if failed && !video { act("refetch", at, src) } else { act("gallery", at, k) }
+    let roll = p.roll.clone()
+    let key = k.clone()
+    v.on_input() { move e => match e.kind {
+        .Down { button, .. } => if button is .Right {
+            .Send(at_pointer("msgMenu", "$key $id", e))
+        } else if button is .Left {
+            .Send(if e.mods.cmd { act("msg", "$key toggle $id") } else { run.clone() })
+        } else {
+            .Pass
+        }
+        _ => rolled(roll, e.kind)
+    } }
+}
+/// A dark label on a picture: a length on the left, or how many more on the right.
+priv fn tag(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, x: f32, y: f32, right: bool, w: f32) {
+    let size: f32 = if right { 13.0 } else { 11.0 }
+    let h: f32 = if right { 24.0 } else { 18.0 }
+    let tw = std.f32.ceil(span_of(mut v, p, text, size, SEMIBOLD)) + (if right { 18.0 } else { 10.0 })
+    place(mut v, key, if right { w - tw - x } else { x }, y, tw, h) { mut v =>
+        v.row("b", ui.Box { style: v.style(ui.Style { radius: h / 2.0, bg: .Some(hex(0, 0.55)) }), ..centred(tw, h) }) { mut v =>
+            say(s, mut v, mut p, "t", text, size, SEMIBOLD, WHITE)
+        }
+    }
+}
+/// The photos a message was sent among, or none.
+priv fn pile_around(s: State, k: str, id: str) -> Vec<J> {
+    let m = message_of(s, k, id)
+    if !m.b("piled") { return pile_of(s, k, m) }
+    for other in table_ids(s, talk_of(s, k).feed) {
+        let one = message_of(s, k, other)
+        if one.has("pile") && one.strs("pile").contains(id) { return pile_of(s, k, one) }
+    }
+    []
+}
+/// What can be done with all of them at once.
+priv fn pile_entries(s: State, k: str, id: str) -> Vec<Entry> {
+    let list = pile_around(s, k, id)
+    if list.len() < 2 { return [] }
+    let r = room_in(s, k)
+    let out: Vec<Entry> = []
+    let marks: Vec<J> = []
+    let theirs = false
+    for m in list {
+        for e in m.list("reactions") { for name in e.strs("names") { marks.push(json("{\"name\":${q(name)},\"hint\":${q(e.s("emoji"))}}")) } }
+        if !m.b("mine") || !available(s, r, m, "delete") { theirs = true }
+    }
+    if !marks.is_empty() { out.push(item("Reactions", act("dialog", "emoji", "{\"items\":${raw_list(marks)}}"))) }
+    out.push(item("Download All", act("pile", "$k save $id")))
+    out.push(item("Forward All…", act("pile", "$k forward $id")))
+    out.push(line())
+    out.push(item("Remove All for Me…", act("pile", "$k remove $id"), "", "", true))
+    if !theirs { out.push(item("Delete All…", act("pile", "$k delete $id"), "", "", true)) }
+    out
+}
+priv fn pile_act(mut s: State, op: str, a: str) -> bool needs { Wire } {
+    if op != "pile" { return false }
+    let (k, rest) = split_two(a)
+    let (what, id) = split_two(rest)
+    let list = pile_around(s, k, id)
+    if list.is_empty() { return true }
+    match what {
+        "save" => for m in list { save_media(mut s, m.s("room"), m.s("id")) }
+        "forward" => show_dialog(mut s, "forward", "{\"messages\":${raw_list(list)}}")
+        "remove" => { remove_for_me(mut s, k, list) }
+        "delete" => delete_messages(mut s, k, list)
+        _ => {}
+    }
+    true
+}
+
+test "photos sent together fill a square or lie fanned out" {
+    let (four, w, h) = pile_tiles([(100.0, 100.0) for _ in 0..7], 500.0)
+    assert four.len() == 4 && w == 280.0 && h == 280.0 && four[3].x == 143.0 && four[3].y == 143.0
+    let (three, _, tall) = pile_tiles([(400.0, 300.0), (300.0, 400.0), (0.0, 0.0)], 280.0)
+    assert three.len() == 3 && three[0].tilt < 0.0 && three[1].tilt == 0.0 && three[2].tilt > 0.0
+    assert three[1].h > three[1].w && three[0].h < three[0].w && three[1].y >= -0.01 && three[1].y + three[1].h <= tall + 1.0
+}

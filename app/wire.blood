@@ -1,0 +1,232 @@
+namespace bleeper
+
+// Where fields, keys and engine signals reach the screens they belong to.
+
+priv fn form_of(id: str) -> str { match spot(id, ":") { .Some(i) => id[0..i].clone(), .None => "" } }
+/// A key in a form's field that editing did not use.
+priv fn form_key(mut s: State, id: str, name: str) -> bool needs { Wire } {
+    let form = form_of(id)
+    if name == "Tab" || name == "Shift+Tab" {
+        let all: Vec<str> = [e.clone() for e in s.order if form_of(e) == form]
+        let at: i64 = -1
+        for i in 0..all.len() { if all[i] == id { at = i.to_i64() } }
+        if at >= 0 { s.want_focus = all[floor_mod(at + (if name == "Tab" { 1 } else { -1 }), all.len().to_i64()).to_u64()].clone() }
+        return true
+    }
+    if form == "in" {
+        if name == "Return" && id == "in:id" && s.app.view.page == "register" { s.want_focus = "in:pw"; return true }
+        sign_act(mut s, "signKey", name)
+        return true
+    }
+    if form == "key" { if name == "Return" { sign_act(mut s, "verifyKey", ""); return true }; return false }
+    if form == "new" { return new_key(mut s, id, name) }
+    if form == "find" { return find_key(mut s, name) }
+    if form == "pop" { return picker_key(mut s, name) }
+    if form == "merge" {
+        if name == "Ctrl+Return" { merge_next(mut s); return true }
+        if name == "Return" && id == "merge:name" { merge_next(mut s); return true }
+        if id != "merge:search" || !among(name, "Up Down Return") { return false }
+        let list = s.link.chat("mergeCandidates", "${q(s.var("merge:owner"))},${q(s.edit("merge:search"))},${or(s.var("merge:chosen"), "[]")}").items()
+        let n = list.len().to_i64()
+        let at = s.num("merge:at", -1)
+        if name != "Return" {
+            if n > 0 {
+                at = if at < 0 { if name == "Down" { 0 } else { n - 1 } } else { floor_mod(at + (if name == "Down" { 1 } else { -1 }), n) }
+                s.set("merge:at", "$at")
+                reveal(mut s, "merge", at)
+            }
+            return true
+        }
+        if at >= 0 && at < n {
+            merge_flip(mut s, list[at.to_u64()].s("id"))
+        } else if n > 0 && !s.edit("merge:search").trim().is_empty() {
+            merge_flip(mut s, list[0].s("id"))
+        } else {
+            merge_next(mut s)
+        }
+        return true
+    }
+    if form == "pair" { return pair_key(mut s, id, name) }
+    if among(form, "prefs sec st help") { return prefs_field(mut s, id, name) }
+    if form == "note" { if name == "Ctrl+Return" { note_save(mut s); return true }; return false }
+    if form == "book" { if name == "Return" || name == "Ctrl+Return" { book_create(mut s); return true }; return false }
+    if form == "d" && name == "Return" { dialog_enter(mut s, id); return true }
+    false
+}
+priv fn form_edited(mut s: State, id: str) needs { Wire } {
+    let form = form_of(id)
+    if form == "d" { s.set("d:error", "") }
+    if id == "new:search" { s.set("new:due", "1"); for k in ["results", "at", "problem"] { s.set("new:$k", "") }; to_top(mut s, "new") }
+    if id == "find:query" { s.set("find:go", ""); s.set("find:at", ""); s.set("find:page", ""); to_top(mut s, "find") }
+    if id == "pop:query" {
+        s.set("pop:at", "")
+        s.set("pop:sample", "")
+        to_top(mut s, "pop")
+        if picker_parts(s).1 == "gif" { s.set("pop:page", "1"); s.set("pop:due", "${s.now + 350}") }
+    }
+    if id == "album:query" { s.set("album:n", ""); s.album.picks.clear(); to_top(mut s, "album") }
+    if id == "pair:search" { s.set("pair:at", "") }
+    if id == "prefs:mention" {
+        let t = s.edit(id)
+        if t.len() > 1400 { t = t[0..t.floor_char_boundary(1400)].clone() }
+        pref_put(mut s, "mentionInstructions", q(t))
+    }
+    if id == "note:text" { s.set("note:due", "${s.now + 300}") }
+    if id == "merge:name" { s.set("merge:titled", "1") }
+    if id == "merge:search" { s.set("merge:at", ""); to_top(mut s, "merge") }
+    if form == "chatNotes" { s.set("dirty:$id", "1"); s.set("notesDue", "${s.now + 700}") }
+}
+/// Saves the notes about a chat shortly after typing stops, or when leaving.
+priv fn notes_flush(mut s: State, now: bool) needs { Wire } {
+    if !s.on("notesDue") { return }
+    let at = s.num("notesDue")
+    if !now && s.now < at { return }
+    s.set("notesDue", "")
+    let prefix = "dirty:chatNotes:"
+    for win in [k[prefix.len()..k.len()].clone() for k in s.vars.keys_view() if k.starts_with(prefix)] {
+        let id = s.var("notesOf:$win")
+        let text = s.edit("chatNotes:$win")
+        if !id.is_empty() { organize_only(mut s, id, "notes", q(text)) }
+        s.set("$prefix$win", "")
+    }
+}
+/// Closes the topmost layer of the window in use. False when nothing was open.
+priv fn close_top(mut s: State) -> bool needs { Wire } {
+    if s.on("photo:file") && s.var("photo:win") == or(s.here, "main") { form_clear(mut s, "photo"); return true }
+    if dialog_at(s, s.here) >= 0 && s.on("d:month") { s.set("d:month", ""); return true }
+    if dialog_at(s, s.here) >= 0 && s.on("d:zones") { s.set("d:zones", ""); return true }
+    if close_dialog(mut s) { return true }
+    if s.on("picker") && s.pop_win == s.here { picker_close(mut s); return true }
+    if s.on("noteOpen") && s.var("note:win") == or(s.here, "main") && !s.on("gallery") { note_close(mut s, true); return true }
+    if s.on("limited") && s.var("lim:win") == or(s.here, "main") { limited_close(mut s, ""); return true }
+    if s.on("gallery") && s.var("gal:win") == or(s.here, "main") {
+        if s.on("gal:full") { perform(mut s, "galFull", "", "") } else { gal_close(mut s) }
+        return true
+    }
+    if s.here == "prefs" && pop_shut(mut s) { return true }
+    if album_back(mut s) { return true }
+    if s.here.is_empty() && s.prop("integrations.approval").has("id") { perform(mut s, "approve", "", ""); return true }
+    if s.here.is_empty() && s.on("palette") { find_close(mut s); return true }
+    if s.here.is_empty() && s.on("threadList") { s.set("threadList", ""); s.want_focus = "composer:main"; return true }
+    if s.here.is_empty() && !s.app.view.verification.is_empty() {
+        if s.app.view.verification != "newKey" { let _ = sign_act(mut s, "verifyClose", "") }
+        return true
+    }
+    false
+}
+/// Closes a side window and forgets what it showed.
+priv fn shut(mut s: State, win: str) needs { Wire } {
+    if win == "merge" && s.on("merge:busy") || win == "book" && s.on("book:busy") { return }
+    notes_flush(mut s, true)
+    s.set("notesOf:$win", "")
+    let _ = s.edits.remove("chatNotes:$win")
+    s.closing.push(win.clone())
+    let own = win_at(s, win)
+    let gone: Vec<str> = []
+    for id in s.id_wins.keys_view() { if s.id_wins.lookup(id) == .Some(own) { gone.push(id.clone()) } }
+    for id in gone { s.id_wins.remove(id); let _ = s.ids.remove(id) }
+    if s.on("picker") && s.pop_win == win { picker_close(mut s); s.want_focus = "" }
+    if s.on("noteOpen") && s.var("note:win") == win { note_close(mut s, true); s.want_focus = "" }
+    if s.on("gallery") && s.var("gal:win") == win { gal_close(mut s); s.want_focus = "" }
+    if s.on("limited") && s.var("lim:win") == win { limited_close(mut s, ""); s.want_focus = "" }
+    s.dialogs = [d.clone() for d in s.dialogs if d.win != win]
+    if s.menu_win == win { s.menus.clear() }
+    match win {
+        "prefs" => {
+            sec_cancel(mut s)
+            s.set("prefs", "")
+            form_clear(mut s, "prefs")
+            form_clear(mut s, "st")
+            if s.on("pair") { shut(mut s, "pair") }
+            if s.on("help") { shut(mut s, "help") }
+        }
+        "pair" => { s.set("pair", ""); form_clear(mut s, "pair"); if s.prop("chat.canBridge").yes() { s.link.tell("chat", "bridgeAction", "\"cancel\",{}") } }
+        "help" => { s.set("help", ""); form_clear(mut s, "help") }
+        "merge" => { s.set("merge", ""); form_clear(mut s, "merge") }
+        "book" => { s.set("newBook", ""); form_clear(mut s, "book") }
+        "pip" => pip_close(mut s)
+        "album" => { s.set("album", ""); form_clear(mut s, "album"); s.album = Album {} }
+        _ => {
+            close_feed(mut s, win)
+            s.outs = [o.clone() for o in s.outs if "w${o.n}" != win]
+            s.panel_last.remove(win)
+            s.set("${win}panel", "")
+            s.set("${win}panelData", "")
+        }
+    }
+    if s.here == win { s.here = "" }
+}
+
+priv fn more_acts(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    if dialog_act(mut s, op, a, b) || panel_act(mut s, op, a, b) || photo_act(mut s, op, a, b) || sign_act(mut s, op, a) || window_act(mut s, op, a, b)
+            || find_act(mut s, op, a, b) || game_act(mut s, op, a) || pile_act(mut s, op, a) || alarm_act(mut s, op, a, b) || float_act(mut s, op, a, b)
+            || album_act(mut s, op, a, b) || picker_act(mut s, op, a, b) || viewer_act(mut s, op, a, b) || note_act(mut s, op, a, b)
+            || prefs_act(mut s, op, a, b) {
+        return true
+    }
+    false
+}
+priv fn more_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) -> bool needs { Wire } {
+    dialog_menu(mut s, op, a, x, y, w, h) || alarm_menu(mut s, op, a, x, y) || float_menu(mut s, op, x, y, w, h) || album_menu(mut s, op, a, x, y, w, h)
+        || panel_menu(mut s, op, a, x, y, w, h) || window_menu(mut s, op, a, x, y, w, h) || picker_menu(mut s, op, a, x, y, w, h)
+        || viewer_menu(mut s, op, x, y, w, h) || prefs_menu(mut s, op, a, x, y, w, h)
+}
+priv fn more_heard(mut s: State, from: str, name: str, args: Vec<J>) needs { Wire } {
+    if picker_heard(mut s, name, args) || window_heard(mut s, from, name, args) || prefs_heard(mut s, name, args) { return }
+    let a = arg(args, 0)
+    match name {
+        "zoneMoved" => if s.app.view.page == "inbox" {
+            s.here = ""
+            if !is_modal(s) { show_dialog(mut s, "zoneMoved", "{\"from\":${args[0].raw},\"to\":${args[1].raw}}") }
+        }
+        "schemeChanged" => s.system_dark = args[0].yes()
+        "located" => {
+            s.set("d:locating", "")
+            let bad = args[2].text()
+            if bad.is_empty() { put(mut s, "d:place", "${six(args[0].number())}, ${six(args[1].number())}") } else { s.set("d:error", bad) }
+        }
+        "filesChosen" => {
+            let list = args[1].texts()
+            if list.is_empty() { return }
+            let file = list[0].clone()
+            let (what, rest) = split_two(a)
+            match what {
+                "into" => s.set(rest, file)
+                "swatch" => { let j = json(rest); perform(mut s, j.s("op"), j.s("a"), file) }
+                "sticker" => if s.on("picker") { let target = talk_of(s, rest).to; picker_close(mut s); picker_add(mut s, rest, file, J {}, true, target) }
+                "emoji" => {
+                    let id = base_name(file)
+                    if spot(id, ".") is .Some(i) { id = id[0..i].clone() }
+                    show_dialog(mut s, "text", "{\"title\":\"Add Custom Emoji\",\"label\":\"Name\",\"value\":${q(id)},\"ok\":\"Add\",\"do\":\"uploadEmoji\",\"a\":${q(file)}}")
+                }
+                "sound" => organize_only(mut s, rest, "customSound", q(file))
+                "photo" => { s.set("photo:file", file); let size = s.link.ask("nativeApp", "imageSize", q(file)); s.set("photo:size", size.raw) }
+                _ => prefs_files(mut s, what, rest, list)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Keys while a layer is over the window in use.
+priv fn modal_key(mut s: State, name: str) needs { Wire } {
+    if s.here.is_empty() && s.on("palette") { find_key(mut s, name); return }
+    if s.on("picker") && s.pop_win == s.here { picker_key(mut s, name); return }
+    if name == "Return" && !dialog_now(s).kind.is_empty() { dialog_ok(mut s); return }
+    if s.here == "prefs" { if name == "Return" && prefs_pop(s) == "verify" { sec_go(mut s) }; return }
+    if s.on("gallery") { viewer_key(mut s, name); return }
+    if s.here.is_empty() && s.on("threadList") {
+        let list = s.prop("chat.unreadThreads").items()
+        let n = list.len().to_i64()
+        if n == 0 { return }
+        let at = min(n - 1, s.num("threadAt"))
+        match name {
+            "Up" => at = max(0, at - 1)
+            "Down" => at = min(n - 1, at + 1)
+            "Return" => { perform(mut s, "threadGo", list[at.to_u64()].raw, ""); return }
+            _ => return
+        }
+        s.set("threadAt", "$at")
+        reveal(mut s, "threads", at)
+    }
+}

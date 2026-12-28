@@ -1,0 +1,894 @@
+namespace bleeper
+
+/// What one open chat view holds: the chat, the message being written and
+/// what is selected. The main view, a thread and each separate window have one.
+pub struct Draft {
+    feed: str = "messages"
+    room: str = ""
+    root: str = ""
+    to: str = ""
+    manual: bool = false
+    missing: bool = false
+    quote: J = J {}
+    editing: J = J {}
+    files: Vec<J> = []
+    mentions: Vec<J> = []
+    thread: str = ""
+    before_edit: str = ""
+    more: bool = false
+    recording: bool = false
+    dictating: bool = false
+    paused: bool = false
+    record_ms: i64 = 0
+    task: str = ""
+    suggestion: str = ""
+    task_title: str = ""
+    task_input: str = ""
+    sending: i64 = 0
+    sending_rev: u64 = 0
+    record_file: str = ""
+    also: bool = false
+    url: str = ""
+    ignored: str = ""
+    card: J = J {}
+    url_at: i64 = 0
+    typing_until: i64 = 0
+    spell_at: i64 = 0
+    bad: Vec<(u64, u64)> = []
+    choices: Vec<J> = []
+    choice: u64 = 0
+    query: str = ""
+    token: u64 = 0
+    choosing: bool = false
+    selection: Vec<str> = []
+    highlight: str = ""
+    flash: i64 = 0
+    sel_id: str = ""
+    sel_from: u64 = 0
+    sel_to: u64 = 0
+    sel_drag: bool = false
+    chat_view: bool = false
+    asked_at: i64 = 0
+    was_visible: bool = false
+    read_at: i64 = 0
+}
+priv fn talk_of(s: State, k: str) -> Draft { s.talks.lookup(k) ?? Draft {} }
+priv fn room_in(s: State, k: str) -> view J from { s } {
+    if k == "main" {
+        s.chat()
+    } else if k == "album" {
+        room_of(s, gal_msg(s).s("room"))
+    } else {
+        match s.talks.get_view(k) { .Some(c) => s.prop("${c.feed}.room"), .None => s.none }
+    }
+}
+priv fn feed_flag(s: State, c: Draft, name: str) -> bool { s.prop(if c.feed == "messages" { "chat.$name" } else { "${c.feed}.$name" }).yes() }
+priv fn message_of(s: State, k: str, id: str) -> view J from { s } { table_row(s, talk_of(s, k).feed, id) }
+priv fn call(mut s: State, c: Draft, method: str) needs { Wire } { s.link.tell(if c.feed == "messages" { "chat" } else { c.feed.clone() }, method) }
+
+priv fn available(s: State, room: J, m: J, op: str) -> bool {
+    let from = m.s("room")
+    let r = if from == room.s("id") || from.is_empty() { room.clone() } else { room_of(s, from).to_owned() }
+    if !r.get("access").b(op) || r.b("readOnly") && op != "delete" { return false }
+    let age = r.get("features").i("${op}_max_age")
+    age == 0 || s.now - m.i("time") < age * 1000
+}
+priv fn is_request(r: J) -> bool { r.b("invited") || r.b("request") || r.b("blocked") }
+priv fn can_post(r: J) -> bool { !r.s("id").is_empty() && !is_request(r) && (!r.b("readOnly") || r.list("sources").len() > 1) }
+priv fn is_board(r: J, c: Draft, can: bool) -> bool { r.b("notebook") && c.root.is_empty() && can && !c.chat_view }
+priv fn route_of(s: State, k: str) -> J {
+    let c = talk_of(s, k)
+    let r = room_in(s, k)
+    if !c.to.is_empty() && c.to != r.s("id") { room_of(s, c.to).to_owned() } else { r.to_owned() }
+}
+priv fn first_route(r: J) -> str { if r.b("union") { r.s("sendSource") } else { r.s("id") } }
+priv fn field_of(k: str) -> str { "composer:$k" }
+priv fn opening_chat(s: State) -> bool {
+    !s.app.view.selected.is_empty() && s.talks.get_view("main") is .Some(c) && c.room != s.app.view.selected
+}
+priv fn in_edit(c: Draft) -> bool { c.editing.has("id") }
+priv fn in_reply(c: Draft) -> bool { c.quote.has("id") }
+priv fn root_event(c: Draft) -> str { or(c.root, c.thread) }
+priv fn fast_emoji(s: State) -> Vec<str> {
+    let pr = s.pref()
+    if pr.s("quickMode") == "Custom" { return pr.strs("reactions") }
+    let usage = pr.get("emojiUsage")
+    let ranked = pr.strs("recentEmoji")
+    let out: Vec<str> = []
+    while out.len() < 6 && !ranked.is_empty() {
+        let best: u64 = 0
+        for i in 1..ranked.len() { if usage.i(ranked[i]) > usage.i(ranked[best]) { best = i } }
+        let one = ranked[best].clone()
+        ranked = [e.clone() for e in ranked if e != one]
+        out.push(one)
+    }
+    for e in ["👍", "❤️", "😂", "😮", "😢", "🙏"] { if out.len() < 6 && !out.contains(e) { out.push(e.clone()) } }
+    out
+}
+priv fn used_emoji(mut s: State, emoji: str) needs { Wire } {
+    let pr = s.pref()
+    let list: Vec<str> = [emoji.clone()]
+    for e in pr.strs("recentEmoji") { if e != emoji && list.len() < 42 { list.push(e.clone()) } }
+    let prior = pr.get("emojiUsage")
+    let pairs: Vec<str> = ["${q(e)}:${prior.i(e) + (if e == emoji { 1 } else { 0 })}" for e in list]
+    s.link.tell("chat", "preference", "\"emojiUsage\",{${std.text.join(pairs, ",")}}")
+    s.link.tell("chat", "preference", "\"recentEmoji\",${qs(list)}")
+}
+
+/// A window reuses its composer id. Start a fresh edit history when its
+/// conversation changes, even when both drafts happen to have the same text.
+priv fn open_draft(mut s: State, k: str, text: str) {
+    let field = field_of(k)
+    if s.var("pressing") == field { s.set("pressing", "") }
+    put(mut s, field, text)
+    s.set("drafted:$k", "")
+    s.set("draft:$k", text)
+    s.caret_at = s.now
+}
+/// Puts text in the message field without counting it as typing.
+priv fn write_text(mut s: State, k: str, text: str) {
+    let id = field_of(k)
+    let e = s.edits.remove(id) ?? Edit {}
+    e.write(text)
+    s.edits.insert(id, move e)
+    if s.talks.remove(k) is .Some(c) {
+        c.url = ""
+        c.card = J {}
+        c.ignored = ""
+        c.url_at = 0
+        c.choices.clear()
+        c.bad.clear()
+        s.talks.insert(k.clone(), move c)
+    }
+}
+priv fn store_draft(mut s: State, k: str, text: str) needs { Wire } {
+    let c = talk_of(s, k)
+    s.set("drafted:$k", "${s.now}")
+    if !c.root.is_empty() {
+        s.link.tell("chat", "threadDraft", "${q(c.room)},${q(c.root)},${q(text)}")
+    } else {
+        s.link.tell("chat", "draft", "${q(c.room)},${q(text)}")
+    }
+}
+priv fn save_parts(mut s: State, k: str) needs { Wire } {
+    let c = talk_of(s, k)
+    if in_edit(c) || c.room.is_empty() { return }
+    s.link.tell("chat", "saveComposition",
+        "${q(c.room)},${q(c.root)},{\"to\":${q(c.to)},\"reply\":${q(c.quote.s("id"))},\"thread\":${q(c.thread)},\"attachments\":${raw_list(c.files)},\"mentions\":${raw_list(c.mentions)}}")
+}
+priv fn raw_list(list: Vec<J>) -> str { "[${std.text.join([j.raw.clone() for j in list], ",")}]" }
+priv fn load_parts(mut s: State, k: str) needs { Wire } {
+    let c = s.talks.remove(k) ?? Draft {}
+    if !c.room.is_empty() && !in_edit(c) {
+        let d = s.link.chat("composition", "${q(c.room)},${q(c.root)}")
+        let r = if k == "main" { s.chat() } else { s.prop("${c.feed}.room") }
+        c.files = d.list("attachments")
+        c.quote = if d.get("quote").has("id") { d.get("quote") } else { J {} }
+        c.thread = d.s("thread")
+        c.mentions = d.list("mentions")
+        let keep = !r.s("draft").is_empty() || !d.s("reply").is_empty() || !c.files.is_empty() || !c.thread.is_empty()
+        c.to = if keep && !d.s("to").is_empty() { d.s("to") } else { first_route(r) }
+        c.missing = keep && d.b("routeMissing")
+    }
+    s.talks.insert(k.clone(), move c)
+}
+priv fn close_modes(mut c: Draft, r: J) {
+    c.quote = J {}
+    c.editing = J {}
+    c.thread = ""
+    c.more = false
+    c.choices.clear()
+    c.mentions.clear()
+    c.before_edit = ""
+    c.manual = false
+    c.to = first_route(r)
+}
+/// Keeps each view in step with the engine: a different chat, new rows, timers.
+priv fn talk_sync(mut s: State) needs { Wire } {
+    let keys: Vec<str> = [k.clone() for k in s.talks.keys_view()]
+    for k in keys {
+        let c = talk_of(s, k)
+        let r = room_in(s, k).to_owned()
+        let id = r.s("id")
+        if id != c.room || r.s("threadRoot") != c.root {
+            if !c.to.is_empty() { s.link.tell("chat", "typing", "${q(c.to)},false") }
+            if c.recording { s.link.tell("media", "cancelRecording") }
+            if k == "main" && !c.room.is_empty() {
+                if s.lists.get_view("talk:$k") is .Some(roll) { let at = if roll.at_end() { "" } else { roll.middle() }; s.set("saved:${c.room}", at) }
+            }
+            s.talks.insert(k.clone(), Draft { feed: c.feed.clone(), room: id.clone(), root: r.s("threadRoot"), to: first_route(r) })
+            s.lists.insert("talk:$k", roll(46.0, true))
+            still(mut s)
+            s.set("reel", "")
+            // Opening a chat gives what failed another chance.
+            let blank: Vec<str> = [f.clone() for f in s.files.keys_view() if f.starts_with("m:") && (s.files.lookup(f) ?? "").is_empty()]
+            for f in blank { let _ = s.files.remove(f) }
+            let bad: Vec<str> = [f.clone() for f in s.vars.keys_view() if f.starts_with("failed:")]
+            for f in bad { let _ = s.vars.remove(f) }
+            open_draft(mut s, k, r.s("draft"))
+            if id.is_empty() { continue }
+            load_parts(mut s, k)
+            if k == "main" && id == s.app.view.selected && !s.draft_keys.is_empty() {
+                let keys = std.mem.replace(mut s.draft_keys, [])
+                if can_post(r) { for op in keys { edit_field(mut s, field_of(k), op.clone()) } }
+            }
+            if s.on("result:$id") {
+                let j = s.json("result:$id")
+                s.set("result:$id", "")
+                with_talk(mut s, k) { mut c => c.task_title = j.s("title"); c.suggestion = j.s("text"); c.task_input = j.s("input") }
+            }
+            let saved = s.var("saved:$id")
+            if k == "main" && !saved.is_empty() {
+                if table_row(s, c.feed, saved).has("id") { s.set("goto:$k", saved) } else { s.link.tell("chat", "jump", "${q(id)},${q(saved)}") }
+            }
+            if can_post(r) && !is_modal(s) { s.want_focus = field_of(k) }
+            continue
+        }
+        if id.is_empty() { continue }
+        // A draft changed elsewhere. What this window just wrote comes back a
+        // moment later and must not undo typing or sending since.
+        let own = s.now - (s.num("drafted:$k")) < 2000
+        let text = s.edit(field_of(k))
+        if r.s("draft") != s.var("draft:$k") {
+            s.set("draft:$k", r.s("draft"))
+            if !own && !in_edit(c) && c.sending == 0 && r.s("draft") != text && (s.focus != field_of(k) || text.is_empty()) {
+                write_text(mut s, k, r.s("draft"))
+            }
+        }
+        if r.b("union") && !c.manual && text.is_empty() && !in_reply(c) && !in_edit(c) && c.files.is_empty() && !c.recording && c.to != first_route(r) {
+            let to = first_route(r)
+            with_talk(mut s, k) { mut c => c.to = to.clone(); c.missing = false }
+        }
+        // A wheel event, typing update or timer normally leaves the feed
+        // untouched. Only reverse a new order from the engine.
+        let list = "talk:$k"
+        let revision = match s.tables.get_view(c.feed) { .Some(t) => t.order_rev, .None => 0u64 }
+        let changed = match s.lists.get_view(list) { .Some(roll) => roll.order_rev != .Some(revision), .None => false }
+        let to = s.var("goto:$k")
+        if changed || !to.is_empty() {
+            if s.lists.remove(list) is .Some(roll) {
+                if changed {
+                    let ids: Vec<str> = ["top"]
+                    if s.tables.get_view(c.feed) is .Some(t) {
+                        for i in 0..t.order.len() { ids.push(t.order[t.order.len() - 1 - i].clone()) }
+                    }
+                    let view = roll.view
+                    roll.sync(ids, view)
+                    roll.order_rev = .Some(revision)
+                }
+                if !to.is_empty() && roll.ids.contains(to) {
+                    roll.show(to, true)
+                    s.set("goto:$k", "")
+                }
+                s.lists.insert(list, move roll)
+            }
+        }
+        see(mut s, k)
+        // Timers.
+        if c.flash > 0 && s.now > c.flash { with_talk(mut s, k) { mut c => c.flash = 0; c.highlight = "" } }
+        if c.sending > 0 && s.now > c.sending { with_talk(mut s, k) { mut c => c.sending = 0 } }
+        if c.typing_until > 0 && s.now > c.typing_until {
+            s.link.tell("chat", "typing", "${q(c.to)},false")
+            with_talk(mut s, k) { mut c => c.typing_until = 0 }
+        }
+        if c.url_at > 0 && s.now > c.url_at {
+            if c.files.is_empty() { s.link.tell("chat", "preview", q(c.url)) }
+            with_talk(mut s, k) { mut c => c.url_at = 0 }
+        }
+        if c.spell_at > 0 && s.now > c.spell_at {
+            let bad: Vec<(u64, u64)> = []
+            for e in s.link.chat("misspelled", q(text)).items() {
+                let two = e.items()
+                if two.len() == 2 { bad.push((two[0].number().to_u64(), two[1].number().to_u64())) }
+            }
+            with_talk(mut s, k) { mut c => c.spell_at = 0; c.bad = bad.clone() }
+        }
+    }
+}
+@inline
+priv fn with_talk(mut s: State, k: str, body: |mut Draft| -> ()) {
+    let c = s.talks.remove(k) ?? Draft {}
+    body(mut c)
+    s.talks.insert(k.clone(), move c)
+}
+/// Tells the engine whether the newest messages are on screen.
+priv fn see(mut s: State, k: str) needs { Wire } {
+    let c = talk_of(s, k)
+    let end = if is_board(room_in(s, k), c, s.prop("chat.canNotebook").yes()) {
+        !s.on("boardScrolled")
+    } else {
+        match s.lists.get_view("talk:$k") { .Some(roll) => roll.at_end() && roll.view > 0.0, .None => false }
+    }
+    let shown = s.shown && window_active(s, k) && !feed_flag(s, c, "hasNewer") && end && !(k == "main" && (s.panel("") == "thread" || s.on("composing")))
+    if k == "main" {
+        if shown != c.was_visible { s.link.tell("chat", "markVisible", "${q(c.room)},$shown"); with_talk(mut s, k) { mut c => c.was_visible = shown } }
+        return
+    }
+    let newest = table_ids(s, c.feed)
+    let mark = if newest.is_empty() { "" } else { newest[0].clone() }
+    if shown && s.var("read:$k") != mark {
+        if c.read_at == 0 {
+            with_talk(mut s, k) { mut c => c.read_at = s.now + 450 }
+        } else if s.now > c.read_at {
+            s.set("read:$k", mark)
+            call(mut s, c, "markVisible")
+            with_talk(mut s, k) { mut c => c.read_at = 0 }
+        }
+    }
+    if !shown && c.read_at > 0 { with_talk(mut s, k) { mut c => c.read_at = 0 } }
+}
+priv fn window_active(s: State, k: str) -> bool { s.shape(win_of(k)).focused }
+priv fn talk_busy(s: State) -> bool {
+    for k in s.talks.keys_view() {
+        if s.talks.get_view(k) is .Some(c) {
+            if c.flash > 0 || c.sending > 0 || c.typing_until > 0 || c.url_at > 0 || c.spell_at > 0 || c.read_at > 0 { return true }
+        }
+    }
+    false
+}
+priv fn latest(mut s: State, k: str) needs { Wire } {
+    let c = talk_of(s, k)
+    if feed_flag(s, c, "hasNewer") { call(mut s, c, "toLatest") }
+    still(mut s)
+    if s.lists.remove("talk:$k") is .Some(roll) { roll.end(); s.lists.insert("talk:$k", move roll) }
+    with_talk(mut s, k) { mut c => c.highlight = "" }
+    s.set("boardScrolled", "")
+}
+priv fn jump_to(mut s: State, k: str, id: str, source: str = "") needs { Wire } {
+    let c = talk_of(s, k)
+    if table_row(s, c.feed, id).has("id") {
+        if s.lists.remove("talk:$k") is .Some(roll) { roll.show(id, true); s.lists.insert("talk:$k", move roll) }
+        s.set("goto:$k", id)
+        with_talk(mut s, k) { mut c => c.highlight = id.clone(); c.flash = s.now + 1700; c.chat_view = true }
+    } else if k == "main" { s.link.tell("chat", "jump", "${q(c.room)},${q(id)},${q(source)}") } else { open_chat(mut s, c.room, id) }
+}
+/// Loads more history near either end of the list.
+priv fn talk_page(mut s: State, k: str) needs { Wire } {
+    let c = talk_of(s, k)
+    let .Some(roll) = s.lists.get_view("talk:$k") else { return }
+    let off = roll.offset()
+    let most = roll.most()
+    if feed_flag(s, c, "loading") || table_len(s, c.feed) == 0 { return }
+    // Asked for well before the end is reached, and once until it is here.
+    let near = max(2400.0, roll.view * 3.0)
+    let way = if off < near && feed_flag(s, c, "hasMore") { "older" } else if off > most - near && feed_flag(s, c, "hasNewer") { "newer" } else { return }
+    let mark = match s.tables.get_view(c.feed) { .Some(t) => "$way ${t.order[0]} ${t.order[t.order.len() - 1]}", .None => "" }
+    if s.var("asked:$k") == mark && s.now < c.asked_at + 3000 { return }
+    s.set("asked:$k", mark)
+    with_talk(mut s, k) { mut d => d.asked_at = s.now }
+    call(mut s, c, way)
+}
+/// The message a shortcut acts on: the highlighted one, or the latest.
+priv fn focused(s: State, k: str, mine: bool) -> J {
+    let c = talk_of(s, k)
+    if !c.highlight.is_empty() { let m = table_row(s, c.feed, c.highlight); if m.has("id") && (!mine || m.b("mine")) { return m.to_owned() } }
+    for id in table_ids(s, c.feed) {
+        let m = table_row(s, c.feed, id)
+        if (!mine || m.b("mine")) && !m.b("redacted") && !among(m.s("kind"), "locked membership") && !id.starts_with("~") { return m.to_owned() }
+    }
+    J {}
+}
+priv fn move_focus(mut s: State, k: str, by: i64) {
+    let c = talk_of(s, k)
+    let ids = table_ids(s, c.feed)
+    if ids.is_empty() { return }
+    let at: i64 = -1
+    for i in 0..ids.len() { if ids[i] == c.highlight { at = i.to_i64() } }
+    if at <= 0 && by < 0 { with_talk(mut s, k) { mut c => c.highlight = ""; c.selection.clear(); c.choosing = false }; s.want_focus = field_of(k); return }
+    let to = ids[max(0, min(ids.len().to_i64() - 1, at + by)).to_u64()].clone()
+    with_talk(mut s, k) { mut c => c.highlight = to.clone(); c.flash = 0 }
+    if s.lists.remove("talk:$k") is .Some(roll) { roll.show(to); s.lists.insert("talk:$k", move roll) }
+}
+/// Grows the selection of messages from the keyboard.
+priv fn reach(mut s: State, k: str, by: i64) {
+    let from = talk_of(s, k).highlight
+    move_focus(mut s, k, by)
+    let to = talk_of(s, k).highlight
+    if to.is_empty() { return }
+    with_talk(mut s, k) { mut c =>
+        c.choosing = true
+        if !from.is_empty() && c.selection.contains(to) && from != to { c.selection = [e.clone() for e in c.selection if e != from] }
+        else { for id in [from, to] { if !id.is_empty() && !c.selection.contains(id) { c.selection.push(id.clone()) } } }
+    }
+}
+priv fn stamped(s: State, m: J, stamp: bool) -> str {
+    if !m.has("id") { return "" }
+    let text = or(m.s("body"), m.s("preview"))
+    if !stamp { return text }
+    let c = s.clock()
+    let d = date_of(m.i("time"), s.off)
+    "[${d.m}/${d.d}/${d.y % 100}, ${c.time(m.i("time"))}] ${if m.b("mine") { "You" } else { m.s("name") }}: $text"
+}
+priv fn chosen_messages(s: State, k: str) -> Vec<J> {
+    let c = talk_of(s, k)
+    let out: Vec<J> = []
+    let ids = table_ids(s, c.feed)
+    for i in 0..ids.len() { let id = ids[ids.len() - 1 - i].clone(); if c.selection.contains(id) { out.push(table_row(s, c.feed, id).to_owned()) } }
+    out
+}
+priv fn clear_choice(mut s: State, k: str) { with_talk(mut s, k) { mut c => c.choosing = false; c.selection.clear(); c.highlight = ""; c.sel_id = "" } }
+priv fn react(mut s: State, k: str, m: J, emoji: str) needs { Wire } {
+    let id = m.s("id")
+    if id.is_empty() || id.starts_with("~") || m.b("redacted") || !available(s, room_in(s, k), m, "reaction") { return }
+    session_event(mut s, Event { kind: "react", a: m.s("room"), b: id, c: emoji.clone() })
+    used_emoji(mut s, emoji)
+}
+priv fn start_reply(mut s: State, k: str, m: J) needs { Wire } {
+    let r = room_in(s, k)
+    if !m.has("id") || !can_post(r) { return }
+    if talk_of(s, k).root.is_empty() && (!m.s("thread").is_empty() || r.b("threadSupport")) { open_thread(mut s, k, m); return }
+    quote_message(mut s, k, m)
+}
+priv fn quote_message(mut s: State, k: str, m: J) needs { Wire } {
+    if !m.has("id") || !can_post(room_in(s, k)) { return }
+    clear_choice(mut s, k)
+    if in_edit(talk_of(s, k)) { cancel_edit(mut s, k) }
+    with_talk(mut s, k) { mut c => c.quote = m.clone(); c.to = m.s("room"); if c.root.is_empty() && !m.s("thread").is_empty() { c.thread = m.s("thread") } }
+    save_parts(mut s, k)
+    s.want_focus = field_of(k)
+}
+priv fn open_thread(mut s: State, k: str, m: J) needs { Wire } {
+    if !talk_of(s, k).root.is_empty() { quote_message(mut s, k, m); return }
+    let id = m.s("id")
+    if !id.is_empty() && !id.starts_with("~") { perform(mut s, "thread", m.s("room"), "{\"root\":${q(or(m.s("thread"), id))}}") }
+}
+priv fn start_edit(mut s: State, k: str, m: J) needs { Wire } {
+    if !m.has("id") || !m.b("mine") || m.b("redacted") { return }
+    if !available(s, room_in(s, k), m, "edit") { toast(mut s, "This message can’t be edited."); return }
+    if m.s("id").starts_with("~") || !among(m.s("kind"), "text emote notice image video audio file") { return }
+    if is_board(room_in(s, k), talk_of(s, k), s.prop("chat.canNotebook").yes()) && m.s("kind") == "text" { perform(mut s, "note", k, m.s("id")); return }
+    clear_choice(mut s, k)
+    let text = s.edit(field_of(k))
+    let names = s.link.chat("mentionNames", "${q(m.s("room"))},${if m.has("mentions") { m.get("mentions").raw } else { "[]" }}").items()
+    with_talk(mut s, k) { mut c =>
+        if !c.editing.has("id") { c.before_edit = text.clone() }
+        c.editing = m.clone()
+        c.quote = J {}
+        c.to = m.s("room")
+        c.thread = ""
+        c.mentions = names.clone()
+    }
+    write_text(mut s, k, if m.s("src").is_empty() { m.s("body") } else { m.s("caption") })
+    s.want_focus = field_of(k)
+}
+priv fn cancel_edit(mut s: State, k: str) needs { Wire } {
+    let prior = talk_of(s, k).before_edit
+    with_talk(mut s, k) { mut c => c.editing = J {}; c.before_edit = "" }
+    load_parts(mut s, k)
+    write_text(mut s, k, prior)
+    s.want_focus = field_of(k)
+}
+priv fn cancel_reply(mut s: State, k: str) needs { Wire } {
+    let to = first_route(room_in(s, k))
+    with_talk(mut s, k) { mut c => c.quote = J {}; c.thread = ""; c.manual = false; c.to = to.clone() }
+    save_parts(mut s, k)
+    s.want_focus = field_of(k)
+}
+priv fn clear_task(mut s: State, k: str) {
+    with_talk(mut s, k) { mut c => c.task = ""; c.suggestion = ""; c.task_title = ""; c.task_input = "" }
+    s.want_focus = field_of(k)
+}
+/// Escape inside a view. True when it had something to close.
+priv fn talk_back(mut s: State, k: str) -> bool needs { Wire } {
+    let c = talk_of(s, k)
+    if !c.selection.is_empty() || c.choosing || !c.highlight.is_empty() || !c.sel_id.is_empty() && c.sel_from != c.sel_to {
+        clear_choice(mut s, k)
+        s.want_focus = field_of(k)
+    }
+    else if !c.choices.is_empty() { with_talk(mut s, k) { mut c => c.choices.clear() } }
+    else if c.more { with_talk(mut s, k) { mut c => c.more = false } }
+    else if c.recording { s.link.tell("media", "cancelRecording"); with_talk(mut s, k) { mut c => c.recording = false; c.dictating = false } }
+    else if !c.task.is_empty() || !c.suggestion.is_empty() { clear_task(mut s, k) }
+    else if in_edit(c) { cancel_edit(mut s, k) }
+    else if in_reply(c) || !c.thread.is_empty() { cancel_reply(mut s, k) }
+    else if !c.files.is_empty() { remove_file(mut s, k, c.files.len() - 1) }
+    else { return false }
+    true
+}
+priv fn talk_escape(mut s: State) -> bool needs { Wire } { talk_back(mut s, active_talk(s)) }
+priv fn active_talk(s: State) -> str {
+    if s.focus.starts_with("composer:") && !s.here.starts_with("w") { return s.focus[9..s.focus.len()].clone() }
+    if s.here.starts_with("w") { return s.here.clone() }
+    if s.panel("") == "thread" { "thread" } else { "main" }
+}
+
+priv fn attach(mut s: State, k: str, files: Vec<str>) needs { Wire } {
+    if !can_post(room_in(s, k)) { return }
+    if in_edit(talk_of(s, k)) { cancel_edit(mut s, k) }
+    for f in files {
+        if f.is_empty() { continue }
+        let e = s.link.chat("draftAttachment", q(f))
+        if e.has("id") {
+            with_talk(mut s, k) { mut c => if !has_file(c, f) { c.files.push(e.clone()) } }
+        } else {
+            toast(mut s, "Select a readable, non-empty file.")
+        }
+    }
+    with_talk(mut s, k) { mut c => c.more = false }
+    save_parts(mut s, k)
+    s.want_focus = field_of(k)
+}
+priv fn has_file(c: Draft, f: str) -> bool { for e in c.files { if e.s("file") == f { return true } }; false }
+/// Adds fields to a JSON object.
+priv fn joined(j: J, more: str) -> J { let t = j.raw.trim(); if t.len() < 3 { json("{$more}") } else { json("${t[0..t.len() - 1]},$more}") } }
+priv fn remove_file(mut s: State, k: str, i: u64) needs { Wire } {
+    let c = talk_of(s, k)
+    if i >= c.files.len() || c.files[i].b("uploading") { return }
+    s.link.tell("chat", "discardRecording", q(c.files[i].s("file")))
+    with_talk(mut s, k) { mut c => let keep: Vec<J> = []; for n in 0..c.files.len() { if n != i { keep.push(c.files[n].clone()) } }; c.files = move keep }
+    save_parts(mut s, k)
+    s.want_focus = field_of(k)
+}
+priv fn record(mut s: State, k: str, dictate: bool) needs { Wire } {
+    let c = talk_of(s, k)
+    if in_edit(c) || s.talks.values_view().any({ d => d.recording }) { return }
+    if dictate {
+        if !s.pref().b("speech") { open_settings(mut s, "AI", false); return }
+        if !s.prop("chat.online").yes() || !c.task.is_empty() { toast(mut s, "Connect and finish your current request first."); return }
+    }
+    let path = s.link.chat("recordingPath").text()
+    with_talk(mut s, k) { mut c => c.recording = true; c.record_file = path.clone(); c.dictating = dictate; c.more = false; c.paused = false; c.record_ms = 0 }
+    s.link.tell("media", "record", "${q(path)},${q(s.pref().s("microphone"))}")
+}
+priv fn ask_ai(mut s: State, k: str, action: str, question: str = "", file: str = "") needs { Wire } {
+    let c = talk_of(s, k)
+    let pr = s.pref()
+    if !c.task.is_empty() || c.room.is_empty() { return }
+    if action != "dictate" && (!pr.b("textAI") || action == "reply" && !pr.b("replySuggestions") || action == "ask" && !pr.b("mentionAI")) {
+        open_settings(mut s, "AI", false)
+        return
+    }
+    let key = "composer${s.now}${s.frame}"
+    let title = match action { "ask" => "Answer", "summarize" => "Chat summary", "reply" => "Suggested reply", _ => "Talk to Type" }
+    let text = s.edit(field_of(k))
+    with_talk(mut s, k) { mut c =>
+        c.task = key.clone()
+        c.task_title = title.clone()
+        c.task_input = text.clone()
+        c.more = false
+        c.choices.clear()
+        c.suggestion = ""
+    }
+    s.set("ask:$key", "{\"title\":${q(title)},\"input\":${q(text)},\"room\":${q(c.room)}}")
+    session_push(mut s, "language", c.room, "{\"key\":${q(key)},\"action\":${q(action)},\"question\":${q(question)},\"file\":${q(file)}}")
+}
+priv fn use_suggestion(mut s: State, k: str) {
+    let c = talk_of(s, k)
+    if c.suggestion.is_empty() { return }
+    let text = s.edit(field_of(k))
+    if text == c.task_input && (text.trim() == "/a" || lower(text).starts_with("@ai ")) { write_text(mut s, k, "") }
+    insert_text(mut s, k, c.suggestion)
+    clear_task(mut s, k)
+}
+priv fn insert_text(mut s: State, k: str, text: str) {
+    let id = field_of(k)
+    let e = s.edits.remove(id) ?? Edit {}
+    let from = e.from()
+    let to = e.to()
+    e.swap(from, to, text)
+    s.edits.insert(id.clone(), move e)
+    s.set("touched", id)
+    s.want_focus = id
+}
+/// Wraps the selection in markers.
+priv fn wrap_text(mut s: State, k: str, left: str, right: str) {
+    let id = field_of(k)
+    let e = s.edits.remove(id) ?? Edit {}
+    let from = e.from()
+    let to = e.to()
+    let inside = e.selected()
+    e.swap(from, to, "$left$inside$right")
+    e.anchor = from + left.len()
+    e.caret = from + left.len() + inside.len()
+    s.edits.insert(id.clone(), move e)
+    s.set("touched", id)
+    s.want_focus = id
+}
+priv fn numbered(t: str) -> u64 {
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if i > 0 && t[i..t.len()].starts_with(". ") { i + 2 } else { 0 }
+}
+priv fn block_text(mut s: State, k: str, left: str) {
+    let id = field_of(k)
+    let e = s.edits.remove(id) ?? Edit {}
+    let had = !e.empty()
+    let first = line_start(e.text, e.from())
+    let last = line_end(e.text, max(first, if e.to() > 0 && had { e.to() - 1 } else { e.to() }))
+    let lines = std.text.split(e.text[first..last].clone(), "\n")
+    let numbers = left == "1. "
+    let all = true
+    for t in lines { if !(if numbers { numbered(t) > 0 } else { t.starts_with(left) }) { all = false } }
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let t = lines[i]
+        out.push(if all { t[(if numbers { numbered(t) } else { left.len() })..t.len()].clone() } else if numbers { "${i + 1}. $t" } else { "$left$t" })
+    }
+    let next = std.text.join(out, "\n")
+    e.swap(first, last, next)
+    if had { e.anchor = first }
+    s.edits.insert(id.clone(), move e)
+    s.set("touched", id)
+    s.want_focus = id
+}
+priv fn use_reply(mut s: State, k: str, item: J) needs { Wire } {
+    let r = route_of(s, k)
+    let full = if r.b("group") { r.s("title") } else { or(r.s("peerName"), r.s("title")) }
+    let names = words_of(full)
+    let contact = r.get("contact")
+    let peer = r.s("peer").replace("@", "")
+    if spot(peer, ":") is .Some(at) { peer = peer[0..at].clone() }
+    let rest: Vec<str> = if names.len() > 1 { names.slice(1, names.len()) } else { [] }
+    let text = item.s("text").replace("{username}", or(contact.s("username"), peer))
+        .replace("{first_name}", if names.is_empty() { "" } else { names[0].clone() }).replace("{last_name}", std.text.join(rest, " "))
+        .replace("{full_name}", full).replace("{phone_number}", contact.s("phone")).replace("{email}", contact.s("email"))
+    insert_text(mut s, k, text)
+    let files = item.strs("files")
+    if !files.is_empty() { attach(mut s, k, files) }
+}
+priv fn mention_ids(c: Draft, text: str) -> str {
+    let ids: Vec<str> = []
+    for m in c.mentions { if text.contains("@${m.s("name")}") && !ids.contains(m.s("id")) { ids.push(m.s("id")) } }
+    qs(ids)
+}
+/// Holds a message for the undo delay.
+priv fn mark_sending(mut s: State, k: str) {
+    let rev = s.edit_now(field_of(k)).rev
+    with_talk(mut s, k) { mut c => c.sending = s.now + 1800; c.sending_rev = rev }
+}
+priv fn hold(mut s: State, k: str, body: str, content: str, archive: bool) needs { Wire } {
+    let c = talk_of(s, k)
+    let ids: Vec<str> = [f.s("id") for f in c.files]
+    let due = s.now + std.f64.round(s.pref().f("undoSend") * 1000.0).to_i64()
+    mark_sending(mut s, k)
+    session_push(mut s, "schedule", c.to,
+        "{\"undo\":true,\"archive\":$archive,\"due\":$due,\"body\":${q(body)},\"owner\":${q(c.room)},\"root\":${q(c.root)},\"draftText\":${q(s.edit(field_of(k)))},\"reply\":${q(c.quote.s("id"))},\"thread\":${q(root_event(c))},\"broadcast\":${c.also},\"attachments\":${qs(ids)},\"mentions\":${mention_ids(c, body)}${if content.is_empty() { "" } else { ",\"compose\":$content" }}}")
+    s.want_focus = field_of(k)
+}
+/// Turns typed faces into emoji, between spaces only.
+priv fn emoticons(t: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..t.len() + 1 {
+        if i == t.len() || t.byte(i) == ' ' || t.byte(i) == '\n' {
+            let w = t[from..i].clone()
+            out.push(if w == ":)" { "🙂" } else if w == ":(" { "🙁" } else if w == ";)" { "😉" } else { w })
+            if i < t.len() { out.push(t[i..i + 1]) }
+            from = i + 1
+        }
+    }
+    out
+}
+priv fn populated(s: State, k: str) -> bool {
+    let c = talk_of(s, k)
+    !s.edit(field_of(k)).trim().is_empty() || !c.files.is_empty() || in_edit(c) && !c.editing.s("src").is_empty() && !c.editing.s("caption").is_empty()
+}
+priv fn unchanged(mut s: State, c: Draft) -> bool needs { Wire } { for f in c.files { if !s.link.chat("fileUnchanged", f.raw).yes() { return false } }; true }
+priv fn send_now(mut s: State, k: str, archive: bool = false) needs { Wire } {
+    if k == "main" && opening_chat(s) { return }
+    let c = talk_of(s, k)
+    let pr = s.pref()
+    if !populated(s, k) || c.to.is_empty() || c.sending > 0 || c.recording { return }
+    let route = route_of(s, k)
+    if route.b("readOnly") { toast(mut s, "You can’t send messages in this chat."); return }
+    if !s.prop("chat.online").yes() { toast(mut s, "You’re offline. Your draft is still here."); return }
+    if c.missing { toast(mut s, "Select the account for this draft again."); return }
+    let body = s.edit(field_of(k))
+    let wait = pr.f("undoSend") > 0.0
+    let editing = in_edit(c)
+    if !c.files.is_empty() && !editing {
+        for f in c.files { if f.b("uploading") { return } }
+        if !unchanged(mut s, c) { load_parts(mut s, k); toast(mut s, "A file changed or is no longer available. Attach it again before sending."); return }
+        if wait { hold(mut s, k, body, "", archive); return }
+        for i in 0..c.files.len() {
+            let f = c.files[i]
+            let parts: Vec<str> = []
+            if i == 0 && !body.is_empty() { parts.push(body.clone()) }
+            if !f.s("credit").is_empty() { parts.push(f.s("credit")) }
+            let caption = std.text.join(parts, "\n")
+            session_push(mut s, "file", c.to,
+                "{\"id\":${q(f.s("id"))},\"owner\":${q(c.room)},\"root\":${q(c.root)},\"first\":${i == 0},\"text\":${q(body)},\"caption\":${q(caption)},\"reply\":${q(c.quote.s("id"))},\"thread\":${q(root_event(c))},\"broadcast\":${c.also},\"mentions\":${if i == 0 { mention_ids(c, caption) } else { "[]" }}}")
+        }
+        s.want_focus = field_of(k)
+        if archive { organize(mut s, c.room, "archive", "true") }
+        return
+    }
+    let captioned = editing && !c.editing.s("src").is_empty()
+    if body.trim().is_empty() && !captioned { return }
+    if !editing && pr.b("textAI") && pr.b("replySuggestions") && body.trim() == "/a" { ask_ai(mut s, k, "reply"); return }
+    if !editing && pr.b("textAI") && pr.b("mentionAI") && (lower(body).starts_with("@ai ") || lower(body.trim()) == "@ai") {
+        if body.trim().len() < 4 { toast(mut s, "Type your question after @AI.") } else { ask_ai(mut s, k, "ask", body[3..body.len()].trim()) }
+        return
+    }
+    if !editing && body == "/poll" { write_text(mut s, k, ""); store_draft(mut s, k, ""); talk_op(mut s, k, "poll", ""); return }
+    let text = body.clone()
+    let kind = if captioned { "caption" } else { "" }
+    if !captioned && body.starts_with("/me ") { text = body[4..body.len()].clone(); kind = "emote" }
+    if pr.b("emoticons") { text = emoticons(text) }
+    let feed = table_ids(s, c.feed)
+    let answer = if in_reply(c) {
+        c.quote.s("id")
+    } else if root_event(c).is_empty() {
+        ""
+    } else if c.root.is_empty() || feed.is_empty() {
+        root_event(c)
+    } else {
+        feed[0].clone()
+    }
+    let content = "{\"body\":${q(text)},\"edit\":${q(c.editing.s("id"))},\"reply\":${q(answer)},\"thread\":${q(root_event(c))},\"quoted\":${in_reply(c)},\"broadcast\":${c.also},\"mentions\":${mention_ids(c, text)},\"html\":\"\",\"format\":${q(kind)}}"
+    if !pr.b("disableLinkPreview") && c.card.has("title") { content = joined(json(content), c.card.raw[1..c.card.raw.len() - 1]).raw }
+    if !editing && wait { hold(mut s, k, text, content, archive); return }
+    mark_sending(mut s, k)
+    session_push(mut s, "send", c.to, content)
+    if archive { organize(mut s, c.room, "archive", "true") }
+}
+
+/// Looks for something to complete before the caret.
+priv fn complete_for(mut s: State, k: str) needs { Wire } {
+    let id = field_of(k)
+    let e = s.edit_now(id)
+    let c = talk_of(s, k)
+    let left = e.text[0..e.caret].clone()
+    let at = left.len()
+    while at > 0 && !among_byte(left.byte(at - 1)) { at -= 1 }
+    // The marker itself, which must start a word.
+    let mark = ""
+    if at > 0 {
+        if left.byte(at - 1) == ':' || left.byte(at - 1) == '@' || left.byte(at - 1) == '/' { mark = left[at - 1..at].clone() }
+    }
+    let quote_at = left.rfind("’") catch { NotFound { .. } => left.len() }
+    if quote_at < left.len() && quote_at + 3 >= at && !left[quote_at..left.len()].contains(" ") { mark = "’"; at = quote_at + 3 }
+    let start = at - (if at >= mark.len() { mark.len() } else { 0 })
+    let list: Vec<J> = []
+    let pr = s.pref().to_owned()
+    if !mark.is_empty() && (start == 0 || left.byte(start - 1) == ' ' || left.byte(start - 1) == '\n') && left.len() - at <= 40 {
+        let term = left[at..left.len()].clone()
+        let low = lower(term)
+        if mark == ":" && pr.b("autoEmoji") && std.text.char_count(term) >= 2 {
+            for own in s.link.chat("customEmoji").items() {
+                if list.len() < 4 && lower(own.s("name")).contains(low) {
+                    list.push(json("{\"name\":${q(own.s("name"))},\"text\":${q(":${own.s("name")}:")},\"src\":${q(own.s("src"))}}"))
+                }
+            }
+            for own in s.link.chat("emojis", "${q(term)},-1,${pr.i("skin")},7").items() { if list.len() < 7 { list.push(own.clone()) } }
+        }
+        if mark == "@" {
+            let me = s.prop("chat.me").text()
+            let route = route_of(s, k)
+            if route.b("group") && route.get("access").b("mentionRoom") && "room".starts_with(low) {
+                list.push(json("{\"id\":\"@room\",\"name\":\"room\",\"text\":\"Notify everyone\"}"))
+            }
+            for one in s.link.chat("members", "${q(c.to)},${q(term)},false,8").items() { if one.s("id") != me && list.len() < 7 { list.push(one.clone()) } }
+            if start == 0 && pr.b("textAI") && pr.b("mentionAI") && "ai".starts_with(low) {
+                let rest = move list
+                list = [json("{\"name\":\"AI\",\"text\":\"Ask a question\",\"assistant\":true}")]
+                for one in rest { list.push(one.clone()) }
+            }
+        }
+        if mark == "’" {
+            for one in pr.list("quickReplies") { if list.len() < 7 && lower("${one.s("name")} ${one.s("text")}").contains(low) { list.push(one.clone()) } }
+        }
+        if mark == "/" && start == 0 {
+            if pr.b("textAI") && pr.b("replySuggestions") && "a".starts_with(low) {
+                list.push(json("{\"name\":\"a\",\"text\":\"Suggest a reply\",\"assistant\":true}"))
+            }
+            for one in ["me", "poll"] { if one.starts_with(term) { list.push(json("{\"name\":\"$one\"}")) } }
+        }
+    }
+    with_talk(mut s, k) { mut c => c.choices = list.clone(); c.choice = 0; c.query = mark.clone(); c.token = start }
+}
+priv fn among_byte(b: u8) -> bool { b == ' ' || b == '\n' || b == ':' || b == '@' || b == '/' }
+priv fn complete(mut s: State, k: str, i: u64) needs { Wire } {
+    let c = talk_of(s, k)
+    if i >= c.choices.len() { return }
+    let item = c.choices[i].clone()
+    let id = field_of(k)
+    let e = s.edits.remove(id) ?? Edit {}
+    let caret = e.caret
+    if c.token > caret || e.text.floor_char_boundary(c.token) != c.token || !e.text[c.token..caret].starts_with(c.query) {
+        s.edits.insert(id.clone(), move e)
+        with_talk(mut s, k) { mut c => c.choices.clear() }
+        return
+    }
+    let word = if c.query == "’" { "" } else if c.query == ":" { "${item.s("text")} " } else { "${c.query}${item.s("name")} " }
+    e.swap(c.token, caret, word)
+    s.edits.insert(id.clone(), move e)
+    with_talk(mut s, k) { mut c => c.choices.clear() }
+    s.want_focus = id.clone()
+    if c.query == "’" { use_reply(mut s, k, item); return }
+    if c.query == "@" && !item.b("assistant") {
+        with_talk(mut s, k) { mut c =>
+            let keep: Vec<J> = []
+            for m in c.mentions { if m.s("id") != item.s("id") && m.s("name") != item.s("name") { keep.push(m.clone()) } }
+            keep.push(item.clone())
+            c.mentions = move keep
+        }
+        save_parts(mut s, k)
+    }
+    if c.query == ":" && item.s("src").is_empty() { used_emoji(mut s, item.s("text")) }
+    if c.query == "/" && item.s("name") == "poll" { write_text(mut s, k, ""); store_draft(mut s, k, ""); talk_op(mut s, k, "poll", ""); return }
+    if c.query == "/" && item.b("assistant") { ask_ai(mut s, k, "reply"); return }
+    s.set("touched", id)
+}
+/// The message text changed by typing.
+priv fn composed(mut s: State, k: str) needs { Wire } {
+    let text = s.edit(field_of(k))
+    let c = talk_of(s, k)
+    let plain = s.pref().b("disableLinkPreview")
+    let spelled = s.pref().b("spellcheck")
+    if c.room.is_empty() { return }
+    let keep: Vec<J> = [m.clone() for m in c.mentions if text.contains("@${m.s("name")}")]
+    if keep.len() != c.mentions.len() { with_talk(mut s, k) { mut c => c.mentions = keep.clone() }; save_parts(mut s, k) }
+    if !in_edit(c) { store_draft(mut s, k, text) }
+    let url = if text.contains("||") { "" } else { first_url(text) }
+    s.link.tell("chat", "typing", "${q(c.to)},${!text.is_empty()}")
+    with_talk(mut s, k) { mut c =>
+        if c.ignored != url { c.ignored = "" }
+        if url != c.url { c.url = url.clone(); c.card = J {}; c.url_at = if url.is_empty() || plain { 0 } else { s.now + 480 } }
+        c.typing_until = s.now + 4800
+        c.spell_at = if spelled { s.now + 250 } else { 0 }
+        c.bad.clear()
+    }
+    complete_for(mut s, k)
+}
+priv fn first_url(t: str) -> str {
+    let a = t.find("http://") catch { NotFound { .. } => t.len() }
+    let b = t.find("https://") catch { NotFound { .. } => t.len() }
+    let at = min(a, b)
+    if at >= t.len() { return "" }
+    let end = at
+    while end < t.len() && !(t.byte(end) <= ' ' || t.byte(end) == '<' || t.byte(end) == '>' || t.byte(end) == '"' || t.byte(end) == '`') { end += 1 }
+    while end > at && ".,;:!?)}]".contains(t[t.floor_char_boundary(end - 1)..end].clone()) { end -= 1 }
+    if end - at < 9 { "" } else { t[at..end].clone() }
+}
+/// A key the field did not use itself.
+priv fn composer_key(mut s: State, k: str, name: str) -> bool needs { Wire } {
+    if k == "main" && opening_chat(s) { return name == "Return" || name == "Ctrl+Return" }
+    let c = talk_of(s, k)
+    if !c.choices.is_empty() {
+        let n = c.choices.len()
+        if name == "Up" { with_talk(mut s, k) { mut c => c.choice = (c.choice + n - 1) % n }; return true }
+        if name == "Down" { with_talk(mut s, k) { mut c => c.choice = (c.choice + 1) % n }; return true }
+        if name == "Tab" || name == "Return" { complete(mut s, k, c.choice); return true }
+    }
+    let empty = s.edit(field_of(k)).is_empty()
+    if !name.is_empty() && name == key_for(s, "newLine", "Shift+Return") { insert_text(mut s, k, "\n"); return true }
+    if !name.is_empty() && name == key_for(s, "sendArchive", "Ctrl+Return") { send_now(mut s, k, true); return true }
+    let sends = name == key_for(s, "sendNow", "Return")
+    if sends && name != "Return" { send_now(mut s, k); return true }
+    // Return ends a line once another key sends.
+    if name == "Return" && !sends && !(empty && !c.highlight.is_empty()) { insert_text(mut s, k, "\n"); return true }
+    match name {
+        "Shift+Up" => { if !empty { return false }; reach(mut s, k, 1) }
+        "Shift+Down" => { if !empty || c.highlight.is_empty() { return false }; reach(mut s, k, -1) }
+        "Right" => { if !empty || c.highlight.is_empty() { return false }; talk_op(mut s, k, "pickReaction", "") }
+        "Return" => if !c.highlight.is_empty() && empty {
+            let m = focused(s, k, false)
+            if m.b("mine") { start_edit(mut s, k, m) } else { start_reply(mut s, k, m) }
+        } else {
+            send_now(mut s, k)
+        }
+        "Shift+Return" => insert_text(mut s, k, "\n")
+        "Up" => {
+            if !empty { return false }
+            if s.pref().s("arrowUp") == "Edit last message" && c.highlight.is_empty() {
+                let m = focused(s, k, true)
+                start_edit(mut s, k, m)
+            } else {
+                move_focus(mut s, k, 1)
+            }
+        }
+        "Down" => { if c.highlight.is_empty() { return false }; move_focus(mut s, k, -1) }
+        "Del" => {
+            if c.highlight.is_empty() || !empty { return false }
+            let m = focused(s, k, false)
+            if m.b("mine") { talk_op(mut s, k, "delete", m.s("id")) }
+        }
+        "Ctrl+B" => wrap_text(mut s, k, "**", "**")
+        "Ctrl+I" => wrap_text(mut s, k, "_", "_")
+        "Ctrl+Shift+X" => wrap_text(mut s, k, "~~", "~~")
+        "Ctrl+Shift+C" => wrap_text(mut s, k, "`", "`")
+        _ => return false
+    }
+    true
+}

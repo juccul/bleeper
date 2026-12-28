@@ -1,0 +1,365 @@
+namespace bleeper
+
+priv fn field(body: str, name: str) -> str {
+    let json = std.json.Cursor.new(body)
+    let value = try json.field(name)
+    let .Ok(part) = value else { return "" }
+    part.as_str() ?? ""
+}
+
+test "email login preserves leading zeroes and rejects terminal input" {
+    assert email_code(" 001 234 ") == .Some("001234")
+    assert email_code("12345").is_none()
+    assert email_code("12\n345").is_none()
+    assert email_code("1234567").is_none()
+    assert valid_email("alice+chat@example.org")
+    assert !valid_email("@alice:beeper.com")
+}
+test "edits replies reactions and threads keep the addressed event and text" {
+    let draft = Compose { body: "Hi \"there\"\n🍐", reply: "quoted" }
+    let reply = content_for(draft)
+    assert field(reply, "body") == draft.body
+    assert std.json.Cursor.new(reply).field("m.relates_to")?.field("m.in_reply_to")?.field("event_id")?.as_str()? == "quoted"
+    draft.edit = "original"
+    let edit = content_for(draft)
+    assert std.json.Cursor.new(edit).field("m.new_content")?.field("body")?.as_str()? == draft.body
+    assert std.json.Cursor.new(edit).field("m.relates_to")?.field("event_id")?.as_str()? == "original"
+    draft.edit = ""
+    draft.thread = "root"
+    let thread = content_for(draft)
+    assert std.json.Cursor.new(thread).field("m.relates_to")?.field("event_id")?.as_str()? == "root"
+    assert std.json.Cursor.new(thread).field("m.relates_to")?.field("is_falling_back")?.as_bool()?
+    draft.broadcast = true
+    draft.quoted = true
+    let broadcast = std.json.Cursor.new(content_for(draft))
+    assert broadcast.field("com.beeper.broadcast_outside_thread")?.as_bool()?
+    assert !broadcast.field("m.relates_to")?.field("is_falling_back")?.as_bool()?
+    let emoji = reaction("original", "❤️")
+    assert std.json.Cursor.new(emoji).field("m.relates_to")?.field("key")?.as_str()? == "❤️"
+    draft.link = "https://example.org/article"
+    draft.title = "An article"
+    assert !content_for(draft).contains("com.beeper.linkpreviews")
+    draft.body = "Try https://example.org/article"
+    assert content_for(draft).contains("com.beeper.linkpreviews")
+}
+
+test "poll options are validated and have unique ids" {
+    let poll = Poll { question: "Dinner?", answers: ["Thai", "Pasta"], multiple: true }
+    let content = poll_content(poll).unwrap_or("")
+    assert field(content, "org.matrix.msc1767.text") == "Dinner?\n1. Thai\n2. Pasta"
+    assert std.json.Cursor.new(content).field("org.matrix.msc3381.poll.start")?.field("max_selections")?.as_u64()? == 2
+    assert content.contains("opt0") && content.contains("opt1")
+    poll.hidden = true
+    assert poll_content(poll).unwrap_or("").contains("poll.undisclosed")
+    poll.answers.push("   ")
+    assert poll_content(poll).is_none()
+}
+
+test "chat history clears the forward path after a new selection" {
+    let app = App {}
+    assert navigate(mut app, "select", "one")
+    assert navigate(mut app, "select", "two")
+    assert navigate(mut app, "previous", "")
+    assert app.view.selected == "one"
+    assert navigate(mut app, "next", "")
+    assert app.view.selected == "two"
+    assert navigate(mut app, "previous", "")
+    assert navigate(mut app, "select", "three")
+    assert !navigate(mut app, "next", "")
+    assert app.view.selected == "three"
+}
+test "a reused composer does not undo into another chat or keep a selection" {
+    let s = State { now: 1999, active: 1999 }
+    let id = field_of("main")
+    let e = Edit {}
+    e.run(.Insert { text: "previous room" })
+    e.run(.All)
+    s.edits.insert(id.clone(), move e)
+    open_draft(mut s, "main", "next draft")
+    let next = s.edits.lookup(id) ?? Edit {}
+    assert next.empty() && next.caret == next.text.len()
+    assert !next.run(.Undo) && !next.run(.Redo) && next.text == "next draft"
+    // Queued mouse/keyboard events can still point into a previous, longer value.
+    next.write("🎯")
+    next.run(.Press { at: 100, clicks: 1, extend: false })
+    next.run(.Drag { at: 1 })
+    assert next.selected() == "🎯"
+    assert !next.run(.Cut { from: 0, to: 2 })
+    assert !next.run(.Cut { from: 0, to: 100 })
+    assert next.text == "🎯"
+    assert caret_lit(s)
+    s.now += 600
+    assert !caret_lit(s)
+    s.now += 10000
+    assert caret_lit(s)
+
+    provide { Wire } {
+        let ui_state = motion_state()
+        ui_state.big = true
+        ui_state.link.closed = true
+        open_draft(mut ui_state, "main", "submitted")
+        mark_sending(mut ui_state, "main")
+        write_text(mut ui_state, "main", "new typing")
+        heard(mut ui_state, "chat", "submitted", [ready(q("!a:b")), ready(q("submitted")), ready(q(""))])
+        assert ui_state.edit(id) == "new typing" && talk_of(ui_state, "main").sending == 0
+        ui_state.ids.insert(id.clone(), ui.NO_KEY.child("field"))
+        ui_state.id_wins.insert(id.clone(), .Main)
+        open_draft(mut ui_state, "main", "two lines\n🍐 café")
+        ui_state.set("pressing", id)
+        let .Some(all) = key_op(ui_state.edit_now(id), Block {}, .Char { ch: 'a' }, ui.Mods { cmd: true }, true) else { assert false; return }
+        edit_field(mut ui_state, id, move all)
+        assert !ui_state.on("pressing") && ui_state.edit_now(id).selected() == "two lines\n🍐 café"
+        assert key_op(Edit {}, Block {}, .Char { ch: 'a' }, ui.Mods { cmd: true, shift: true }, true) is .None
+        edit_field(mut ui_state, id, .Erase { back: true, word: false })
+        assert ui_state.edit(id).is_empty()
+        edit_field(mut ui_state, id, .Undo)
+        assert ui_state.edit(id) == "two lines\n🍐 café"
+        ui_state.app.view.selected = "!b:b"
+        shortcut(mut ui_state, "Ctrl+A")
+        edit_field(mut ui_state, id, .Insert { text: "replacement" })
+        assert ui_state.edit(id) == "two lines\n🍐 café"
+        ui_state.props.insert("chat.active", ready("{\"id\":\"!b:b\",\"draft\":\"other draft\"}"))
+        talk_sync(mut ui_state)
+        assert ui_state.edit(id) == "replacement" && ui_state.draft_keys.is_empty()
+        edit_field(mut ui_state, id, .Undo)
+        assert ui_state.edit(id) == "other draft"
+        for k in [("Ctrl+Shift+}", "nextSpace"), ("Ctrl+Shift+{", "prevSpace"), ("Ctrl+Shift++", "zoomIn"), ("Ctrl+Shift+/", "shortcuts"),
+                ("Ctrl+Shift+N", "newGroup")] {
+            let .Some(t) = task_for(ui_state, k.0) else { assert false; return }
+            assert t.id == k.1
+        }
+        assert task_for(ui_state, "Ctrl+Shift+?") is .None && key_names("Shift+Up").len() == 1
+        ui_state.set("palette", "1")
+        shortcut(mut ui_state, "Ctrl+A")
+        assert ui_state.edit_now(id).empty()
+    }
+}
+test "closing a timeline drops its rows and signing out discards pending account data" {
+    provide { Wire } {
+        let s = State { link: Link { closed: true } }
+        s.app.view.page = "inbox"
+        s.talks.insert("main", Draft { room: "one" })
+        s.talks.insert("thread", Draft { room: "one", feed: "feed:17" })
+        s.tables.insert("messages", Table {})
+        s.tables.insert("feed:17", Table {})
+        s.props.insert("feed:17.room", ready("{\"id\":\"one\"}"))
+        s.props.insert("chat.prefs", ready("{\"theme\":\"Dark\"}"))
+        put(mut s, "composer:thread", "thread draft")
+        put(mut s, "composer:main", "main draft")
+        assert live_feed(s, "feed:17.room") && !live_feed(s, "feed:1")
+        close_thread(mut s)
+        receive(mut s, "{\"t\":\"rows\",\"k\":\"feed:17\",\"order\":[\"stale\"]}")
+        receive(mut s, "{\"t\":\"state\",\"k\":\"feed:17.room\",\"v\":{\"id\":\"one\"}}")
+        assert !s.tables.contains("feed:17") && !s.props.contains("feed:17.room") && !s.edits.contains("composer:thread")
+        assert s.tables.contains("messages") && s.edit("composer:main") == "main draft"
+        receive(mut s, "{\"k\":\"messages\",\"t\":\"rows\",\"order\":[\"a\",\"b\"],\"rows\":[{\"id\":\"a\"},{\"id\":\"b\"}]}")
+        receive(mut s, "{\"k\":\"messages\",\"t\":\"rows\",\"rows\":[{\"id\":\"a\",\"body\":\"updated\"}]}")
+        assert table_ids(s, "messages").len() == 2 && table_row(s, "messages", "a").s("body") == "updated"
+        receive(mut s, "{\"k\":\"messages\",\"t\":\"rows\",\"order\":[\"b\"],\"rows\":[]}")
+        assert !table_row(s, "messages", "a").has("id") && table_row(s, "messages", "b").has("id")
+        s.recent.push("one")
+        s.asked.insert("19", .File { url: "avatar" })
+        s.answers.insert("cached", Answer {})
+        s.files.insert("photo", "/old/photo")
+        session_event(mut s, Event { kind: "signedOut", a: "", b: "", c: "" })
+        answered(mut s, "19", ready("\"/old/avatar\""))
+        assert s.app.view.page == "email" && s.pref().s("theme") == "Dark"
+        assert s.talks.is_empty() && s.tables.is_empty() && s.recent.is_empty()
+        assert s.files.is_empty() && s.answers.is_empty() && !s.edits.contains("composer:main")
+    }
+}
+test "Desktop links preserve chat IDs, message IDs and drafts without sending" {
+    let .Some(chat) = destination("beeper://select-thread/whatsapp/%21family%3Abeeper.com/%24abc?text=See%20you%20%26%20Sam") else { assert false; return }
+    assert chat.room == "!family:beeper.com" && chat.event == "$$abc"
+    assert chat.text == "See you & Sam"
+    let .Some(matrix) = destination("https://matrix.to/#/%21family%3Abeeper.com/%24abc?via=beeper.com") else { assert false; return }
+    assert matrix.room == chat.room && matrix.event == chat.event
+    let .Some(compose) = destination("bleeper://compose/whatsapp/phone/%2B123456") else { assert false; return }
+    assert compose.recipient == "+123456"
+    assert destination("bleeper://send/whatsapp/id/a?text=forbidden").is_none()
+    assert destination("https://example.org/#/!room:server").is_none()
+    assert destination("file:///etc/hosts").is_none()
+}
+test "device comparison accepts compact and separated emoji and rejects partial lists" {
+    let .Some(icons) = verification_emojis("🦁🐶❤️🐧⚽📎🔧") else { assert false; return }
+    assert icons == "🦁 🐶 ❤️ 🐧 ⚽ 📎 🔧"
+    let .Some(again) = verification_emojis(icons) else { assert false; return }
+    assert again == icons
+    assert verification_emojis("🐶❤️🐧").is_none()
+    assert verification_emojis("🦁🐶❤️🐧⚽📎🔧🚁").is_none()
+}
+test "a reminder targets a message and a clear targets its reminder" {
+    let .Some(add) = reminder_event("!family:test", Reminder { event: "$$quoted\"id", due: 1853401800000, archive: true }) else { assert false; return }
+    let content = std.json.Cursor.new(add).field("content")?
+    assert content.field("com.beeper.relates_to")?.field("event_id")?.as_str()? == "$$quoted\"id"
+    assert content.field("remind_at_ms")?.as_i64()? == 1853401800000
+    let .Some(clear) = reminder_event("!family:test", Reminder { event: "$$root", ref: "$$old" }) else { assert false; return }
+    assert field(clear, "type") == "m.room.redaction"
+    assert std.json.Cursor.new(clear).field("content")?.field("redacts")?.as_str()? == "$$old"
+    assert reminder_event("!family:test", Reminder { event: "$$root" }).is_none()
+    assert reminder_event("!family:test", Reminder { event: "~unsent", due: 1 }).is_none()
+}
+test "label schedules preserve overnight shifts and reject incomplete times" {
+    let hours = LabelHours { timezone_id: "Europe/Madrid", schedules: [
+        LabelSpan { days: ["friday", "saturday"], start_minute: 1320, end_minute: 120 }
+    ] }
+    assert valid_hours(hours)
+    let edit = LabelEdit { op: "create", name: "Evening shift", visibility: "dm_only", hours }
+    let .Some(data) = label_command(edit) else { assert false; return }
+    assert std.json.Cursor.new(data).field("hours")?.field("timezone_id")?.as_str()? == "Europe/Madrid"
+    assert !valid_hours(LabelHours { timezone_id: "UTC", schedules: [
+        LabelSpan { days: ["monday"], start_minute: 1440, end_minute: 50 }
+    ] })
+    assert label_command(LabelEdit { op: "remove" }).is_none()
+}
+test "a blast is one request per selection, even with overlapping labels" {
+    let .Some(data) = blast_command(Blast {
+        rooms: ["!club:test", "!team:test", "!club:test"], labels: ["!a:test", "~local", "!a:test"],
+        body: "Rain or shine?"
+    }) else { assert false; return }
+    assert data.contains("\"rooms\":[\"!club:test\",\"!team:test\"]")
+    assert data.contains("\"labels\":[\"!a:test\"]")
+    assert std.json.Cursor.new(data).field("content")?.field("body")?.as_str()? == "Rain or shine?"
+    assert blast_command(Blast { rooms: ["!club:test"], file: "/tmp/poster.jpg" }).is_some()
+    assert blast_command(Blast { rooms: ["!club:test", ""] , body: "hello" }).is_none()
+    assert blast_command(Blast { rooms: ["!club:test"] }).is_none()
+    provide { Wire } {
+        let s = motion_state()
+        show_dialog(mut s, "forward", "{}")
+        s.set("d:people", "first")
+        s.here = "w2"
+        show_dialog(mut s, "forward", "{}")
+        assert dialog_at(s, "w2") < 0 && s.var("d:people") == "first"
+        confirm(mut s, "Confirm", "", "OK", .Tick)
+        assert close_dialog(mut s) && s.var("d:people") == "first"
+        s.here = ""
+        assert close_dialog(mut s) && !s.on("d:people")
+    }
+}
+test "scheduled attachments are independent of text and cannot repeat" {
+    let .Some(data) = schedule_command(ScheduledMessage { due: 1853401800000, ifQuiet: true, attachments: ["doc"], thread: "$$reply" }) else { assert false; return }
+    assert field(data, "thread") == "$$reply" && json(data).b("ifQuiet")
+    assert schedule_command(ScheduledMessage { due: 1, attachments: ["doc", "doc"] }).is_none()
+    assert schedule_command(ScheduledMessage { due: 1 }).is_none()
+}
+test "pins move in both directions within the visible list" {
+    let ids: Vec<str> = ["!a:x","!b:x","!c:x"]
+    let .Some(down) = move_pin("!a:x",PinMove { target: "!c:x", visible: ids.clone() }) else { assert false; return }
+    assert down.contains("\"ordered\":[\"!b:x\",\"!c:x\",\"!a:x\"]")
+    let .Some(up) = move_pin("!c:x",PinMove { target: "!a:x", visible: ids.clone() }) else { assert false; return }
+    assert up.contains("\"ordered\":[\"!c:x\",\"!a:x\",\"!b:x\"]")
+    assert move_pin("!z:x",PinMove { target: "!c:x", visible: ids.clone() }).is_none()
+    assert move_pin("!a:x",PinMove { target: "!b:x", visible: ["!b:x","!a:x","!a:x"] }).is_none()
+}
+test "a private union references distinct source chats and an explicit default" {
+    let edit = MergeEdit { op: "create", title: "Ada \"L\"", rooms: ["!a:x","!b:y"], primary: "!b:y" }
+    let .Some(data) = merge_command("",edit) else { assert false; return }
+    assert data.contains("\"visibility\":\"private\"")
+    assert data.contains("\"com.beeper.union\":true")
+    assert data.contains("\"name\":\"Ada \\\"L\\\"\"")
+    assert data.contains("\"state_key\":\"!b:y\",\"content\":{\"via\":[\"beeper.com\"]}")
+    assert merge_command("", MergeEdit { op: "create", rooms: ["!a:x","!a:x"], primary: "!a:x" }).is_none()
+    assert merge_command("", MergeEdit { op: "create", rooms: ["!a:x","!b:y"], primary: "!c:z" }).is_none()
+    assert merge_command("!a:x", MergeEdit {op: "edit", rooms: ["!b:y","!a:x"], primary: "!b:y"}).is_none()
+    assert merge_command("!a:x", MergeEdit {op: "remove"}).is_some()
+}
+test "access changes require their own scope and explicit confirmation" {
+    assert access_command("!a:b",ChatAccess {op:"accept"}).is_some()
+    assert access_command("",ChatAccess {op:"accept"}).is_none()
+    assert access_command("!a:b",ChatAccess {op:"deleteEveryone"}).is_none()
+    assert access_command("!a:b",ChatAccess {op:"deleteChat",confirmed:true}).is_some()
+    assert access_command("!a:b",ChatAccess {op:"admin",confirmed:true}).is_none()
+    assert access_command("!a:b",ChatAccess {op:"regular",target:"@sam:b",confirmed:true}).is_some()
+    assert access_command("!a:b",ChatAccess {op:"block",target:"@sam:b",confirmed:true}).is_none()
+    assert access_command("!a:b",ChatAccess {op:"block",report:true,confirmed:true}).is_some()
+    assert access_command("!a:b",ChatAccess {op:"unblock",report:true,confirmed:true}).is_none()
+}
+test "a personal chat photo cannot accidentally become shared or cleared" {
+    assert photo_command("!a:b",ChatPhoto {target:"individual",file:"photo.png"}).is_none()
+    assert photo_command("!a:b",ChatPhoto {target:"shared",file:"photo.png",remove:true}).is_none()
+    assert photo_command("!a:b",ChatPhoto {target:"personal",file:"photo.png",zoom:50}).is_none()
+    assert photo_command("!a:b",ChatPhoto {target:"personal",file:"photo.png",x:0,y:10000,zoom:400}).is_some()
+    assert photo_command("!a:b",ChatPhoto {target:"personal",remove:true}).is_some()
+    assert photo_command("!a:b",ChatPhoto {target:"shared",color:"#FFF4B8"}).is_some()
+}
+test "notebooks use a private encrypted chat and notes use message edits" {
+    assert notebook_command("  ").is_none()
+    let .Some(room) = notebook_command("  Ski \"trip\" ") else { assert false; return }
+    assert room.contains("\"visibility\":\"private\"")
+    assert room.contains("\"name\":\"Ski \\\"trip\\\"\"")
+    assert room.contains("com.beeper.rooms.notebook")
+    assert room.contains("m.megolm.v1.aes-sha2")
+    assert !room.contains("invite")
+    let .Some(note) = note_change("!n:x",NoteChange { id:"$1", previous:"- [ ] Book ski hire", body:"- [x] Book ski hire" }) else { assert false; return }
+    assert note.contains("\"rel_type\":\"m.replace\"")
+    assert note.contains("\"body\":\"- [x] Book ski hire\"")
+    assert note_change("!n:x",NoteChange { id:"~first", previous:"Blue",body:"Red" }).is_none()
+    assert note_change("!n:x",NoteChange { id:"$2", previous:"Blue",body:"Blue" }).is_none()
+}
+test "a room mention is a Matrix flag and participant IDs are unique" {
+    let body = content_for(Compose {body:"@room ask @Alex",mentions:["@room","@alex:x","@alex:x","@room"]})
+    assert body.contains("\"m.mentions\":{\"user_ids\":[\"@alex:x\"],\"room\":true}")
+    assert !content_for(Compose {body:"@room"}).contains("m.mentions")
+}
+test "sticker previews and account changes have separate authorization" {
+    let preview = StickerRequest { op:"preview", request:"1", account:"work", url:"https://t.me/addstickers/forest" }
+    assert sticker_command(std.json.encode(preview)).is_some()
+    preview.op = "import"
+    assert sticker_command(std.json.encode(preview)).is_none()
+    preview.confirmed = true
+    assert sticker_command(std.json.encode(preview)).is_some()
+    preview.url = "file:///tmp/pack"
+    assert sticker_command(std.json.encode(preview)).is_none()
+    preview.op = "uninstall"
+    assert sticker_command(std.json.encode(preview)).is_none()
+    preview.key = "a"
+    assert sticker_command(std.json.encode(preview)).is_some()
+    preview.confirmed = false
+    assert sticker_command(std.json.encode(preview)).is_none()
+}
+test "account confirmation stays bound to the operation, device list and email challenge" {
+    let request = AccountRequest { op:"deviceLogout", request:"first", devices:["laptop","phone"] }
+    assert account_command(std.json.encode(request)).is_none()
+    request.confirmed = true
+    assert account_command(std.json.encode(request)).is_some()
+    request.devices.push("laptop")
+    assert account_command(std.json.encode(request)).is_none()
+    request.op = "verify"
+    request.code = " 012-340 "
+    assert account_command(std.json.encode(request)).is_none()
+    request.devices = []
+    assert account_command(std.json.encode(request)).unwrap_or("").contains("012340")
+    request.code = "01234a"
+    assert account_command(std.json.encode(request)).is_none()
+    request.op = "unlink"
+    request.code = ""
+    request.method = "apple"
+    request.confirmed = false
+    assert account_command(std.json.encode(request)).is_none()
+    request.confirmed = true
+    assert account_command(std.json.encode(request)).is_some()
+}
+test "locations need exact coordinates within range" {
+    let .Some(data) = place_content(Place { latitude:"59.329300", longitude:"-18.068600", thread:"$$root" }) else { assert false; return }
+    assert field(data, "geo_uri") == "geo:59.329300,-18.068600"
+    assert data.contains("\"rel_type\":\"m.thread\"")
+    assert place_content(Place { latitude:"90.000000", longitude:"180.000000" }).is_some()
+    assert place_content(Place { latitude:"90.000001", longitude:"0.000000" }).is_none()
+    assert place_content(Place { latitude:"5.0;u=1", longitude:"0.000000" }).is_none()
+    assert place_content(Place { latitude:"1-.000000", longitude:"0.000000" }).is_none()
+}
+test "a message held for undo keeps its formatting and cannot carry supplied content" {
+    let compose = Compose { body:"waves", format:"emote" }
+    let .Some(data) = schedule_command(ScheduledMessage { due:5, undo:true, compose:compose, content:"{}" }) else { assert false; return }
+    assert field(data, "body") == "waves"
+    assert field(field(data, "content"), "msgtype") == "m.emote"
+    assert schedule_command(ScheduledMessage { due:5, undo:true, compose: Compose { body:"x", edit:"$$1" } }).is_none()
+    let .Some(plain) = schedule_command(ScheduledMessage { due:5, body:"hi", content:"{}" }) else { assert false; return }
+    assert field(plain, "content") == ""
+}
+test "auto-archive rules accept only Beeper triggers" {
+    assert archive_rule(ArchiveRule {}).unwrap_or("").contains("\"rules\":[]")
+    assert archive_rule(ArchiveRule { kind:"after_reply", delay_ms:600000 }).is_some()
+    assert archive_rule(ArchiveRule { kind:"always" }).is_none()
+    assert archive_rule(ArchiveRule { kind:"after_read", delay_ms:-1 }).is_none()
+}

@@ -1,0 +1,85 @@
+namespace engine
+
+pub fn or(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+pub fn low(s: str) -> str { std.text.lower(s) }
+/// Whether `part` occurs in `s`, in any case.
+pub fn has_fold(s: str, part: str) -> bool { part.is_empty() || low(s).contains(low(part)) }
+pub fn spot(s: str, part: str) -> Option<u64> { let r: Option<u64> = try s.find(part); r }
+pub fn spot_from(s: str, part: str, from: u64) -> Option<u64> { if from > s.len() { return .None }; let r: Option<u64> = try s.find_from(part, from); r }
+/// Up to the first `mark`, or all of it.
+pub fn before(s: str, mark: str) -> str { match spot(s, mark) { .Some(i) => s[0..i].clone(), .None => s.clone() } }
+/// What follows the first `mark`, or nothing.
+pub fn after(s: str, mark: str) -> str { match spot(s, mark) { .Some(i) => s[i + mark.len()..s.len()].clone(), .None => "" } }
+pub fn after_last(s: str, mark: str) -> str {
+    let at: Option<u64> = .None
+    let from: u64 = 0
+    while spot_from(s, mark, from) is .Some(i) { at = .Some(i); from = i + mark.len() }
+    match at { .Some(i) => s[i + mark.len()..s.len()].clone(), .None => s.clone() }
+}
+pub fn skip_start(s: str, n: u64) -> str { if n >= s.len() { "" } else { s[n..s.len()].clone() } }
+pub fn chop(s: str, n: u64) -> str { if n >= s.len() { "" } else { s[0..s.floor_char_boundary(s.len() - n)].clone() } }
+/// At most `n` characters.
+pub fn left(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if s.is_char_boundary(i) { if count == n { return s[0..i].clone() }; count += 1 }
+    }
+    s.clone()
+}
+pub fn chars_in(s: str) -> u64 { let n: u64 = 0; for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }; n }
+/// Runs of space become one space.
+pub fn simplified(s: str) -> str {
+    let out = ""
+    let gap = false
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) <= 32 {
+            if i > from { if gap && !out.is_empty() { out.push(" ") }; out.push(s[from..i].clone()) ; gap = false }
+            from = i + 1
+            gap = true
+        }
+    }
+    if s.len() > from { if gap && !out.is_empty() { out.push(" ") }; out.push(s[from..s.len()].clone()) }
+    out
+}
+pub fn to_int(s: str) -> i64 { std.num.parse_i64(s) catch { _ => 0 } }
+pub fn is_int(s: str) -> bool { let n: Option<i64> = try std.num.parse_i64(s); n is .Some(_) }
+/// The part of a Matrix identifier before its server.
+pub fn localpart(id: str) -> str {
+    let s = if id.starts_with("@") || id.starts_with("!") || id.starts_with("#") { id[1..id.len()].clone() } else { id.clone() }
+    before(s, ":")
+}
+pub fn escape_html(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+pub fn hex_of(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b { out.push_byte(hex_char(c / 16)); out.push_byte(hex_char(c % 16)) }
+    out.to_str() ?? ""
+}
+pub fn now() -> i64 needs { Os } { std.sys.Clock.wall().ns / 1000000 }
+pub fn alnum(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+pub fn hex_digit(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }
+/// Whether this is what `uuid` makes.
+pub fn is_uuid(s: [u8]) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36u64 { if !(if i == 8 || i == 13 || i == 18 || i == 23 { s[i] == '-' } else { hex_digit(s[i]) }) { return false } }
+    true
+}
+pub fn uuid() -> str needs { Os } {
+    let b = std.sys.Random.bytes(16) ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    b[6] = b[6] & 0x0f | 0x40
+    b[8] = b[8] & 0x3f | 0x80
+    let h = hex_of(b.view_of())
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+pub fn among(list: [str], s: str) -> bool { for x in list { if x == s { return true } }; false }
+pub fn insert_text(mut list: Vec<str>, s: str) { if !among(list, s) { list.push(s.clone()) } }
+
+test "text helpers" {
+    assert simplified("  a \n b  ") == "a b" && left("héllo", 2) == "hé" && chars_in("héllo") == 5
+    assert after("a:b:c", ":") == "b:c" && after_last("a:b:c", ":") == "c" && before("a:b", ":") == "a"
+    assert localpart("@lee:example.org") == "lee" && has_fold("ÉTÉ", "été")
+}
+
+pub fn one(s: str) -> Vec<str> { let v: Vec<str> = [s.clone()]; v }
+pub fn utf8(b: [u8]) -> str { let t = try std.text.from_utf8_slice(b); match t { .Ok(s) => s, .Err(_) => "" } }

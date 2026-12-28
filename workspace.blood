@@ -1,0 +1,5 @@
+/// pkg is a copy at a pinned commit; the Makefile fetches it and applies tools/*.patch.
+Workspace {
+    members: ["app", "engine", "signin", "lean", "pkg/bsqlite", "pkg/image", "pkg/md", "pkg/ansi", "pkg/html", "pkg/abi", "pkg/ui", "pkg/ui/app", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/verify"]
+    toolchain: "0.0.23"
+}

@@ -1,0 +1,387 @@
+namespace bleeper
+
+priv const REGULAR: u8 = 16
+priv const MEDIUM: u8 = 17
+priv const SEMIBOLD: u8 = 18
+priv const BOLD: u8 = 19
+priv const ITALIC: u8 = 20
+priv const BOLD_ITALIC: u8 = 21
+priv const MONO: u8 = 22
+priv const ICONS: u8 = 23
+priv const SCRIPTS: u8 = 32
+
+// The window blends in linear light, which makes see-through black too faint
+// and white too strong. Their strength is changed to look as it would in a
+// browser; `tint` changes it back, since it mixes as a browser does.
+priv const NIGHT: f32 = 0.014
+priv fn hex(rgb: u32, a: f32 = 1.0) -> ui.Color {
+    if a <= 0.0 || a >= 1.0 { return ui.Color.from_rgb(rgb, a) }
+    if rgb == 0 { return ui.Color.from_rgb(rgb, 1.0 - std.f32.pow(1.0 - a, 2.2)) }
+    if rgb == 0xffffff { return ui.Color.from_rgb(rgb, (std.f32.pow(0.144 + 0.856 * a, 2.2) - NIGHT) / (1.0 - NIGHT)) }
+    ui.Color.from_rgb(rgb, a)
+}
+/// How much of a dimmed control to keep so that it looks as faint as asked.
+priv fn faint(l: Look, off: bool, a: f32 = 0.4) -> f32 { if !off { 1.0 } else if l.dark { std.f32.pow(a, 1.6) } else { std.f32.pow(a, 0.55) } }
+priv fn plain_alpha(c: ui.Color) -> f32 {
+    if c.a <= 0.0 || c.a >= 1.0 { return c.a }
+    if c.r + c.g + c.b <= 0.0 { return 1.0 - std.f32.pow(1.0 - c.a, 1.0 / 2.2) }
+    if c.r + c.g + c.b >= 2.999 { return (std.f32.pow(c.a * (1.0 - NIGHT) + NIGHT, 1.0 / 2.2) - 0.144) / 0.856 }
+    c.a
+}
+/// A colour laid thinly over what is behind it, as strong as in a browser.
+priv fn wash(c: ui.Color, a: f32) -> ui.Color {
+    c.with_alpha(hex(if c.r * 0.3 + c.g * 0.59 + c.b * 0.11 > 0.25 { 0xffffff } else { 0 }, a).a)
+}
+/// `#rrggbb` or `#aarrggbb`, as preferences and the engine write colours.
+priv fn parse_color(text: str, otherwise: ui.Color) -> ui.Color {
+    if !text.starts_with("#") { return otherwise }
+    let n: u32 = 0
+    for i in 1..text.len() {
+        let b = text.byte(i)
+        let d = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            return otherwise
+        }
+        n = n.wrapping_mul(16).wrapping_add(d.to_u32())
+    }
+    if text.len() == 7 { hex(n) } else if text.len() == 9 { hex(n % 16777216, (n / 16777216).to_f32() / 255.0) } else { otherwise }
+}
+/// Paints a translucent colour over a solid one.
+priv fn tint(base: ui.Color, over: ui.Color) -> ui.Color {
+    if over.a <= 0.0 { return base }
+    if base.a <= 0.0 { return over }
+    ui.Color.over_srgb(base, over.with_alpha(1.0), plain_alpha(over))
+}
+priv const CLEAR: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+priv const WHITE: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+@derive(Copy)
+pub struct Look {
+    dark: bool
+    ink: ui.Color
+    sub: ui.Color
+    hint: ui.Color
+    dim: ui.Color
+    paper: ui.Color
+    panel: ui.Color
+    card: ui.Color
+    soft: ui.Color
+    canvas: ui.Color
+    bubble: ui.Color
+    floating: ui.Color
+    slot: ui.Color
+    input: ui.Color
+    outline: ui.Color
+    rule: ui.Color
+    hover: ui.Color
+    selected: ui.Color
+    sidebar: ui.Color
+    divider: ui.Color
+    blue: ui.Color
+    accent: ui.Color
+    danger: ui.Color
+    green: ui.Color
+}
+priv fn selected_row(l: Look) -> ui.Color { ui.Color.over_srgb(l.sidebar, l.accent, if l.dark { 0.235 } else { 0.105 }) }
+priv fn themed(base: ui.Color, theme: str) -> ui.Color {
+    if theme.is_empty() { base } else { ui.Color.over_srgb(base, parse_color(theme, base), 0.1) }
+}
+priv fn look(dark: bool, accent: str, theme: str) -> Look {
+    let own = !accent.is_empty() && accent != "#0c4dff"
+    if dark {
+        Look {
+            dark, ink: hex(0xf3f4f6), sub: hex(0xb6bac3), hint: hex(0x9ca1ad), dim: hex(0x808692), paper: hex(0x1e2024)
+            panel: hex(0x26282e), card: hex(0x2d3036), soft: hex(0x33363d), canvas: hex(0x131518), bubble: hex(0x292c32)
+            floating: hex(0x25282d), slot: hex(0x292c32), input: hex(0x282b30), outline: hex(0xffffff, 0.17), rule: hex(0xffffff, 0.098)
+            hover: hex(0xffffff, 0.064), selected: hex(0xffffff, 0.115), sidebar: themed(hex(0x1d1f23), theme), divider: hex(0x303238)
+            blue: hex(0x6da6ff), accent: if own { parse_color(accent, hex(0x2561fb)) } else { hex(0x2561fb) }
+            danger: hex(0xff747b), green: hex(0x36df8a)
+        }
+    } else {
+        Look {
+            dark, ink: hex(0x1c2028), sub: hex(0x545b67), hint: hex(0x697280), dim: hex(0x929aa6), paper: hex(0xffffff)
+            panel: hex(0xf4f4f6), card: hex(0xffffff), soft: hex(0xedeff3), canvas: hex(0xffffff), bubble: hex(0xedeff3)
+            floating: hex(0xffffff), slot: hex(0xffffff), input: hex(0xf2f4f7), outline: hex(0x000000, 0.13), rule: hex(0x000000, 0.082)
+            hover: hex(0x000000, 0.043), selected: hex(0x000000, 0.085), sidebar: themed(hex(0xf3f5f8), theme), divider: hex(0xe0e3e9)
+            blue: hex(0x0c4dff), accent: if own { parse_color(accent, hex(0x0d4ffb)) } else { hex(0x0d4ffb) }
+            danger: hex(0xe8323c), green: hex(0x08b464)
+        }
+    }
+}
+priv fn network_color(id: str) -> ui.Color {
+    hex(match id {
+        "beeper" => 0x4856ff
+        "whatsapp" => 0x17c862
+        "signal" => 0x387bff
+        "telegram" => 0x239ad7
+        "slack" => 0x59164f
+        "discord" => 0x5865f2
+        "instagram" => 0xe43678
+        "facebook" => 0x2084fb
+        "messenger" => 0x7a47ff
+        "googlemessages" => 0x1b71ec
+        "googlechat" => 0x15a960
+        "googlevoice" => 0x18a057
+        "x" => 0x181818
+        "linkedin" => 0x0a66c2
+        "tumblr" => 0x001936
+        "line" => 0x00bf50
+        "imessage" => 0x2cb858
+        "bluesky" => 0x1385fa
+        "snapchat" => 0xe3bb00
+        "reddit" => 0xff4500
+        "wechat" => 0x00c865
+        "viber" => 0x7d3daf
+        "threads" => 0x141414
+        _ => 0x4355ed
+    })
+}
+priv fn known_network(id: str) -> bool { network_color(id) != hex(0x4355ed) }
+/// The JavaScript string hash the Qt version used, over UTF-16 units.
+priv fn hash_of(s: str) -> u64 {
+    let n: u32 = 0
+    for c in s.chars() {
+        if c < 65536 { n = n.wrapping_mul(31).wrapping_add(c) } else {
+            let r = c - 65536
+            n = n.wrapping_mul(31).wrapping_add(55296 + r / 1024)
+            n = n.wrapping_mul(31).wrapping_add(56320 + r % 1024)
+        }
+    }
+    if n >= 2147483648 { (4294967296 - n.to_u64()) } else { n.to_u64() }
+}
+priv const HUES: [u32; 9] = [0xde274a, 0x8a53d9, 0xee1350, 0x039c83, 0xd46914, 0x3a7bea, 0xa850af, 0x48882b, 0x0e92aa]
+priv fn avatar_color(s: str) -> ui.Color { hex(HUES[hash_of(s) % 9]) }
+priv fn first_char(s: str) -> str {
+    for c in s.chars() { return char_text(c) }
+    ""
+}
+priv fn char_text(c: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    if c < 128 { b.push_byte(c.to_u8()) } else if c < 2048 {
+        b.push_byte((192 + c / 64).to_u8())
+        b.push_byte((128 + c % 64).to_u8())
+    } else if c < 65536 {
+        b.push_byte((224 + c / 4096).to_u8())
+        b.push_byte((128 + c / 64 % 64).to_u8())
+        b.push_byte((128 + c % 64).to_u8())
+    } else {
+        b.push_byte((240 + c / 262144).to_u8())
+        b.push_byte((128 + c / 4096 % 64).to_u8())
+        b.push_byte((128 + c / 64 % 64).to_u8())
+        b.push_byte((128 + c % 64).to_u8())
+    }
+    b.to_str() ?? ""
+}
+/// Upper-case for initials: ASCII, Latin-1, Greek and Cyrillic.
+priv fn upper(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = if c >= 97 && c <= 122 || c >= 224 && c <= 254 && c != 247 || c >= 945 && c <= 969 && c != 962 || c >= 1072 && c <= 1103 {
+            c - 32
+        } else if c >= 1104 && c <= 1119 {
+            c - 80
+        } else {
+            c
+        }
+        out.push(char_text(u))
+    }
+    out
+}
+priv fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = if c >= 65 && c <= 90 || c >= 192 && c <= 222 && c != 215 || c >= 913 && c <= 937 || c >= 1040 && c <= 1071 {
+            c + 32
+        } else if c >= 1024 && c <= 1039 {
+            c + 80
+        } else {
+            c
+        }
+        out.push(char_text(u))
+    }
+    out
+}
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.replace("\n", " ").replace("\t", " ").split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+priv fn initials(name: str) -> str {
+    let s = if name.starts_with("@") || name.starts_with("!") || name.starts_with("#") { name[1..name.len()].clone() } else { name.clone() }
+    let words = words_of(s)
+    if words.is_empty() { return "" }
+    let out = first_char(words[0])
+    for i in 1..words.len() {
+        let last = words[words.len() - i]
+        if emoji_count(last) == 0 { out.push(first_char(last)); break }
+    }
+    upper(out)
+}
+
+// Dates. `off` is the local zone's offset in seconds.
+@derive(Copy)
+priv struct Date { y: i64, m: i64, d: i64, h: i64, min: i64, s: i64, week: i64, days: i64 }
+priv fn date_of(ms: i64, off: i64) -> Date {
+    let t = std.i64.div_floor(ms, 1000) + off
+    let days = std.i64.div_floor(t, 86400)
+    let left = t - days * 86400
+    let (y, m, d) = lean.date_of(days)
+    Date { y, m, d, h: left / 3600, min: left / 60 % 60, s: left % 60, week: floor_mod(days + 4, 7), days }
+}
+priv fn floor_mod(a: i64, b: i64) -> i64 { a - std.i64.div_floor(a, b) * b }
+priv const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+/// Dates in the other interface languages, in the order of `lean.TONGUES`.
+priv const DAYS_IN: [str; 5] = ["Sonntag Montag Dienstag Mittwoch Donnerstag Freitag Samstag", "domingo lunes martes miércoles jueves viernes sábado",
+    "dimanche lundi mardi mercredi jeudi vendredi samedi", "日曜日 月曜日 火曜日 水曜日 木曜日 金曜日 土曜日",
+    "domingo segunda-feira terça-feira quarta-feira quinta-feira sexta-feira sábado"]
+priv const DAYS_SHORT: [str; 5] = ["So Mo Di Mi Do Fr Sa", "dom lun mar mié jue vie sáb", "dim. lun. mar. mer. jeu. ven. sam.", "日 月 火 水 木 金 土",
+    "dom. seg. ter. qua. qui. sex. sáb."]
+priv const MONTHS_IN: [str; 5] = ["Januar Februar März April Mai Juni Juli August September Oktober November Dezember",
+    "enero febrero marzo abril mayo junio julio agosto septiembre octubre noviembre diciembre",
+    "janvier février mars avril mai juin juillet août septembre octobre novembre décembre", "1月 2月 3月 4月 5月 6月 7月 8月 9月 10月 11月 12月",
+    "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro"]
+priv const MONTHS_SHORT: [str; 5] = ["Jan. Feb. März Apr. Mai Juni Juli Aug. Sept. Okt. Nov. Dez.", "ene feb mar abr may jun jul ago sept oct nov dic",
+    "janv. févr. mars avr. mai juin juil. août sept. oct. nov. déc.", "1月 2月 3月 4月 5月 6月 7月 8月 9月 10月 11月 12月",
+    "jan. fev. mar. abr. mai. jun. jul. ago. set. out. nov. dez."]
+/// Yesterday, today and tomorrow.
+priv const NEAR: [[str; 3]; 5] = [["Gestern", "Heute", "Morgen"], ["Ayer", "Hoy", "Mañana"], ["Hier", "Aujourd’hui", "Demain"], ["昨日", "今日", "明日"],
+    ["Ontem", "Hoje", "Amanhã"]]
+/// Which language a clock speaks: 0 is English.
+priv fn lang_ix(name: str) -> u64 { for i in 0..lean.TONGUES.len() { if lean.TONGUES[i] == name { return i + 1 } }; 0 }
+priv fn nth(list: str, i: i64) -> str { std.text.split(list, " ")[i.to_u64()].clone() }
+pub fn Clock.weekday(c: Clock, i: i64, brief: bool = false) -> str {
+    if c.lang == 0 {
+        if brief { short(DAYS[i.to_u64()]) } else { DAYS[i.to_u64()].clone() }
+    } else {
+        nth(if brief { DAYS_SHORT[c.lang - 1] } else { DAYS_IN[c.lang - 1] }, i)
+    }
+}
+/// A month by its number, from 1.
+pub fn Clock.month(c: Clock, m: i64, brief: bool = false) -> str {
+    if c.lang == 0 {
+        if brief { short(MONTHS[(m - 1).to_u64()]) } else { MONTHS[(m - 1).to_u64()].clone() }
+    } else {
+        nth(if brief { MONTHS_SHORT[c.lang - 1] } else { MONTHS_IN[c.lang - 1] }, m - 1)
+    }
+}
+/// A month and its year.
+pub fn Clock.month_year(c: Clock, y: i64, m: i64) -> str { match c.lang { 4 => "${y}年${c.month(m)}", 2 | 5 => "${c.month(m)} de $y", _ => "${c.month(m)} $y" } }
+/// A date without its weekday. The year is left out when it is 0.
+pub fn Clock.date(c: Clock, y: i64, m: i64, d: i64) -> str {
+    let month = c.month(m, true)
+    match c.lang {
+        0 => if y == 0 { "$month $d" } else { "$month $d, $y" }
+        1 => if y == 0 { "$d. $month" } else { "$d. $month $y" }
+        4 => if y == 0 { "$month${d}日" } else { "${y}年$month${d}日" }
+        5 => if y == 0 { "$d de $month" } else { "$d de $month de $y" }
+        _ => if y == 0 { "$d $month" } else { "$d $month $y" }
+    }
+}
+priv fn pad2(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn short(s: str) -> str { s[0..3].clone() }
+
+@derive(Copy)
+pub struct Clock { now: i64 = 0, off: i64 = 0, full: bool = false, zones: Zones = Zones {}, lang: u64 = 0 }
+/// When the local zone's offset changes, so other seasons read right too.
+@derive(Copy)
+pub struct Zones { n: u64 = 0, from: [i64; 12] = [0; 12], off: [i64; 12] = [0; 12] }
+pub fn Clock.at(c: Clock, ms: i64) -> i64 {
+    if c.zones.n == 0 { return c.off }
+    let off = c.zones.off[0]
+    for i in 0..c.zones.n { if ms >= c.zones.from[i] { off = c.zones.off[i] } }
+    off
+}
+/// The moment a local date and time names.
+pub fn Clock.moment(c: Clock, y: i64, m: i64, d: i64, h: i64, min: i64) -> i64 {
+    let flat = (lean.days_from(y, m, d) * 86400 + h * 3600 + min * 60) * 1000
+    let t = flat - c.at(flat) * 1000
+    flat - c.at(t) * 1000
+}
+pub fn Clock.time(c: Clock, ms: i64) -> str {
+    if ms == 0 { return "" }
+    let d = date_of(ms, c.at(ms))
+    if c.full { return "${pad2(d.h)}:${pad2(d.min)}" }
+    let h = if d.h % 12 == 0 { 12 } else { d.h % 12 }
+    "$h:${pad2(d.min)} ${if d.h < 12 { "AM" } else { "PM" }}"
+}
+pub fn Clock.days(c: Clock, ms: i64) -> i64 { date_of(c.now, c.at(c.now)).days - date_of(ms, c.at(ms)).days }
+pub fn Clock.stamp(c: Clock, ms: i64) -> str {
+    if ms == 0 { return "" }
+    let n = c.days(ms)
+    let d = date_of(ms, c.at(ms))
+    if n == 0 {
+        c.time(ms)
+    } else if n == 1 {
+        if c.lang == 0 { "Yesterday" } else { NEAR[c.lang - 1][0].clone() }
+    } else if n > 0 && n < 7 {
+        c.weekday(d.week, true)
+    }
+    else if n > 360 {
+        match c.lang {
+            0 => "${d.m}/${d.d}/${pad2(d.y % 100)}"
+            1 => "${pad2(d.d)}.${pad2(d.m)}.${pad2(d.y % 100)}"
+            4 => "${d.y}/${d.m}/${d.d}"
+            _ => "${pad2(d.d)}/${pad2(d.m)}/${pad2(d.y % 100)}"
+        }
+    }
+    else { c.date(0, d.m, d.d) }
+}
+pub fn Clock.day(c: Clock, ms: i64) -> str {
+    let n = c.days(ms)
+    let d = date_of(ms, c.at(ms))
+    if n >= -1 && n <= 1 && c.lang > 0 { return NEAR[c.lang - 1][(1 - n).to_u64()].clone() }
+    if n == 0 { "Today" } else if n == 1 { "Yesterday" } else if n == -1 { "Tomorrow" }
+    else if d.y != date_of(c.now, c.at(c.now)).y { c.date(d.y, d.m, d.d) }
+    else {
+        let day = c.weekday(d.week)
+        let date = c.date(0, d.m, d.d)
+        match c.lang { 3 => "$day $date", 4 => "$date(${c.weekday(d.week, true)})", _ => "$day, $date" }
+    }
+}
+pub fn Clock.when(c: Clock, ms: i64) -> str {
+    if ms == 0 { "" } else { "${c.day(ms)}${match c.lang { 0 => " at ", 1 => " um ", 2 => " a las ", 3 => " à ", 4 => " ", _ => " às " }}${c.time(ms)}" }
+}
+priv fn duration(ms: i64) -> str {
+    let s = if ms < 0 { 0 } else { ms / 1000 }
+    "${s / 60}:${pad2(s % 60)}"
+}
+priv fn plural(n: i64, unit: str) -> str { if n == 1 { "1 $unit" } else { "$n ${unit}s" } }
+priv fn elapsed(ms: i64) -> str {
+    if ms == 0 { return "Off" }
+    let units: [(str, i64); 6] = [("year", 31536000000), ("week", 604800000), ("day", 86400000), ("hour", 3600000), ("minute", 60000), ("second", 1000)]
+    for u in units { if ms >= u.1 && ms % u.1 == 0 { return plural(ms / u.1, u.0) } }
+    "${ms / 1000}.${ms / 100 % 10} seconds"
+}
+priv fn file_size(bytes: i64) -> str {
+    if bytes <= 0 { return "0 B" }
+    let n = bytes.to_f64()
+    let unit: u64 = 0
+    while n >= 1024.0 && unit < 4 { n = n / 1024.0; unit += 1 }
+    let names: [str; 5] = ["B", "KB", "MB", "GB", "TB"]
+    if unit > 1 {
+        let tenths = std.f64.round(n * 10.0).to_i64()
+        "${tenths / 10}.${tenths % 10} ${names[unit]}"
+    } else { "${std.f64.round(n).to_i64()} ${names[unit]}" }
+}
+
+test "dates and labels" {
+    let c = Clock { now: 1798207200000, off: 3600 }
+    assert c.time(1798207200000) == "3:00 PM"
+    assert c.day(1798207200000 - 86400000) == "Yesterday"
+    assert c.stamp(1798207200000 - 3 * 86400000) == "Tue"
+    let de = Clock { now: 1798207200000, off: 3600, full: true, lang: lang_ix("de") }
+    assert de.when(1798207200000 - 86400000) == "Gestern um 15:00"
+    assert de.day(1798207200000 - 3 * 86400000) == "Dienstag, 22. Dez."
+    assert Clock { now: 1798207200000, lang: lang_ix("ja") }.day(1798207200000 - 3 * 86400000) == "12月22日(火)"
+    assert lean.days_from(2026, 12, 25) == date_of(1798207200000, 0).days
+    assert elapsed(7200000) == "2 hours"
+    assert initials("@ada lovelace") == "AL"
+    assert file_size(1572864) == "1.5 MB"
+    assert parse_color("#80ff0000", CLEAR).a > 0.49
+}

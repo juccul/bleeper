@@ -1,0 +1,98 @@
+namespace engine
+
+// Delivery reports from networks, and photos that can only be viewed a few times.
+
+priv fn reason_label(code: str) -> str {
+    match code {
+        "com.beeper.unsupported_event" => "This message type isn’t supported by the network."
+        "com.beeper.undecryptable_event" => "The connection couldn’t decrypt this message."
+        "m.event_too_old" => "This message is too old to send."
+        "m.no_permission" => "You don’t have permission to send that message."
+        "m.bridge_unavailable" => "The chat network is unavailable."
+        "m.foreign_network_error" => "The chat network couldn’t deliver your message."
+        _ => "Couldn’t send message."
+    }
+}
+pub fn History.delivery(mut h: History, room: str, event: str) -> V needs { Os } {
+    if !h.reported { return obj() }
+    h.db.object("SELECT data FROM reports WHERE room=? AND id=?", [txt(room), txt(event)])
+}
+pub fn History.waiting_report(mut h: History, room: str, event: str) -> bool needs { Os } {
+    h.reported && event.starts_with("$") && h.db.any("SELECT 1 FROM reports WHERE room=? AND id=? AND txn IS NULL", [txt(room), txt(event)])
+}
+pub fn History.record_report(mut h: History, m: Msg, event: str) -> bool needs { Os } {
+    if !event.starts_with("$") || m.redacted { return false }
+    let status = m.content.s("status")
+    if status == "FAIL" { status = "FAIL_PERMANENT" }
+    if status == "RETRIABLE" { status = "FAIL_RETRIABLE" }
+    let state = match status {
+        "FAIL_RETRIABLE" | "FAIL_PERMANENT" => "failed"
+        "SUCCESS" => if m.content.list("delivered_to_users").is_empty() { "sent" } else { "delivered" }
+        "PENDING" => "sending"
+        _ => return false
+    }
+    let report = obj().ks("status", status).ks("state", state).ki("time", m.time).ki("order", m.order)
+    if m.content.is("delivered_to_users", 'a') { report.set("deliveredToUsers", m.content.get("delivered_to_users")) }
+    let reason = left(m.content.s("reason"), 200)
+    if !reason.is_empty() { report.sets("reason", reason) }
+    // The bridge's 'error' and 'internal_error' fields can contain diagnostics
+    // and account data. Only its user-facing 'message' belongs in a bubble.
+    let summary = left(simplified(m.content.s("message")), 512)
+    if state == "failed" && summary.is_empty() { summary = reason_label(reason) }
+    if !summary.is_empty() { report.sets("message", summary) }
+    if status == "SUCCESS" && m.content.is("disappearing_timer", 'o') { report.set("timer", m.content.get("disappearing_timer")) }
+    let changed = h.db.run("INSERT INTO reports(room,id,stamp,ord,data) SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM removals WHERE room=? AND id=?) AND NOT EXISTS (SELECT 1 FROM deleted WHERE room=? AND id=?) ON CONFLICT(room,id) DO UPDATE SET stamp=excluded.stamp,ord=excluded.ord,data=excluded.data,txn=NULL WHERE CASE WHEN excluded.ord>0 AND ord>0 THEN ord<excluded.ord ELSE stamp<excluded.stamp OR (stamp=excluded.stamp AND data<>excluded.data AND json_extract(data,'$.status')<>'SUCCESS') END",
+        [txt(m.room), txt(event), num(m.time), num(m.order), txt(report.raw()), txt(m.room), txt(event), txt(m.room), txt(event)])
+    if changed != 1 { return false }
+    h.reported = true
+    let me = h.me.clone()
+    h.db.run("UPDATE events SET status=? WHERE room=? AND id=? AND sender=? AND redacted=0", [txt(state), txt(m.room), txt(event), txt(me)])
+    true
+}
+pub fn History.retry_echo(mut h: History, m: Msg) -> bool needs { Os } {
+    let data = m.content.get("com.beeper.message_send_retry")
+    let event = data.s("original_event_id")
+    let attempt = data.i("retry_count")
+    if m.sender != h.me || !event.starts_with("$") || !m.id.starts_with("$") || event == m.id || attempt < 1 { return false }
+    let changed = h.db.run("UPDATE reports SET echo=?,attempt=? WHERE room=? AND id=? AND attempt<=? AND (echo IS NULL OR attempt<?)",
+        [txt(m.id), num(attempt), txt(m.room), txt(event), num(attempt), num(attempt)])
+    if changed == 1 {
+        let me = h.me.clone()
+        let _ = h.db.run("UPDATE events SET status='sending' WHERE room=? AND id=? AND sender=? AND EXISTS (SELECT 1 FROM reports WHERE room=? AND id=? AND txn IS NOT NULL)",
+            [txt(m.room), txt(event), txt(me), txt(m.room), txt(event)])
+    }
+    true
+}
+pub fn History.retry_failed(mut h: History, room: str, original: str, transaction: str) needs { Os } {
+    let me = h.me.clone()
+    let _ = h.db.run("UPDATE events SET status='failed' WHERE room=? AND id=? AND sender=? AND EXISTS(SELECT 1 FROM reports WHERE room=? AND id=? AND txn=? AND echo IS NULL)",
+        [txt(room), txt(original), txt(me), txt(room), txt(original), txt(transaction)])
+}
+
+pub fn History.limit(mut h: History, room: str, event: str) -> V needs { Os } {
+    if !h.limited { return obj() }
+    match h.db.row("SELECT kind,remaining,duration FROM view_limits WHERE room=? AND id=?", [txt(room), txt(event)]) {
+        .Some(r) => obj().ks("kind", r[0].str()).ki("remaining", r[1].int()).ki("duration", r[2].int())
+        .None => obj()
+    }
+}
+pub fn History.apply_limit(mut h: History, m: Msg) needs { Os } {
+    let data = m.content.get("com.beeper.view_limited")
+    let kind = after_last(m.content.s("msgtype"), ".")
+    let duration = data.i("time")
+    let count: i64 = if data.s("type") == "count" { data.i("count") } else { 1 }
+    if data.s("type").is_empty() || count < 1 || duration < 0 || duration > 86400000 || kind != "image" && kind != "video" && kind != "audio" { count = 0 }
+    h.db.run("INSERT INTO view_limits VALUES(?,?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET kind=excluded.kind,remaining=min(remaining,excluded.remaining),duration=excluded.duration",
+        [txt(m.room), txt(m.id), txt(kind), num(count), num(duration)])
+    h.limited = true
+    if h.limit(m.room, m.id).i("remaining") <= 0 { h.tombstone(m.room, m.id) }
+}
+pub fn History.limit_views(mut h: History, room: str, event: str, remaining: i64) -> bool needs { Os } {
+    if room.is_empty() || event.is_empty() || remaining < 0 { return false }
+    let changed = h.db.run("INSERT INTO view_limits VALUES(?,?,'',?,0) ON CONFLICT(room,id) DO UPDATE SET remaining=excluded.remaining WHERE remaining>excluded.remaining",
+        [txt(room), txt(event), num(remaining)])
+    if changed != 1 { return false }
+    h.limited = true
+    if remaining == 0 && h.find(room, event).kind() == "limited" { h.tombstone(room, event) }
+    true
+}

@@ -1,0 +1,1101 @@
+namespace engine
+
+// The account's chats: what each row of the inbox says, which messages are
+// loaded, and keeping both current as saved data changes.
+
+pub fn Eng.sources(e: Eng, id: str) -> Vec<str> {
+    if id.is_empty() { return [] }
+    if e.s.union_rooms.contains(id) { return e.s.union_sources.get_cloned(id) ?? [] }
+    let out: Vec<str> = [id.clone()]
+    if e.s.rooms.get_view(id) is .Some(m) { for x in m.strs("merged") { if e.known(x) { insert_text(mut out, x) } } }
+    out
+}
+pub fn Eng.parent_chat(e: Eng, id: str) -> str { e.s.union_parents.get_cloned(id) ?? e.ms(id, "mergedInto") }
+pub fn Eng.dirty(mut e: Eng, id: str, preview: bool = false) needs { All } {
+    if id.is_empty() { return }
+    e.s.changed.insert(id.clone(), true)
+    if preview { e.s.stale.insert(id.clone(), true) }
+    e.repaint()
+}
+pub fn Eng.repaint(mut e: Eng) needs { All } { if !e.waits("repaint") { e.after(22, job("repaint"), "repaint") } }
+pub fn Eng.spaces_changed(mut e: Eng) { e.touch_all(["chat.spaces", "chat.labels", "chat.counts", "chat.unread"]); e.desk.stale = true }
+pub fn Eng.profile_changed(mut e: Eng) {
+    e.touch_all(["chat.profile", "chat.archiveRule", "chat.canNotebook", "chat.mediaFolder", "chat.me", "chat.device", "chat.mergeLimit"])
+}
+pub fn Eng.accounts_changed(mut e: Eng) { e.touch_all(["chat.accounts", "chat.networks", "chat.canBridge"]) }
+pub fn Eng.room_changed(mut e: Eng, id: str) needs { All } { e.chat("roomChanged", [txt(id)]); e.api_changed(id, "") }
+pub fn Eng.active_changed(mut e: Eng) { e.touch_all(["chat.active", "chat.loading", "chat.hasMore", "chat.hasNewer"]) }
+
+/// Reads the chats that were saved.
+pub fn Eng.load_rooms(mut e: Eng) needs { All } {
+    e.s.rooms = Map.new()
+    // Bridges repeat the same capabilities across many rooms. Summaries
+    // are written with sorted features, so intern each distinct value once.
+    let shared: Map<str, str> = Map.new()
+    for r in e.h.db.rows("SELECT id,summary FROM rooms") {
+        let m = parse(r[1].t)
+        if m.is("features", 'o') {
+            let features = m.get("features")
+            let raw = features.raw()
+            if !shared.contains(raw) { shared.insert(raw.clone(), e.share(features)) }
+            m.sets("features", shared.get_cloned(raw) ?? "")
+        } else { let _ = m.drop("features") }
+        e.s.rooms.insert(r[0].str(), move m)
+    }
+}
+/// Saves what is known about a chat and updates everything that depends on it.
+pub fn Eng.set_room(mut e: Eng, id: str, raw: V, preview: bool = false) needs { All } {
+    if id.is_empty() { return }
+    let m = raw.clone()
+    let again = preview
+    if m.has("notebookEvent") {
+        let notebook = m.b("notebookEvent") && m.s("creator") == e.h.me && !m.has("bridge") && !m.b("space") && m.i("members") <= 1
+        m.setb("notebook", notebook)
+        if notebook { m.setb("group", false) }
+    }
+    let blocked = m.b("networkBlocked") || !m.b("group") && e.s.globals.get("ignored").has(m.s("peer"))
+    if blocked != m.b("blocked") { m.setb("blocked", blocked) }
+    let old = e.meta(id)
+    if e.known(id) && old.same(m) { if again { e.dirty(id, true) }; return }
+    if !old.same_at(m, "threadFollows") || e.s.threads_by.contains(id) && (!old.same_at(m, "members") || !old.same_at(m, "hidden")) {
+        e.s.thread_updates.insert(id.clone(), true)
+        again = true
+    }
+    if m.b("label") || old.b("label") {
+        if m.b("label") { e.s.label_rooms.insert(id.clone(), true) } else { let _ = e.s.label_rooms.remove(id) }
+        e.s.labels_dirty = true
+    }
+    let merged = m.s("roomType") == "com.beeper.union"
+    if merged || e.s.union_rooms.contains(id) {
+        if merged { e.s.union_rooms.insert(id.clone(), true) } else { let _ = e.s.union_rooms.remove(id) }
+        for k in ["roomType", "children", "creator", "invited", "hidden", "createdAt"] { if !old.same_at(m, k) { e.s.merges_dirty = true } }
+    } else if !e.s.union_rooms.is_empty() {
+        if old.is_empty() { e.s.merges_dirty = true }
+        for k in ["hidden", "space", "invited", "mergedInto"] { if !old.same_at(m, k) { e.s.merges_dirty = true } }
+    }
+    if !old.same_at(m, "customAvatarFile") {
+        e.s.avatar_files.remove(old.s("customAvatar"))
+        e.keep_avatar(m)
+    }
+    let hidden = m.b("incognito")
+    let flipped = !old.same_at(m, "incognito")
+    e.track_timers(id, m)
+    let features = match e.s.shapes.get_view(m.s("features")) { .Some(x) => x.raw.clone(), .None => "{}" }
+    e.h.save_room(id, m.raw_with("features", features))
+    e.s.rooms.insert(id.clone(), move m)
+    if flipped {
+        if hidden && !e.on("incognitoTyping") { e.typing(id, false) }
+        if id == e.s.selected { e.update_viewing() }
+    }
+    e.dirty(id, again)
+}
+/// Changes one member of what is known about a chat.
+pub fn Eng.mark(mut e: Eng, id: str, key: str, move value: V) needs { All } {
+    let m = e.meta(id)
+    m.set(key, move value)
+    e.set_room(id, m)
+}
+pub fn Eng.forget_row(mut e: Eng, id: str) { e.s.changed.remove(id); e.s.stale.remove(id); e.s.latest.remove(id); e.s.all.remove(id) }
+priv fn Eng.keep_avatar(mut e: Eng, m: V) { if m.has("customAvatarFile") { e.s.avatar_files.insert(m.s("customAvatar"), m.get("customAvatarFile")) } }
+pub fn Eng.forget(mut e: Eng, id: str) needs { All } {
+    if !e.h.is_open() { return }
+    e.forget_row(id)
+    let m = e.meta(id)
+    if m.has("customAvatarFile") { let _ = e.s.avatar_files.remove(m.s("customAvatar")) }
+    e.s.rooms.remove(id)
+    if e.s.union_rooms.contains(id) || e.s.union_parents.contains(id) { e.s.union_rooms.remove(id); e.s.merges_dirty = true; e.repaint() }
+    e.s.timed.remove(id)
+    e.h.remove_room(id)
+    if e.s.label_rooms.contains(id) { e.s.label_rooms.remove(id); e.s.labels_dirty = true; e.repaint() }
+    if e.s.reminders_by.contains(id) { e.update_reminders() }
+    if e.s.threads_by.contains(id) { e.s.thread_updates.insert(id.clone(), true); e.update_threads() }
+    e.room_changed(id)
+    if e.s.selected == id { e.push("select") }
+    for f in e.s.feeds.clone() { if f.room == id { e.feed_removed(f.key) } }
+    e.update_queue()
+    e.update_spaces()
+}
+
+/// Brings rows and the open chat up to date with everything marked dirty.
+pub fn Eng.flush(mut e: Eng, restoring: bool = false) needs { All } {
+    e.cancel("repaint")
+    if !e.h.is_open() { return }
+    let merges = e.s.merges_dirty
+    if merges { e.reconcile_unions() }
+    if e.s.labels_dirty { e.update_labels() }
+    if e.s.refresh_reminders { e.update_reminders() }
+    e.update_threads()
+    let work = std.mem.replace(mut e.s.changed, Map.new())
+    let ids = work.keys()
+    let selected = e.s.selected.clone()
+    let mine = e.sources(selected)
+    let active = work.contains(selected)
+    let timeline = false
+    let updated: Map<str, bool> = Map.new()
+    for id in ids {
+        if !e.known(id) { continue }
+        if e.s.stale.contains(id) {
+            e.s.stale.remove(id)
+            updated.insert(id.clone(), true)
+            let last = e.h.latest(id)
+            let kept = obj()
+            for k in ["id", "room", "time", "order", "mine", "name", "avatar", "preview", "kind", "status"] { if last.has(k) { kept.set(k, last.get(k)) } }
+            e.s.latest.insert(id.clone(), row_of(kept))
+            if among(mine, id) { timeline = true }
+        }
+        if among(mine, id) { active = true }
+    }
+    let owners: Vec<str> = []
+    for id in ids {
+        if !e.known(id) { continue }
+        if e.s.union_rooms.contains(id) { insert_text(mut owners, id) } else { e.update_room(id) }
+        let parent = e.parent_chat(id)
+        if !parent.is_empty() { insert_text(mut owners, parent) }
+    }
+    for id in owners { e.update_room(id) }
+    if merges || !owners.is_empty() { e.touch_all(["chat.mergedChats", "chat.mergeLimit"]) }
+    if !ids.is_empty() {
+        e.update_spaces()
+        for f in e.s.feeds.clone() {
+            if work.contains(f.room) { e.feed_refresh(f.key, updated.contains(f.room) || e.s.union_rooms.contains(f.room)); continue }
+            for x in e.sources(f.room) { if work.contains(x) { e.feed_refresh(f.key, updated.contains(x)); break } }
+        }
+        // The initial rows already describe every chat. No notes or API
+        // watchers have attached to this session yet.
+        if !restoring {
+            for id in ids { e.room_changed(id) }
+            for id in owners { if !work.contains(id) { e.room_changed(id) } }
+        }
+    }
+    if active {
+        if e.s.union_rooms.contains(selected) { e.update_viewing() }
+        let view = e.room(selected)
+        let old = e.s.view.clone()
+        if timeline || !old.same_at(view, "pinnedEvents") || !old.same_at(view, "bookmarks") || !old.same_at(view, "sources") || !old.same_at(view, "network") {
+            e.update_messages()
+        }
+        else {
+            if old.has("pin") { view.set("pin", old.get("pin")) }
+            e.s.view = move view
+            e.active_changed()
+        }
+    }
+}
+
+priv fn held(item: V) -> bool { item.b("undo") && !item.b("failed") }
+/// Builds the row of one chat.
+pub fn Eng.update_room(mut e: Eng, id: str) needs { All } {
+    let m = e.meta(id)
+    let joined = e.s.union_rooms.contains(id)
+    if m.b("space") && (!joined || !among(e.s.unions, id)) { e.s.all.remove(id); return }
+    let last = obj()
+    let count: i64 = 0
+    let src = e.sources(id)
+    for x in src {
+        count += e.mi(x, "unread")
+        if e.s.latest.get_view(x) is .Some(l) { if last.is_empty() || l.i("time") > last.i("time") { last = l.whole() } }
+    }
+    let lid = last.s("id")
+    let stamp = last.i("time")
+    let net = network_id(m.s("network"))
+    if net == "beeper" && id.ends_with(".localhost") {
+        let parts = after(id, ":").split(".")
+        if parts.len() >= 2 { let local = parts[parts.len() - 2]; if local.starts_with("local-") { net = network_id(local) } }
+    }
+    let account = e.room_account(id, m, net)
+    let title = or(m.s("alias"), or(m.s("title"), m.s("fallback")))
+    if title.is_empty() || title == id { title = or(m.s("peerName"), localpart(id)) }
+    if m.b("note") && m.s("alias").is_empty() && m.s("title").is_empty() { title = "Note to self" }
+    let group = m.bor("group", !m.b("direct") && m.i("members") > 2)
+    let from = if last.is_empty() { "" } else if last.b("mine") { "You" } else if group { last.s("name") } else { "" }
+    let due: i64 = 0
+    for s in e.s.scheduled.items() { if among(src, s.s("room")) && !held(s) { due = s.i("due"); break } }
+    let v = m.clone()
+    let labels = e.s.label_of.get_cloned(id) ?? []
+    for l in m.strs("labels") { if l.starts_with("~") { insert_text(mut labels, l) } }
+    let archived = m.b("archived")
+    let at = m.i("archivedAt")
+    if at > 0 { archived = stamp <= at || m.s("archivedEvent") == lid }
+    let order = m.i("archiveOrder")
+    if order != 0 && last.i("order") != 0 { archived = last.i("order") <= order }
+    v.sets("id", id); v.sets("title", title); v.setb("group", group); v.set("labels", texts(labels))
+    v.sets("account", account); v.sets("network", net); v.sets("service", network_name(net)); v.set("sources", texts(src))
+    v.seti("unread", count); v.setb("archived", archived); v.seti("scheduled", due)
+    v.seti("time", stamp); v.sets("from", from); v.sets("event", lid); v.seti("order", last.i("order"))
+    for (k, x) in [("preview", "preview"), ("kind", "kind"), ("senderAvatar", "avatar"), ("status", "status")] { v.sets(k, last.s(x)) }
+    for k in ["customAvatarFile", "bridge"] { let _ = v.drop(k) }
+    if m.has("features") { v.set("features", e.features_shown(m)) }
+    if m.has("powers") {
+        let all = m.get("powers")
+        let some = obj()
+        for k in ["users", "users_default"] { if all.has(k) { some.set(k, all.get(k)) } }
+        v.set("powers", move some)
+    }
+    v.sets("sharedAvatar", m.s("avatar"))
+    v.sets("originalTitle", or(m.s("title"), m.s("peerName")))
+    v.setb("photoPending", e.s.changing_photos.contains(id))
+    v.set("contact", if m.is("contact", 'o') { m.get("contact") } else { obj() })
+    v.sets("avatar", or(m.s("customAvatar"), or(m.s("avatar"), if group { "" } else { m.s("peerAvatar") })))
+    v.sets("typing", std.text.join(e.s.typing.get_cloned(id) ?? [], ", "))
+    let next = m.i("reminder")
+    let reminders: i64 = 0
+    for x in src {
+        if e.s.reminders_by.get_view(x) is .Some(entries) {
+            for k in entries.keys() {
+                let time = (entries.get_cloned(k) ?? nil()).i("due")
+                if next == 0 || time < next { next = time }
+                reminders += 1
+            }
+        }
+    }
+    v.setb("followAllThreads", e.follows_all(id))
+    let policy = e.policy(id)
+    v.set("access", e.access_for(id, m, policy))
+    v.setb("readOnly", !policy.writable)
+    let timer = policy.features.get("disappearing_timer")
+    v.set("timerOptions", timer.object())
+    v.setb("threadSupport", policy.threaded || policy.features.i("thread") > 0)
+    v.seti("messageReminders", reminders)
+    v.seti("nextReminder", next)
+    v.setb("bookmarked", !m.list("bookmarks").is_empty())
+    let time = now()
+    v.seti("snooze", if m.i("snooze") > time { m.i("snooze") } else { 0 })
+    v.setb("pinned", m.b("pinned"))
+    if m.b("pinned") {
+        let ts = m.i("pinStamp")
+        v.seti("pinOrder", e.s.pin_ranks.get_cloned(id) ?? 10000000000000 + clamp(if ts != 0 { ts } else { stamp }, 0, 800000000000000))
+    }
+    v.setb("low", m.b("low"))
+    v.setb("muted", m.b("muted") || m.i("muteUntil") > time)
+    v.setb("request", m.b("request") || m.b("invited"))
+    v.setb("marked", m.b("marked"))
+    v.sets("draft", m.s("draft"))
+    v.setb("encrypted", m.b("encrypted"))
+    let excluded = false
+    if labels.is_empty() && !joined && !m.b("space") {
+        let rule = list_rule(e.s.list_rules, m)
+        excluded = rule == "none" || rule == "dmOnly" && group && !group_dm(m)
+    }
+    let silenced = false
+    let away = false
+    let firm = false
+    if !labels.is_empty() {
+        for l in e.s.labels.items() {
+            if !among(labels, l.s("id")) { continue }
+            let shown = l.s("effectiveVisibility")
+            if shown == "none" || shown == "dm_only" && group { excluded = true }
+            if l.b("effectiveMute") { silenced = true; if l.b("away") && !l.b("snoozed") { away = true } else { firm = true } }
+        }
+    }
+    v.setb("awayMuted", away && !firm)
+    if away && !firm && m.i("mentions") > 0 && e.on("mentionsAway") { excluded = false }
+    v.setb("excluded", excluded)
+    v.setb("labelMuted", silenced)
+    if e.s.union_parents.get_view(id) is .Some(p) { v.sets("mergedInto", p) }
+    if joined { e.merge_summary(mut v, src, last) }
+    else if !group && !v.b("hidden") && e.parent_chat(id).is_empty() { v.setb("mergeable", e.can_merge(id)) }
+    let _ = e.s.all.upsert(v)
+}
+
+priv fn space_setting(network: str) -> str {
+    match network { "whatsapp" => "com.beeper.labs.wa_communities_as_spaces", "telegram" => "com.beeper.labs.tg_topics_as_spaces", _ => "" }
+}
+priv fn space_key(network: str) -> str { if network == "whatsapp" { "wa_communities_as_spaces" } else { "tg_topics_as_spaces" } }
+pub fn Eng.shows_spaces(e: Eng, network: str) -> bool {
+    let kind = space_setting(network)
+    kind.is_empty() || e.s.globals.b2(kind, space_key(network))
+}
+pub fn Eng.network_spaces(mut e: Eng, network: str, on: bool) needs { All } {
+    let kind = space_setting(network)
+    if kind.is_empty() { return }
+    if !e.s.connected { e.error("Reconnect before changing your spaces."); return }
+    let data = obj().kb(space_key(network), on)
+    e.account_data("", kind, data, job("core.account").ks("kind", kind).kv("data", data.clone()))
+}
+/// Counts unread chats for the inbox, labels, networks and communities.
+pub fn Eng.update_spaces(mut e: Eng) needs { All } {
+    let nets: Map<str, i64> = Map.new()
+    let groups: Map<str, V> = Map.new()
+    let counts = obj()
+    for id in e.s.all.ids {
+        let m = match e.s.all.rows.get_view(id) { .Some(r) => r, .None => continue }
+        if m.b("hidden") || !m.s("mergedInto").is_empty() { continue }
+        let net = m.s("network")
+        let n = max(m.i("unread"), if m.b("marked") { 1 } else { 0 })
+        if m.b("union") {
+            for x in m.strs("sources") {
+                if e.s.all.rows.get_view(x) is .Some(c) {
+                    let k = c.s("network")
+                    nets.insert(k.clone(), (nets.get_cloned(k) ?? 0) + max(c.i("unread"), if c.b("marked") { 1 } else { 0 }))
+                }
+            }
+        } else { nets.insert(net.clone(), (nets.get_cloned(net) ?? 0) + n) }
+        let community = m.s("community")
+        if !community.is_empty() && e.shows_spaces(net) {
+            let k = "group:$community"
+            let sp = groups.get_cloned(k) ?? obj()
+            sp.sets("name", m.s("networkTitle"))
+            if sp.s("avatar").is_empty() { sp.sets("avatar", m.s("communityAvatar")) }
+            sp.sets("service", net)
+            sp.seti("count", sp.i("count") + n)
+            groups.insert(move k, move sp)
+        }
+        if m.b("request") { counts.seti("requests", counts.i("requests") + max(n, 1)) }
+        else if m.b("archived") { counts.seti("archive", counts.i("archive") + n) }
+        else if m.b("low") { counts.seti("low", counts.i("low") + n) }
+        else if m.i("snooze") == 0 && !m.b("excluded") {
+            counts.seti("inbox", counts.i("inbox") + n)
+            if n > 0 { counts.seti("unreadChats", counts.i("unreadChats") + 1) }
+        }
+        if m.i("nextReminder") != 0 || m.i("snooze") != 0 { counts.seti("reminders", counts.i("reminders") + 1) }
+        for l in m.strs("labels") { counts.seti("label:$l", counts.i("label:$l") + n) }
+    }
+    let waiting: i64 = 0
+    for s in e.s.scheduled.items() { if !held(s) { waiting += 1 } }
+    counts.seti("scheduled", waiting)
+    counts.seti("bookmarks", e.s.saved.len().to_i64())
+    counts.seti("threads", e.s.unread_threads.len().to_i64())
+    for a in e.s.accounts.items() { let k = a.s("network"); if !k.is_empty() && !nets.contains(k) { nets.insert(move k, 0) } }
+    let ids = nets.keys()
+    ids.sort_by() { a, b => low(a).cmp(low(b)) }
+    if among(ids, "beeper") { let rest: Vec<str> = ["beeper"]; for k in ids { if k != "beeper" { rest.push(k.clone()) } }; ids = move rest }
+    let spaces = arr()
+    for net in ids {
+        let n = nets.get_cloned(net) ?? 0
+        counts.seti("net:$net", n)
+        spaces.add(obj().ks("id", "net:$net").ks("name", network_name(net)).ks("network", net).ki("count", n))
+    }
+    let more = groups.keys()
+    more.sort()
+    for k in more {
+        let sp = groups.get_cloned(k) ?? obj()
+        sp.sets("id", k)
+        if sp.s("name").is_empty() { sp.sets("name", network_name(sp.s("service"))) }
+        counts.seti(k, sp.i("count"))
+        spaces.add(move sp)
+    }
+    if !spaces.same(e.s.spaces) || !counts.same(e.s.totals) { e.s.totals = move counts; e.s.spaces = move spaces; e.spaces_changed() }
+}
+
+// Which chats the inbox and the pinned strip list.
+
+priv fn shown(r: Row, space: str, needle: str, mode: str) -> bool {
+    if r.b("hidden") || !r.blank("mergedInto") { return false }
+    if !needle.is_empty() && !low(r.s("title")).contains(needle) && !low(r.s("preview")).contains(needle) { return false }
+    let passes = match mode {
+        "unread" => r.i("unread") != 0 || r.b("marked")
+        "unanswered" => !r.is("from", "You") && !r.blank("event")
+        "groups" => r.b("group")
+        "direct" => !r.b("group")
+        "muted" => r.b("muted") || r.b("labelMuted")
+        "pinned" => r.b("pinned")
+        "drafts" => !r.blank("draft") || !r.blank("draftSummary")
+        "mentions" => r.i("mentions") != 0
+        _ => true
+    }
+    if !passes { return false }
+    match space {
+        "archive" => return r.b("archived")
+        "requests" => return r.b("request")
+        "low" => return r.b("low")
+        "reminders" => return (r.i("nextReminder") != 0 || r.i("snooze") != 0)
+        "scheduled" => return r.i("scheduled") != 0
+        "bookmarks" => return r.b("bookmarked")
+        "notebooks" => return r.b("notebook")
+        "inbox" => if r.b("low") || r.b("archived") || r.b("request") || r.i("snooze") != 0 || r.b("excluded") { return false }
+        _ => {
+            let key = after(space, ":")
+            if space.starts_with("label:") { if !r.lists("labels", key) { return false } }
+            else if space.starts_with("net:") { if r.s("network") != key && !r.lists("networks", key) { return false } }
+            else if space.starts_with("group:") { if r.s("community") != key { return false } }
+            else if space.starts_with("account:") { if r.s("account") != key && !r.lists("accounts", key) { return false } }
+        }
+    }
+    true
+}
+priv fn weight(r: Row, space: str, pins: bool, regular: bool) -> i64 {
+    if space == "reminders" {
+        let a = r.i("nextReminder")
+        let b = r.i("snooze")
+        return 0 - if a != 0 && b != 0 { min(a, b) } else { max(a, b) }
+    }
+    if space == "scheduled" { return 0 - r.i("scheduled") }
+    if r.b("pinned") && (pins || regular) { return 9000000000000000 - r.i("pinOrder") }
+    max(r.i("time"), r.i("draftAt"))
+}
+priv struct Weighed { id: str, w: i64 }
+/// A space's chats in order, whatever the inbox shows. Pinned ones come first.
+pub fn Eng.space_chats(e: Eng, space: str) -> Vec<str> { e.listed(space, "", "", true).0 }
+priv fn ordered_ids(move rows: Vec<Weighed>) -> Vec<str> {
+    rows.sort_by() { a, b => if a.w == b.w { b.id.cmp(a.id) } else { b.w.cmp(a.w) } }
+    [x.id.clone() for x in rows]
+}
+priv fn Eng.listed(e: Eng, space: str, needle: str, mode: str, regular: bool) -> (Vec<str>, Vec<str>) {
+    let out: Vec<Weighed> = []
+    let pins: Vec<Weighed> = []
+    let separate = !regular && needle.is_empty() && !among(["archive", "requests", "low", "reminders", "scheduled", "bookmarks", "notebooks"], space)
+    for id in e.s.all.ids {
+        let .Some(r) = e.s.all.rows.get_view(id) else { continue }
+        if !shown(r, space, needle, mode) { continue }
+        let pin = separate && r.b("pinned")
+        let row = Weighed { id: id.clone(), w: weight(r, space, pin, regular) }
+        if pin { pins.push(move row) } else { out.push(move row) }
+    }
+    (ordered_ids(move out), ordered_ids(move pins))
+}
+pub fn Eng.look(mut e: Eng) {
+    let (inbox, pinned) = e.listed(e.s.space, e.s.needle, e.s.mode, e.on("regularPins"))
+    e.s.inbox.ids = move inbox
+    e.s.pinned.ids = move pinned
+}
+pub fn Eng.filter(mut e: Eng, space: str, text: str, mode: str) {
+    e.s.space = space.clone()
+    e.s.needle = low(text.trim())
+    e.s.mode = mode.clone()
+    e.s.all.dirty = true
+}
+pub fn Eng.find_chats(e: Eng, text: str, filter: V, most: i64 = 0) -> Vec<V> {
+    let network = filter.s("network")
+    let scope = filter.s("account")
+    let kind = filter.s("chat")
+    let needle = low(text.trim())
+    let found: Vec<(bool, i64, str)> = []
+    for id in e.s.all.ids {
+        let r = match e.s.all.rows.get_view(id) { .Some(r) => r, .None => continue }
+        if r.b("hidden") || !r.s("mergedInto").is_empty() { continue }
+        if !network.is_empty() && r.s("network") != network && !r.lists("networks", network) { continue }
+        if !scope.is_empty() && r.s("account") != scope && !r.lists("accounts", scope) { continue }
+        if kind == "groups" && !r.b("group") || kind == "direct" && r.b("group") { continue }
+        if kind == "unread" && r.i("unread") == 0 && !r.b("marked") { continue }
+        if kind == "drafts" && r.s("draft").is_empty() && r.s("draftSummary").is_empty() { continue }
+        let title = if needle.is_empty() { "" } else { low(r.s("title")) }
+        if !needle.is_empty() && !title.contains(needle) && !low(r.s("id")).contains(needle) && !low(r.s("peer")).contains(needle) { continue }
+        found.push((title.starts_with(needle), r.i("time"), id.clone()))
+    }
+    found.sort_by() { a, b => if a.0 != b.0 { if a.0 { .Less } else { .Greater } } else { b.1.cmp(a.1) } }
+    if most > 0 { found.truncate(most.to_u64()) }
+    [e.room(x.2) for x in found]
+}
+/// Groups with someone of this name among their members.
+pub fn Eng.member_chats(mut e: Eng, text: str, filter: V) -> Vec<V> needs { All } {
+    let needle = low(text.trim())
+    if needle.len() < 2 { return [] }
+    let named: Map<str, str> = Map.new()
+    for r in e.h.db.rows("SELECT room,name FROM members WHERE name LIKE ? ESCAPE '\\' AND role<>'ban' AND role<>'leave' LIMIT 3000", [txt(like_part(needle))]) {
+        named.insert(r[0].str(), r[1].str())
+    }
+    let out: Vec<V> = []
+    for r in e.find_chats("", filter) {
+        if !r.b("group") { continue }
+        for x in e.sources(r.s("id")) { if named.get_view(x) is .Some(who) { out.push(r.clone().ks("service", who)); break } }
+        if out.len() >= 60 { break }
+    }
+    out
+}
+pub fn Eng.search(mut e: Eng, text: str, want: V, limit: i64, offset: i64) -> Vec<V> needs { All } {
+    if !e.h.is_open() { return [] }
+    let ids: Vec<str> = []
+    let one = want.s("room")
+    if !one.is_empty() { ids = e.sources(one); if ids.is_empty() { return [] } }
+    else if !want.s("network").is_empty() || !want.s("account").is_empty() || !want.s("chat").is_empty() {
+        for c in e.find_chats("", want) {
+            for x in e.sources(c.s("id")) {
+                let child = e.room(x)
+                if !want.s("network").is_empty() && child.s("network") != want.s("network")
+                        || !want.s("account").is_empty() && child.s("account") != want.s("account") {
+                    continue
+                }
+                ids.push(x.clone())
+            }
+        }
+        if ids.is_empty() { return [] }
+    }
+    let out: Vec<V> = []
+    if want.b("marked") {
+        let needle = low(text.trim())
+        for b in e.s.saved.clone().items() {
+            let m = e.message(b.s("room"), b.s("id"))
+            let r = e.room(b.s("room"))
+            if m.is_empty() || r.is_empty() || !ids.is_empty() && !among(ids, b.s("room")) || !low(or(m.s("body"), m.s("preview"))).contains(needle)
+                    || want.i("from") > m.i("time") {
+                continue
+            }
+            out.push(m.kv("title", r.get("title")).kv("network", r.get("network")))
+        }
+        return out
+    }
+    for found in e.h.search(text.trim(), ids, want, clamp(limit, 1, 5000), max(0, offset)) {
+        let r = e.room(found.s("room"))
+        if r.is_empty() || r.b("hidden") { continue }
+        out.push(found.clone().kv("title", r.get("title")).kv("network", r.get("network")))
+    }
+    out
+}
+/// What the media window lists. Requests and low priority chats stay out of it.
+pub fn Eng.album(mut e: Eng, text: str, filter: V, limit: i64) -> Vec<V> needs { All } {
+    if !e.h.is_open() { return [] }
+    let skip: Vec<V> = []
+    for id in e.s.all.ids {
+        let quiet = match e.s.all.rows.get_view(id) { .Some(r) => r.b("hidden") && r.blank("mergedInto") || r.b("request") || r.b("low"), .None => true }
+        if quiet { for x in e.sources(id) { skip.push(txt(x)) } }
+    }
+    e.h.search(text.trim(), [], filter.clone().kb("detail", true).kb("words", true).kv("skip", list_of(move skip)), clamp(limit, 1, 20000), 0)
+}
+pub fn Eng.message(mut e: Eng, room: str, event: str) -> V needs { All } {
+    if !e.h.is_open() { return obj() }
+    let m = e.h.find(room, event)
+    e.h.display(m)
+}
+
+// The open chat and the views in other windows.
+
+pub fn Eng.update_viewing(mut e: Eng) needs { All } {
+    if !e.s.connected || !e.h.is_open() { return }
+    let active = if e.focused && !e.on("incognito") && !e.mb(e.s.selected, "incognito") { e.s.selected.clone() } else { "" }
+    if e.s.union_rooms.contains(active) {
+        active = e.send_destination(active)
+        if e.mb(active, "incognito") { active = "" }
+    }
+    if active == e.s.viewed { return }
+    e.s.viewed = active.clone()
+    e.call("viewingChat", [txt(active)], quiet())
+    if !active.is_empty() { e.call("prepareSendMessage", [txt(active)], quiet()) }
+}
+pub fn Eng.select(mut e: Eng, id: str) needs { All } {
+    if id == e.s.selected && !e.s.selected.is_empty() { return }
+    let old = e.s.selected.clone()
+    if !old.is_empty() { e.typing(old, false) }
+    e.cancel("read")
+    e.s.at_end = false
+    e.s.selected = id.clone()
+    e.s.range = Range {}
+    e.s.seeking = ""
+    e.update_viewing()
+    e.update_messages()
+    // Keeps a page more than is shown.
+    if !id.is_empty() && e.s.range.older && !e.s.range.local_older && e.s.connected { e.paginate(id) }
+    if !id.is_empty() { e.opened(id) }
+}
+/// Reads the rows around a position, with what the interface shows next to
+/// each: day breaks, groups, pins, reminders and countdowns.
+pub fn Eng.timeline(mut e: Eng, id: str, mut range: Range, mut view: V, root: str = "") -> Vec<V> needs { All } {
+    let from = if root.is_empty() { e.sources(id) } else { one(id) }
+    let list = e.h.page(from, mut range, root.is_empty() && e.on("showEvents"), root)
+    range.older = range.local_older
+    let whole = root.is_empty() || !e.h.has(id, root)
+    if !range.older && whole { for x in e.sources(id) { if !e.s.ended.contains(x) { range.older = true; break } } }
+    if !root.is_empty() && whole { e.fetch_reference(id, root) }
+    e.expiry_details(mut list, from, root)
+    let day: i64 = -1
+    for i in 0..list.len() {
+        let row = std.mem.replace(mut list[i], nil())
+        let event = row.s("id")
+        let source = row.s("room")
+        if root.is_empty() && row.i("replyCount") > 0 {
+            if e.s.threads_by.get_view(source) is .Some(t) {
+                if t.get_view(event) is .Some(x) { if x.b("following") { row.set("threadUnread", x.get("unread")) } }
+            }
+        }
+        let quote = row.get("quote")
+        if quote.b("missing") { e.fetch_reference(source, quote.s("id")) }
+        else if quote.s("kind") == "image" && !quote.s("src").is_empty() {
+            e.local_preview(mut quote)
+            row.set("quote", move quote)
+        }
+        row.setb("pinned", e.mv(source, "pinnedEvents").holds(event))
+        if e.s.reminders_by.get_view(source) is .Some(t) { if t.get_view(event) is .Some(x) { row.set("messageReminder", x.to_owned()) } }
+        row.setb("bookmarked", e.mv(source, "bookmarks").holds(event))
+        e.read_markup(mut row)
+        // Pictures that are here already need no second question.
+        e.local_preview(mut row)
+        row.sets("network", e.rs(source, "network"))
+        let stamp = row.i("time")
+        let today = local_day(stamp)
+        let same = i > 0 && today == day && list[i - 1].s("sender") == row.s("sender") && list[i - 1].s("room") == source
+            && list[i - 1].i("time") - stamp <= 300000 && !list[i - 1].has("quote")
+        row.setb("groupEnd", !same)
+        if i > 0 {
+            list[i - 1].setb("newDay", day != today)
+            list[i - 1].setb("groupStart", !same)
+        }
+        if i + 1 == list.len() { row.setb("newDay", true); row.setb("groupStart", true) }
+        day = today
+        list[i] = move row
+    }
+    pile(mut list)
+    let pins = e.mv(id, "pinnedEvents").texts()
+    if root.is_empty() && !pins.is_empty() {
+        let pin = pins[pins.len() - 1].clone()
+        let found = e.h.find(id, pin)
+        let shown = e.h.display(found, false)
+        if shown.is_empty() { e.fetch_reference(id, pin) }
+        view.set("pin", move shown)
+    }
+    list
+}
+/// Whether a message can share a tile layout with the photos sent around it.
+priv fn can_pile(m: V) -> bool {
+    among(["image", "video"], m.s("kind")) && !m.s("src").is_empty() && m.s("mime") != "image/gif" && m.s("caption").is_empty() && !m.s("id").starts_with("~")
+        && m.s("status") != "failed" && m.i("replyCount") == 0
+        && !m.b("redacted") && !m.b("unresolved") && !m.has("quote") && !m.get("link").has("url") && m.s("translation").is_empty()
+}
+/// Photos and videos one person sends in a row become one tile layout. The
+/// newest carries it (`pile`, oldest first); the others are `piled`.
+priv fn pile(mut list: Vec<V>) {
+    let end = list.len()
+    while end > 0 {
+        let last = end - 1
+        end = last
+        if !can_pile(list[last]) { continue }
+        // From the oldest on, as long as each follows within a minute and all within two.
+        let at = last
+        let n: u64 = 1
+        while at > 0 && n < 20 {
+            let next = at - 1
+            let same = ["sender", "room", "thread"]
+            let fits = can_pile(list[next]) && list[next].i("time") - list[at].i("time") <= 60000 && list[next].i("time") - list[last].i("time") <= 120000
+            for k in same { if list[next].s(k) != list[last].s(k) { fits = false } }
+            if !fits { break }
+            at = next
+            n += 1
+        }
+        if n < 2 { continue }
+        end = at
+        let host = list[at].clone()
+        let marks: Vec<V> = []
+        let day = false
+        for i in 0..n {
+            let one = list[last - i].clone()
+            if one.b("newDay") { day = true }
+            for x in one.list("reactions") {
+                let had = false
+                for k in 0..marks.len() {
+                    if marks[k].s("emoji") != x.s("emoji") { continue }
+                    had = true
+                    let sum = marks[k].clone()
+                    sum.seti("count", sum.i("count") + x.i("count"))
+                    if x.b("mine") && !sum.b("mine") { sum.setb("mine", true); sum.sets("of", one.s("id")) }
+                    let names = sum.strs("names")
+                    for w in x.strs("names") { if !names.contains(w) { names.push(w.clone()) } }
+                    sum.set("names", texts(names))
+                    marks[k] = move sum
+                }
+                if !had { marks.push(x.clone().ks("of", one.s("id"))) }
+            }
+            if last - i != at { one.setb("piled", true); one.setb("newDay", false); list[last - i] = move one }
+        }
+        host.set("pile", texts([list[last - i].s("id") for i in 0..n]))
+        host.setb("groupStart", list[last].b("groupStart"))
+        host.setb("newDay", day)
+        if !marks.is_empty() { host.set("pileMarks", list_of(move marks)) }
+        list[at] = move host
+    }
+}
+priv fn sent_photo(id: str, who: str, at: i64) -> V { obj().ks("id", id).ks("sender", who).ks("kind", "image").ks("src", "mxc://a/$id").ki("time", at * 1000) }
+test "photos sent in a row share one layout" {
+    // Newest first, as the timeline is.
+    let list: Vec<V> = [sent_photo("f", "b", 400), sent_photo("e", "a", 130), sent_photo("d", "a", 125).ks("caption", "Look"), sent_photo("c", "a", 100),
+        sent_photo("b", "a", 50).kv("reactions", list_of([obj().ks("emoji", "x").ki("count", 1).kb("mine", true)])),
+        sent_photo("a", "a", 0).kb("newDay", true).kb("groupStart", true)]
+    pile(mut list)
+    assert !list[0].has("pile") && !list[1].has("pile") && !list[2].has("pile")
+    assert list[3].strs("pile") == ["a", "b", "c"] && list[3].b("newDay") && list[3].b("groupStart")
+    assert list[4].b("piled") && list[5].b("piled") && !list[5].b("newDay")
+    assert list[3].list("pileMarks")[0].s("of") == "b"
+    // A minute apart at most, and two in all.
+    let slow: Vec<V> = [sent_photo("d", "a", 150), sent_photo("c", "a", 110), sent_photo("b", "a", 55), sent_photo("a", "a", 0)]
+    pile(mut slow)
+    assert slow[1].strs("pile").len() == 3 && !slow[0].has("pile")
+}
+/// Days since 1970 on the wall clock.
+pub fn local_day(ms: i64) -> i64 needs { All } {
+    let t = local_time(ms)
+    t.day
+}
+pub fn Eng.update_messages(mut e: Eng) needs { All } {
+    let id = e.s.selected.clone()
+    if id.is_empty() || !e.h.is_open() { e.s.view = obj(); e.s.messages.replace([]); e.s.range = Range {}; e.active_changed(); return }
+    let view = e.room(id)
+    let range = e.s.range
+    let list = e.timeline(id, mut range, mut view)
+    e.s.range = range
+    if range.newer { e.s.at_end = false; e.cancel("read") }
+    let unread = view.i("unread")
+    view.setb("hasMore", range.older)
+    view.setb("hasNewer", range.newer)
+    e.s.view = move view
+    e.s.messages.replace(list)
+    e.active_changed()
+    if !e.s.seeking.is_empty() {
+        let at = e.s.messages.index(e.s.seeking)
+        if at >= 0 { e.s.seeking = ""; e.chat("jumpTo", [num(at)]) }
+    }
+    if e.s.at_end && unread > 0 && !e.waits("read") { e.after(450, job("read"), "read") }
+}
+pub fn Eng.mark_visible(mut e: Eng, id: str, bottom: bool) needs { All } {
+    if id != e.s.selected { return }
+    e.s.at_end = bottom && !e.s.range.newer
+    if e.s.at_end { e.after(450, job("read"), "read") } else { e.cancel("read") }
+}
+pub fn Eng.jump(mut e: Eng, id: str, event: str, origin: str = "") needs { All } {
+    if !e.h.is_open() || !e.known(id) { return }
+    if e.s.selected != id { e.select(id) }
+    let at = e.s.messages.index(event)
+    if at >= 0 { e.s.seeking = ""; e.chat("jumpTo", [num(at)]); return }
+    let src = e.sources(id)
+    for x in src {
+        let m = e.h.find(x, event)
+        if in_thread_only(m.content) { e.show_thread(x, target(m.content), event); return }
+    }
+    e.s.seeking = event.clone()
+    e.h.center(src, event, mut e.s.range)
+    e.update_messages()
+    if e.s.seeking.is_empty() { return }
+    let from = if among(src, origin) { origin.clone() } else { id.clone() }
+    for x in src { if e.h.has(x, event) { from = x.clone(); break } }
+    e.fetch_context(id, from, event)
+}
+pub fn Eng.older(mut e: Eng) needs { All } {
+    let id = e.s.selected.clone()
+    if id.is_empty() || !e.s.range.older || !e.h.is_open() || e.s.paginating.contains(id) { return }
+    if !e.s.range.local_older { e.paginate(id); return }
+    if e.s.messages.len() == 0 { return }
+    let last = e.s.messages.get(e.s.messages.ids[e.s.messages.len() - 1])
+    e.s.range.center(last.i("time"), last.i("_row"), 68)
+    e.update_messages()
+    if e.s.range.older && !e.s.range.local_older { e.paginate(id) }
+}
+pub fn Eng.newer(mut e: Eng) needs { All } {
+    if e.s.selected.is_empty() || !e.s.range.newer || e.s.messages.len() == 0 { return }
+    let first = e.s.messages.get(e.s.messages.ids[0])
+    e.s.range.center(first.i("time"), first.i("_row"), 80)
+    e.update_messages()
+}
+pub fn Eng.to_latest(mut e: Eng) needs { All } {
+    e.s.seeking = ""
+    if e.s.selected.is_empty() || !e.s.range.newer { return }
+    e.s.range = Range {}
+    e.update_messages()
+}
+pub fn Eng.loading_history(e: Eng, id: str) -> bool {
+    if e.s.paginating.is_empty() { return false }
+    for x in e.sources(id) { if e.s.paginating.contains(x) { return true } }
+    false
+}
+pub fn Eng.paginate(mut e: Eng, id: str) needs { All } {
+    if !e.s.connected { return }
+    if e.s.union_rooms.contains(id) || !e.mv(id, "merged").is_empty() {
+        for x in e.sources(id) { if x != id { e.paginate(x) } }
+        if e.s.union_rooms.contains(id) { return }
+    }
+    if e.s.ended.contains(id) || e.s.paginating.contains(id) { return }
+    e.s.paginating.insert(id.clone(), true)
+    e.active_changed()
+    e.call("hitEndOfRoomWithState", [txt(id)], job("core.paged").ks("id", id))
+}
+/// Asks the server for a chat's latest history again.
+pub fn Eng.refresh_chat(mut e: Eng, id: str) needs { All } {
+    if !e.known(id) { return }
+    for x in e.sources(id) { e.s.ended.remove(x); e.dirty(x, true); e.paginate(x) }
+}
+priv fn Eng.paged(mut e: Eng, id: str, done: bool) needs { All } {
+    e.s.paginating.remove(id)
+    if done { e.s.ended.insert(id.clone(), true) }
+    e.dirty(id, true)
+}
+
+// Views in other windows, and threads.
+
+priv fn Eng.feed(e: Eng, key: str) -> Option<u64> { for i in 0..e.s.feeds.len() { if e.s.feeds[i].key == key { return .Some(i) } }; .None }
+pub fn Eng.open_feed(mut e: Eng, room: str, root: str, event: str) -> V needs { All } {
+    if !e.h.is_open() || !e.known(room) { return nil() }
+    let key = "feed:${e.next()}"
+    let range = Range {}
+    if !event.is_empty() { e.h.center(one(room), event, mut range) }
+    e.s.feeds.push(Feed { key: key.clone(), room: room.clone(), root: root.clone(), range })
+    e.feed_refresh(key, true)
+    e.feed_touched(key)
+    txt(key)
+}
+priv fn Eng.feed_touched(mut e: Eng, key: str) { for k in ["room", "hasMore", "hasNewer", "loading"] { e.touch("$key.$k") } }
+priv fn Eng.feed_removed(mut e: Eng, key: str) needs { All } { e.signal(key, "removed") }
+pub fn Eng.feed_refresh(mut e: Eng, key: str, timeline: bool) needs { All } {
+    let i = match e.feed(key) { .Some(i) => i, .None => return }
+    let id = e.s.feeds[i].room.clone()
+    let root = e.s.feeds[i].root.clone()
+    let old = e.s.feeds[i].view.clone()
+    let state = e.room(id)
+    if state.is_empty() { e.feed_removed(key); return }
+    if timeline || !old.same_at(state, "pinnedEvents") || !old.same_at(state, "bookmarks") || !old.same_at(state, "sources") {
+        let range = e.s.feeds[i].range
+        let list = e.timeline(id, mut range, mut state, root)
+        e.s.feeds[i].range = range
+        e.s.feeds[i].table.replace(list)
+    } else if old.has("pin") { state.set("pin", old.get("pin")) }
+    if !root.is_empty() {
+        let item = e.thread_info(id, root)
+        let follows = e.mv(id, "threadFollows")
+        let following = if item.has("following") { item.b("following") } else {
+            follows.lists("followed", root) || !follows.lists("unfollowed", root) && (e.follows_all(id) || e.h.find(id, root).sender == e.h.me)
+        }
+        state.sets("threadRoot", root)
+        state.setb("following", following)
+        state.seti("unread", item.i("unread"))
+        state.setb("marked", false)
+        state.sets("draft", e.saved_thread_draft(id, root))
+        state.set("sources", texts([id]))
+        state.sets("typing", "")
+    }
+    if old.same(state) && !timeline { return }
+    e.s.feeds[i].view = move state
+    e.feed_touched(key)
+    e.signal(key, "changed")
+}
+pub fn Eng.saved_thread_draft(mut e: Eng, room: str, root: str) -> str needs { All } {
+    match e.h.db.row("SELECT body FROM thread_drafts WHERE room=? AND root=?", [txt(room), txt(root)]) { .Some(r) => r[0].str(), .None => "" }
+}
+pub fn Eng.feed_call(mut e: Eng, key: str, method: str) -> V needs { All } {
+    let i = match e.feed(key) { .Some(i) => i, .None => return nil() }
+    let f = e.s.feeds[i].clone()
+    match method {
+        "older" => {
+            if !f.range.older || e.loading_history(f.room) { return nil() }
+            if !f.range.local_older { e.paginate(f.room); e.feed_touched(key); return nil() }
+            if f.table.len() == 0 { return nil() }
+            let last = f.table.get(f.table.ids[f.table.len() - 1])
+            e.s.feeds[i].range.center(last.i("time"), last.i("_row"), 68)
+            e.feed_refresh(key, true)
+            let r = e.s.feeds[i].range
+            if r.older && !r.local_older { e.paginate(f.room) }
+        }
+        "newer" => {
+            if !f.range.newer || f.table.len() == 0 { return nil() }
+            let first = f.table.get(f.table.ids[0])
+            e.s.feeds[i].range.center(first.i("time"), first.i("_row"), 80)
+            e.feed_refresh(key, true)
+        }
+        "toLatest" => if f.range.newer { e.s.feeds[i].range = Range {}; e.feed_refresh(key, true) }
+        "close" => {
+            e.s.feeds = [x.clone() for x in e.s.feeds if x.key != key]
+            for k in ["room", "hasMore", "hasNewer", "loading"] { let _ = e.last.remove("$key.$k") }
+        }
+        "markVisible" => {
+            if f.range.newer || !e.s.connected { return nil() }
+            if f.root.is_empty() { e.read_room(f.room) } else { e.read_thread(f.room, f.root) }
+        }
+        _ => {}
+    }
+    nil()
+}
+pub fn Eng.feed_property(e: Eng, name: str) -> V {
+    let key = "feed:${before(after(name, ":"), ".")}"
+    let i = match e.feed(key) { .Some(i) => i, .None => return nil() }
+    match after_last(name, ".") {
+        "room" => e.s.feeds[i].view.clone()
+        "hasMore" => yes(e.s.feeds[i].range.older)
+        "hasNewer" => yes(e.s.feeds[i].range.newer)
+        _ => yes(e.loading_history(e.s.feeds[i].room))
+    }
+}
+
+// An account's local data: opened on sign-in, dropped on sign-out.
+
+// A clean shutdown can pass the current previews to the next process.
+// Consume them before processing changes. A crash, failed write or stale
+// row falls back to history. The data stays inside this device's database.
+priv fn Eng.save_previews(mut e: Eng) needs { All } {
+    if e.h.db.failed { return }
+    let rows: Vec<str> = []
+    for id in e.s.latest.keys() {
+        if e.s.stale.contains(id) { continue }
+        if e.s.latest.get_view(id) is .Some(row) {
+            if !row.blank("id") && !row.is("status", "sending") { rows.push(row.raw.clone()) }
+        }
+    }
+    if !rows.is_empty() {
+        let _ = e.h.db.run("INSERT OR REPLACE INTO kv VALUES('previews-v1',?)", [txt("[${std.text.join(rows, ",")}]")])
+    }
+}
+priv fn Eng.take_previews(mut e: Eng) needs { All } {
+    let saved = e.h.value("previews-v1")
+    if !saved.some() || e.h.db.run("DELETE FROM kv WHERE key='previews-v1'") != 1 { return }
+    if saved.kind != 'a' { return }
+    for row in saved.vals {
+        let id = row.s("room")
+        if e.known(id) && !row.s("id").is_empty() { e.s.latest.insert(id, row_of(row)) }
+    }
+}
+pub fn Eng.initialize(mut e: Eng, user: str, device: str) -> bool needs { All } {
+    if e.h.is_open() && e.h.me == user && e.s.device == device { return true }
+    if e.h.is_open() { e.shut(false) }
+    if !e.h.open(user, device) {
+        e.h.close(false)
+        e.error("Unable to open local history. Check available disk space, then restart Bleeper.")
+        return false
+    }
+    e.s = Sess { device: device.clone() }
+    let personal = e.h.object("expiredPrefs")
+    if !personal.is_empty() {
+        for k in personal.keys { e.prefs.set(k, personal.get(k)) }
+        e.save_prefs()
+        e.h.put("expiredPrefs", obj())
+        e.touch("chat.prefs")
+    }
+    e.s.person = e.h.object("profile")
+    e.s.person.sets("id", user)
+    e.s.globals = e.h.object("globals")
+    e.index_pins(e.s.globals.strs("pinOrder"))
+    e.load_rooms()
+    e.take_previews()
+    let ids = e.s.rooms.keys()
+    for id in ids {
+        let m = e.meta(id)
+        e.keep_avatar(m)
+        if m.b("label") { e.s.label_rooms.insert(id.clone(), true) }
+    }
+    e.read_rules()
+    e.drop_bots()
+    e.restore_unions()
+    e.restore_receipts()
+    e.expire_messages()
+    for r in e.h.db.rows("SELECT DISTINCT room FROM events INDEXED BY thread WHERE thread<>''") { e.s.thread_updates.insert(r[0].str(), true) }
+    e.s.labels_dirty = true
+    e.update_bookmarks()
+    e.update_reminders()
+    e.update_queue()
+    for id in ids { let m = e.meta(id); e.track_timers(id, m); e.dirty(id, !e.s.latest.contains(id)) }
+    e.flush(true)
+    e.filter("inbox", "", "")
+    e.after(5000, job("clock"), "clock")
+    e.settle_plan()
+    e.profile_changed()
+    e.accounts_changed()
+    e.api_ready()
+    true
+}
+pub fn Eng.shut(mut e: Eng, logout: bool, expired: bool = false) needs { All } {
+    if !e.h.is_open() { return }
+    e.stop_sign_in()
+    e.play_end()
+    e.desk.link = ""
+    e.cancel("link")
+    e.drop_limited()
+    if !logout { e.flush_drafts() }
+    if logout || expired {
+        // Preserve private settings only in the expired profile, never for the next account.
+        let personal = obj()
+        let defaults = default_prefs()
+        for k in ["speech", "autoTranscribe", "textAI", "replySuggestions", "mentionAI", "copyCodes", "mentionInstructions", "recentEmoji", "quickReplies", "emojiUsage"] {
+            if expired { personal.set(k, e.prefs.get(k)) }
+            e.prefs.set(k, defaults.get(k))
+        }
+        if expired { e.h.put("expiredPrefs", personal) }
+        e.save_prefs()
+        e.touch("chat.prefs")
+    }
+    e.generation += 1
+    e.searching += 1
+    e.dismiss_all()
+    // Work the old session had waiting must not touch the next one.
+    e.timers = [t.clone() for t in e.timers if t.kept]
+    for f in e.s.feeds.clone() { e.feed_removed(f.key) }
+    if !logout && !expired { e.save_previews() }
+    e.s = Sess {}
+    e.h.close(logout)
+    e.s.all.dirty = true
+    e.s.messages.dirty = true
+    e.active_changed(); e.profile_changed(); e.accounts_changed(); e.spaces_changed()
+    e.touch_all(["chat.sessions", "chat.queue", "chat.bookmarks", "chat.loginStep", "chat.linkPage", "chat.online", "chat.unreadThreads", "chat.reminders",
+        "chat.mergedChats"])
+}
+pub fn Eng.interrupted(mut e: Eng) needs { All } {
+    e.stop_sign_in()
+    e.set_online(false)
+    e.s.bridges_started.clear(); e.s.fetching_caps.clear(); e.s.contacts.clear(); e.s.waiting_contacts.clear(); e.s.viewed = ""
+    e.generation += 1
+    e.s.login = obj()
+    e.s.process = ""
+    e.s.bridge = ""
+    e.touch("chat.loginStep")
+    e.chat("loginChanged")
+    e.s.refreshing = false
+    e.s.refresh_again = false
+    e.s.paginating.clear()
+    e.s.filling.clear()
+    e.s.attempted.clear()
+    e.s.typed_at.clear()
+    for id in e.s.typing.keys() { e.dirty(id) }
+    e.s.typing.clear()
+    e.active_changed()
+}
+pub fn Eng.set_online(mut e: Eng, on: bool) needs { All } {
+    if !e.h.is_open() || e.s.connected == on && !e.s.first_sync { return }
+    e.s.connected = on
+    if on {
+        e.s.ref_until.clear()
+        e.s.pending_refs = []
+        let selected = e.s.selected.clone()
+        if !selected.is_empty() { e.dirty(selected, true) }
+        if e.s.first_sync {
+            e.restore_managed()
+            // Beeper only sends these again when they change.
+            for kind in ["com.beeper.muted", "com.beeper.chat_list_rules"] { e.call("getAccountData", [txt(kind)], job("core.setting").ks("kind", kind)) }
+        }
+        e.pump()
+        e.next_reel()
+        e.online_ahead()
+        e.s.first_sync = false
+        e.load_profile()
+        e.refresh_accounts()
+        e.update_viewing()
+        e.expired_timers()
+        if e.s.at_end { e.after(450, job("read"), "read") }
+        if !e.s.unsent.is_empty() { e.after(650, job("drafts"), "drafts") }
+    }
+    e.touch("chat.online")
+}
+
+pub fn Eng.core_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "account" => if why.is_empty() { e.parse_account(j.s("kind"), j.get("data")) } else { e.error(why) }
+        "paged" => {
+            let id = j.s("id")
+            if !why.is_empty() { e.paged(id, false); e.error("Couldn’t load older messages."); return }
+            if v.b("is_fully_paginated") || !v.bor("can_paginate", true) { e.paged(id, true) }
+            else if !v.bor("did_request_backfill", true) { e.paged(id, false) }
+            else { e.after(6000, job("core.waited").ks("id", id)) }
+        }
+        "setting" => if why.is_empty() && v.kind == 'o' {
+            e.parse_account(j.s("kind"), if v.is("content", 'o') { v.get("content") } else { v })
+            e.save_globals()
+        }
+        "waited" => { let id = j.s("id"); if e.s.paginating.contains(id) { e.paged(id, false) } }
+        _ => {}
+    }
+}
+
+test "startup consumes only clean previews once" {
+    provide { std.sys.Host, Sys, Enchant, lean.Mem } {
+        let dir = std.r#test.TempDir.with_prefix("previews")?
+        let e = Eng.new()
+        assert e.h.db.connect("${dir.path()}/t.db")
+        e.h.db.run("CREATE TABLE kv(key TEXT PRIMARY KEY, data TEXT)")
+        for id in ["valid", "stale", "pending", "gone"] {
+            e.s.rooms.insert(id.clone(), obj())
+            let status = if id == "pending" { "sending" } else { "" }
+            e.s.latest.insert(id.clone(), row_of(obj().ks("room", id).ks("id", "event").ks("status", status).ks("preview", "saved")))
+        }
+        e.s.stale.insert("stale", true)
+        e.save_previews()
+        e.s.latest.clear()
+        e.s.rooms.remove("gone")
+        e.take_previews()
+        assert e.s.latest.len() == 1 && e.s.latest.contains("valid")
+        e.s.latest.clear()
+        e.take_previews()
+        assert e.s.latest.is_empty() && !e.h.db.failed
+        let Eng { h, .. } = move e
+        h.finish()
+        dir.close_quiet()
+    }
+}

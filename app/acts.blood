@@ -1,0 +1,804 @@
+namespace bleeper
+
+/// Shortcut table: section, id, title, usual keys, needs an open chat.
+pub struct Task { group: str, id: str, title: str, keys: str = "", chat: bool = false }
+priv fn tasks() -> Vec<Task> {
+    let t: Vec<Task> = []
+    let add = "Chats|threads|Unread Threads|Ctrl+Alt+U
+Chats|archiveRead|Archive All Read|Ctrl+Shift+E
+Chats|file|Send File|Ctrl+O|c
+Chats|new|Start New|Ctrl+N
+Chats|archive|Toggle Archive|Ctrl+E|c
+Chats|remind|Remind Later|Ctrl+L|c
+Chats|newGroup|Create New Group|Ctrl+Shift+N
+Chats|incognito|Toggle Incognito||c
+Chats|deleteChat|Delete Chat||c
+Chats|read|Toggle Mark As Read|Ctrl+Shift+U|c
+Chats|mute|Toggle Mute|Ctrl+Shift+M|c
+Chats|pin|Toggle Pin|Ctrl+P|c
+Chats|cycle|Cycle Chats|Ctrl+Tab
+Chats|reverse|Cycle Chats Backwards|Ctrl+Shift+Tab
+Chats|next|History: Next Chat|Ctrl+Alt+Right
+Chats|previous|History: Previous Chat|Ctrl+Alt+Left
+Chats|profile|Open User Profile|Ctrl+Shift+O|c
+Chats|bottom|Scroll to the Bottom of Chat|Ctrl+Down|c
+Messages|replies|Show Replies|Ctrl+Down|c
+Chats|down|Select Next Chat|Ctrl+]
+Chats|up|Select Previous Chat|Ctrl+[
+Chats|nextUnread|Select Next Unread Chat|Ctrl+U
+Chats|chatInfo|Toggle Chat Info|Ctrl+Shift+I|c
+App|commands|Command Bar|Ctrl+J
+App|filters|Cycle Filters|
+App|incognitoMode|Toggle Incognito Mode|
+App|reload|Reload App|Ctrl+Alt+Shift+R
+App|gallery|Media Viewer|
+App|account|Filter by Account|Ctrl+Alt+A
+App|all|Filter: All|
+App|direct|Filter: DMs|
+App|drafts|Filter: Drafts|
+App|groups|Filter: Groups|
+App|unanswered|Filter: Unanswered|
+App|unread|Filter: Unread|Ctrl+Shift+Y
+App|shortcuts|Keyboard Shortcuts|Ctrl+/
+App|minimize|Minimize to Tray|Ctrl+Alt+Q
+App|refresh|Refresh Connection|Ctrl+Alt+R
+App|feedback|Send Feedback|Ctrl+Alt+/
+App|quit|Quit|Ctrl+Q
+App|issue|Report a Problem|Ctrl+Shift+P
+App|resetZoom|Reset Zoom|Ctrl+0
+App|search|Search|Ctrl+K
+App|roomSearch|Search Room|Ctrl+F
+App|nextSpace|Select Next Account|Ctrl+Shift+]
+App|prevSpace|Select Previous Account|Ctrl+Shift+[
+App|options|Settings|Ctrl+,
+App|sidebar|Toggle Sidebar|Ctrl+Alt+S
+App|spaces|Toggle Space Bar|Ctrl+S
+App|zoomIn|Zoom In|Ctrl++
+App|zoomOut|Zoom Out|Ctrl+-
+Messages|download|Download Attachments|Ctrl+D|c
+Messages|edit|Edit|Ctrl+T|c
+Messages|forward|Forward|Ctrl+Shift+F|c
+Messages|openLink|Open First Link|Ctrl+Shift+H|c
+Messages|react|Quick React|Ctrl+Shift+R|c
+Messages|reply|Quote & Reply|Ctrl+R|c
+Messages|emoji|Emoji Picker|Ctrl+.|c
+Messages|dictate|Talk to Type|Ctrl+Shift+T|c
+Messages|summarize|Summarize Chat||c
+Messages|record|Record Audio|Ctrl+Shift+A|c
+Messages|gif|Send GIF|Ctrl+Shift+G|c
+Messages|sticker|Send Sticker|Ctrl+Alt+Shift+S|c
+Messages|pickReaction|React||c
+Composer|sendNow|Send Message|Return|c
+Composer|sendArchive|Send Message and Archive|Ctrl+Return|c
+Composer|newLine|Insert New Line|Shift+Return|c
+Composer|undoSend|Undo Pending Send||c
+Messages|nudge|Send Nudge||c
+Messages|location|Share Location||c
+Messages|quickReply|Quick Replies||c
+Messages|sendLater|Send Later|Ctrl+Shift+L|c
+Messages|saved|Bookmarks|Ctrl+Shift+B
+Messages|schedule|Scheduled Messages|"
+    for row in std.text.split(add, "\n") {
+        let f = std.text.split(row, "|")
+        t.push(Task { group: f[0].clone(), id: f[1].clone(), title: f[2].clone(), keys: f[3].clone(), chat: f.len() > 4 })
+    }
+    t
+}
+/// Keys that only mean something in the message field.
+priv fn typing_task(id: str) -> bool { among(id, "sendNow sendArchive newLine") }
+priv fn key_for(s: State, id: str, usual: str) -> str { let own = s.pref().get("hotkeys"); if !own.get(id).raw.is_empty() { own.s(id) } else { usual.clone() } }
+/// The symbols Shift gives a key on common keyboards, and that key.
+priv const SHIFTED: str = "}] {[ <, >. :; \"' ?/ |\\ ~` ~# _- += !1 @2 @' \"2 #3 £3 ·3 $$4 %5 ^6 &7 /7 *8 (9 )9 )0"
+/// A key and what else it may be called. With Shift the system names the
+/// symbol, not the key: Ctrl+Shift+] arrives as Ctrl+Shift+}, and + or / may
+/// need Shift to be typed at all.
+priv fn key_names(name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone()]
+    let .Some(at) = spot(name, "Shift+") else { return out }
+    let head = name[0..at].clone()
+    let sign = name[at + 6..name.len()].clone()
+    if head.is_empty() || sign.is_empty() || lower(sign) != upper(sign) || sign.len() > 2 || sign.byte(0) >= '0' && sign.byte(0) <= '9' { return out }
+    for e in std.text.split(SHIFTED, " ") { if e.starts_with(sign) { out.push("${head}Shift+${e[sign.len()..e.len()]}") } }
+    out.push("$head$sign")
+    out
+}
+/// What a shortcut does.
+priv fn task_for(s: State, name: str) -> Option<Task> {
+    if name.is_empty() { return .None }
+    for n in key_names(name) { for t in tasks() { if !typing_task(t.id) && key_for(s, t.id, t.keys) == n { return .Some(t.clone()) } } }
+    .None
+}
+
+/// Panels, choosers and dialogs that keep shortcuts from reaching the inbox.
+priv fn among(x: str, words: str) -> bool { for w in std.text.split(words, " ") { if w == x { return true } }; false }
+priv fn is_modal(s: State) -> bool {
+    let shown = false
+    for d in s.dialogs { if d.win == s.here { shown = true } }
+    if shown || s.pop_win == s.here && s.on("picker") || s.on("noteOpen") && s.var("note:win") == or(s.here, "main")
+            || s.on("gallery") && s.var("gal:win") == or(s.here, "main") || s.on("limited") && s.var("lim:win") == or(s.here, "main") {
+        return true
+    }
+    if s.here == "prefs" { return !prefs_pop(s).is_empty() }
+    if !s.here.is_empty() { return false }
+    s.prop("integrations.approval").has("id") || !s.app.view.verification.is_empty() || s.on("palette") || s.on("threadList") || s.on("merge")
+        || s.on("newBook")
+}
+priv fn shortcut(mut s: State, name: str) needs { Wire } {
+    if menu_key(mut s, name) || key_taken(mut s, name) { return }
+    if name == "Esc" { escape(mut s); return }
+    if is_modal(s) { modal_key(mut s, name); return }
+    // While messages are chosen a bar stands in for the message field, which had these keys.
+    let k = active_talk(s)
+    if name == "Ctrl+C" { copy_picked(mut s, k); return }
+    if talk_of(s, k).choosing && among(name, "Shift+Up Shift+Down") { reach(mut s, k, if name == "Shift+Up" { 1 } else { -1 }); return }
+    if name == "Ctrl+A" {
+        let field = field_of(active_talk(s))
+        let local = s.ids.contains(field) && s.id_wins.lookup(field) == .Some(win_at(s, s.here))
+        if (local || s.want_focus == field) && (s.focus.is_empty() || s.focus == field) && (s.want_focus.is_empty() || s.want_focus == field) {
+            edit_field(mut s, field, .All)
+            s.want_focus = field
+            return
+        }
+    }
+    if !s.here.is_empty() {
+        if name == "Ctrl+W" { let win = s.here.clone(); shut(mut s, win); return }
+        if !s.here.starts_with("w") { side_key(mut s, name); return }
+        if task_for(s, name) is .Some(t) && t.chat { perform(mut s, "task", t.id, "") }
+        return
+    }
+    let open = !s.on("composing") && !s.app.view.selected.is_empty()
+    if task_for(s, name) is .Some(t) {
+        if !t.chat || open { perform(mut s, "task", t.id, "") }
+        return
+    }
+    if name == "Ctrl+=" { perform(mut s, "task", "zoomIn", ""); return }
+    if name == "Ctrl+Alt+Up" { change(mut s, -1, false); return }
+    if name == "Ctrl+Alt+Down" { change(mut s, 1, false); return }
+    let chat = digit_key(s, "digitChats", name)
+    if chat > 0 { let ids = chat_ids(s); if chat <= ids.len() { open_chat(mut s, ids[chat - 1]) }; return }
+    let space = digit_key(s, "digitSpaces", name)
+    if space > 0 { let all = shown_spaces(s); if space <= all.len() { change_space(mut s, all[space - 1].id) } }
+}
+priv fn escape(mut s: State) needs { Wire } {
+    if close_top(mut s) { return }
+    if s.here == "pair" { pair_back(mut s); return }
+    if s.here == "help" && s.on("help:report") { s.set("help:report", ""); return }
+    if s.here == "prefs" && !s.edit("prefs:filter").is_empty() { put(mut s, "prefs:filter", ""); return }
+    if s.here == "prefs" || s.here == "help" || s.here == "merge" || s.here == "book" || s.here == "album" {
+        let win = s.here.clone()
+        shut(mut s, win)
+        return
+    }
+    if !s.here.is_empty() {
+        if talk_escape(mut s) { return }
+        if !s.panel(s.here).is_empty() {
+            open_panel(mut s, "", "")
+        } else if s.here.starts_with("w") && !talk_of(s, s.here).root.is_empty() {
+            let win = s.here.clone()
+            shut(mut s, win)
+        }
+        return
+    }
+    if s.on("selecting") { cancel_selection(mut s) }
+    else if s.on("composing") { s.set("composing", "") }
+    else if talk_escape(mut s) { return }
+    else if !s.panel(s.desk()).is_empty() { open_panel(mut s, "", "") }
+    else if !s.app.view.filter.is_empty() { session_push(mut s, "filter") }
+    else if !s.app.view.selected.is_empty() { open_chat(mut s, "") }
+    else if space_id(s) != "inbox" { change_space(mut s, "inbox") }
+    else { let ids = chat_ids(s); if !ids.is_empty() { open_chat(mut s, ids[0]) } }
+}
+priv fn desk_room(s: State) -> J { let d = s.desk(); if d.is_empty() { s.chat().to_owned() } else { room_in(s, d).to_owned() } }
+priv fn session_push(mut s: State, kind: str, a: str = "", b: str = "") needs { Wire } {
+    session_event(mut s, Event { kind: kind.clone(), a: a.clone(), b: b.clone(), c: "" })
+}
+priv fn cancel_selection(mut s: State) { s.set("selecting", ""); s.chosen.clear(); s.last_chosen = "" }
+
+priv fn change_space(mut s: State, id: str) needs { Wire } {
+    if s.on("selecting") { cancel_selection(mut s) }
+    s.set("composing", "")
+    session_push(mut s, "space", id)
+    to_top(mut s, "chats")
+    if id == "scheduled" && !s.prop("chat.queue").items().is_empty() { show_dialog(mut s, "queue", "{}") }
+    if id == "bookmarks" { show_dialog(mut s, "bookmarks", "{}") }
+}
+priv fn open_chat(mut s: State, room: str, event: str = "") needs { Wire } {
+    let into = if room.is_empty() { "" } else { room_of(s, room).s("mergedInto") }
+    let id = if into.is_empty() { room.clone() } else { into }
+    s.set("composing", "")
+    if !s.here.is_empty() && !id.is_empty() { s.here = ""; s.shown = true; s.raise = true }
+    if id.is_empty() { s.set("panel", "") }
+    if id != s.app.view.selected && s.panel("") != "details" { s.set("panel", "") }
+    session_push(mut s, "select", id, event)
+    if !id.is_empty() { s.want_focus = "composer:main" }
+}
+priv fn remember_panel(mut s: State, win: str) {
+    let cur = s.panel(win)
+    if cur.is_empty() { return }
+    let sw = s.shape(win).w
+    let w: f32 = if !win.is_empty() { 290.0 }
+        else if cur == "thread" { min(sw - 16.0, if sw >= 1040.0 { std.f32.round(min(450.0, max(356.0, sw * 0.325))) } else { 360.0 }) }
+        else if sw >= 1024.0 { 308.0 } else { 276.0 }
+    s.panel_last.insert(win.clone(), (cur, w))
+}
+priv fn open_panel(mut s: State, name: str, data: str) needs { Wire } {
+    notes_flush(mut s, true)
+    let desk = s.desk()
+    if name.is_empty() { remember_panel(mut s, desk) }
+    if desk.is_empty() && s.panel("") == "thread" && name != "thread" { close_thread(mut s) }
+    s.set("${s.desk()}panel", name)
+    if !name.is_empty() { s.set("${s.desk()}panelData", data) }
+    s.set("${s.desk()}panelPage", "")
+    form_clear(mut s, "panel")
+    if name.is_empty() {
+        s.want_focus = "composer:${if desk.is_empty() { "main" } else { desk }}"
+    } else {
+        panel_opened(mut s, name, json(if data.is_empty() { "{}" } else { data.clone() }))
+    }
+}
+priv fn change(mut s: State, by: i64, unread: bool) needs { Wire } {
+    let ids = chat_ids(s)
+    let n = ids.len().to_i64()
+    if n == 0 { return }
+    let i: i64 = -1
+    for k in 0..ids.len() { if ids[k] == s.app.view.selected { i = k.to_i64() } }
+    if i < 0 && by < 0 { i = 0 }
+    for _ in 0..n {
+        i = floor_mod(i + by, n)
+        let row = room_of(s, ids[i.to_u64()])
+        if !unread || row.i("unread") > 0 || row.b("marked") { open_chat(mut s, ids[i.to_u64()]); return }
+    }
+    if unread { toast(mut s, "No more unread chats") }
+}
+/// Changes a chat, then moves on the way the user chose.
+priv fn organize(mut s: State, id: str, op: str, value: str = "", extra: str = "") needs { Wire } {
+    if id.is_empty() { return }
+    let leaves = among(op, "archive low snooze read unread") && id == s.app.view.selected
+    let mode = s.pref().s(if op == "read" || op == "unread" { "afterRead" } else { "afterArchive" })
+    let ids = chat_ids(s)
+    let next = ""
+    let before = ""
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            before = if i > 0 { ids[i - 1].clone() } else if ids.len() > 1 { ids[1].clone() } else { "" }
+            next = if i + 1 < ids.len() { ids[i + 1].clone() } else if i > 0 { ids[i - 1].clone() } else { "" }
+        }
+    }
+    organize_only(mut s, id, op, value, extra)
+    if leaves && mode != "Stay in chat" {
+        open_chat(mut s, if mode == "Select next chat" { next } else if mode == "Select previous chat" { before } else { "" })
+    }
+}
+priv fn organize_only(mut s: State, id: str, op: str, value: str = "", extra: str = "") needs { Wire } {
+    session_push(mut s, "organize", id,
+        "{${if extra.is_empty() { "" } else { "$extra," }}\"op\":${q(op)}${if value.is_empty() { "" } else { ",\"value\":$value" }}}")
+}
+priv fn confirm(mut s: State, title: str, text: str, button: str, move msg: Msg, danger: bool = false, option: str = "") {
+    s.menus.clear()
+    s.dialogs = [d.clone() for d in s.dialogs if d.win != s.here]
+    s.set("confirmOption:${s.here}", "")
+    s.dialogs.push(Dialog { kind: "confirm", win: s.here.clone(), title: title.clone(), text: text.clone(), button: button.clone(), msg: move msg, danger,
+        option: option.clone() })
+}
+priv fn copy(mut s: State, text: str) { if !text.is_empty() { s.jobs.push(.Copy { text: text.clone() }); toast(mut s, "Copied to clipboard") } }
+
+priv fn percent(t: str) -> str {
+    let out = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '!' || b == '~' || b == '_' || b == '-' || b == '.'
+                || b >= 39 && b <= 42 {
+            out.push(t[i..i + 1])
+        }
+        else {
+            out.push("%")
+            let hexes = "0123456789ABCDEF"
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push(hexes[hi..hi + 1])
+            out.push(hexes[lo..lo + 1])
+        }
+    }
+    out
+}
+priv fn chat_link(row: J, event: str = "") -> str {
+    let net = row.s("network")
+    "bleeper://${if event.is_empty() { "select-thread" } else { "highlight-message" }}/${percent(if net.is_empty() { "beeper" } else { net })}/${percent(row.s("id"))}${if event.is_empty() { "" } else { "/${percent(event)}" }}"
+}
+priv fn bulk(mut s: State, op: str, value: str) needs { Wire } {
+    let ids = s.chosen.clone()
+    cancel_selection(mut s)
+    for id in ids { organize_only(mut s, id, op, value) }
+}
+priv fn choose(mut s: State, id: str, range: bool) {
+    s.set("selecting", "1")
+    let ids = chat_ids(s)
+    let from: i64 = -1
+    let to: i64 = -1
+    for i in 0..ids.len() { if ids[i] == s.last_chosen { from = i.to_i64() }; if ids[i] == id { to = i.to_i64() } }
+    if range && from >= 0 && to >= 0 {
+        for i in min(from, to)..max(from, to) + 1 { let k = ids[i.to_u64()].clone(); if !s.chosen.contains(k) { s.chosen.push(k) } }
+    } else if s.chosen.contains(id) { s.chosen = [c.clone() for c in s.chosen if c != id] } else { s.chosen.push(id.clone()) }
+    s.last_chosen = id.clone()
+}
+/// Member and chat permissions, each with its own explanation.
+priv fn manage(mut s: State, r: J, op: str, member: J = J {}) needs { Wire } {
+    let id = r.s("id")
+    let access = r.get("access")
+    let who = member.s("id")
+    if id.is_empty() || access.b("busy") { return }
+    let send = push("access", id, "{\"op\":${q(op)},\"target\":${q(who)},\"report\":false,\"confirmed\":true}")
+    if op == "accept" { apply(mut s, send); return }
+    let name = if !member.s("name").is_empty() { member.s("name") } else if !who.is_empty() { who.clone() } else { r.s("title") }
+    let service = if r.s("service").is_empty() { "this network" } else { r.s("service") }
+    let ignore = access.b("ignore")
+    let group = r.b("group")
+    let t: (str, str, bool) = match op {
+        "block" => ("Block", if ignore { "Ignore messages from this person across your Matrix chats." } else { "They’ll also be blocked on $service.${if r.get("features").b("no_unblock") { " You’ll need to unblock them in $service." } else { "" }}" }, true)
+        "unblock" => ("Unblock", if ignore { "Show messages from this person again." } else { "They’ll also be unblocked on $service." }, false)
+        "leave" => ("Leave Chat", "You may need an invitation to rejoin this chat.", true)
+        "reject" => (if group { "Decline Invitation" } else { "Decline Request" },
+            if access.b("declineDeletes") { "This also deletes the chat for you on $service." } else { "You’ll leave this chat." }, true)
+        "deleteChat" => ("Delete for Me", "This deletes your copy of the chat on $service. You can’t undo this.", true)
+        "deleteEveryone" => ("Delete for Everyone", "This deletes the chat for every participant on $service. You can’t undo this.", true)
+        "admin" => ("Make Admin", "They’ll be able to manage this chat and its members.${if access.i("level") == access.i("adminLevel") { " You won’t be able to remove their administrator privileges yourself." } else { "" }}", false)
+        "regular" => ("Dismiss as Admin", "They’ll remain a member of this chat.", true)
+        "withdraw" => ("Revoke Invite", "They’ll need a new invitation to join this chat.", true)
+        "kick" => ("Remove", "They’ll be removed from this chat.", true)
+        "ban" => ("Ban", "They won’t be able to rejoin until you lift the ban.", true)
+        "unban" => ("Unban", "They’ll be allowed to join this chat again.", false)
+        _ => return
+    }
+    let title = match op {
+        "admin" => "Make $name an admin?", "regular" => "Dismiss $name as admin?", "deleteChat" => "Delete “$name”?", "deleteEveryone" => "Delete “$name”?"
+        "leave" => "Leave “$name”?", "reject" => "Decline “$name”?"
+        _ => if who.is_empty() { "${t.0} “$name”?" } else { "${t.0} $name?" }
+    }
+    confirm(mut s, title, t.1, t.0, send, t.2, if op == "block" && access.b("report") { "Report spam" } else { "" })
+}
+
+/// Carries out a named action.
+priv fn perform(mut s: State, op: str, a: str, b: str) needs { Wire } {
+    match op {
+        "key" => shortcut(mut s, a)
+        "typed" => {
+            if s.on("gallery") && s.var("gal:win") == or(s.here, "main") { viewer_key(mut s, lower(a)); return }
+            // Keys pressed just after a click may come before the field has the focus.
+            let field = if s.want_focus.is_empty() || s.want_focus.starts_with("root:") { field_of(active_talk(s)) } else { s.want_focus.clone() }
+            if s.ids.contains(field) && s.id_wins.lookup(field) == .Some(win_at(s, s.here)) && (!is_modal(s) || field == s.want_focus) {
+                edit_field(mut s, field, .Insert { text: a.clone() })
+                s.want_focus = field
+            }
+        }
+        "task" => run_task(mut s, a)
+        "update" => s.link.tell("nativeApp", or(a, "update"))
+        "menuClose" => {}
+        "open" => open_chat(mut s, a, b)
+        "space" => change_space(mut s, a)
+        "filter" => { session_push(mut s, "filter", a); to_top(mut s, "chats") }
+        "choose" => choose(mut s, a, false)
+        "chatDown" => {
+            let at = words_of(b)
+            if s.on("selecting") || at[2] != "0" { choose(mut s, a, at[2] == "2") }
+            else {
+                let x = decimal(at[0]).to_f32()
+                let y = decimal(at[1]).to_f32()
+                let pins = movable_pins(s)
+                s.press = Press { id: a.clone(), x, y, px: x, py: y, at: s.now,
+                    movable: pins.len() > 1 && pins.contains(a) && !among(space_id(s), "reminders scheduled") }
+            }
+        }
+        "chatMove" => {
+            let at = words_of(b)
+            s.press.px = decimal(at[0]).to_f32()
+            s.press.py = decimal(at[1]).to_f32()
+            if s.press.movable && std.f32.abs(s.press.px - s.press.x) + std.f32.abs(s.press.py - s.press.y) >= 10.0 { s.press.moved = true }
+        }
+        "chatUp" => {
+            let was = s.press.clone()
+            let to = s.var("dropPin")
+            s.press = Press {}
+            s.set("dropPin", "")
+            if !was.moved {
+                open_chat(mut s, a)
+            } else if !to.is_empty() {
+                let pins = movable_pins(s)
+                session_push(mut s, "movePin", a, "{\"target\":${q(to)},\"visible\":${qs(pins)}}")
+            }
+        }
+        "chatDrop" => { s.press = Press {}; s.set("dropPin", "") }
+        "chatTwice" => {
+            s.press = Press {}
+            let r = room_of(s, a)
+            match s.pref().s("doubleChat") {
+                "Open in New Window" => detach(mut s, a, "")
+                "Show Chat Info" => open_panel(mut s, "details", "")
+                "Archive" => organize(mut s, a, "archive")
+                "Mark Read" => organize(mut s, a, if r.b("marked") || r.i("unread") > 0 { "read" } else { "unread" })
+                "Mute" => organize(mut s, a, "mute")
+                "Low" => organize(mut s, a, "low")
+                _ => {}
+            }
+        }
+        "splitTwice" => { s.set("dragWidth", ""); s.link.tell("chat", "preference", "\"sidebarWidth\",262") }
+        "chooseRange" => choose(mut s, a, true)
+        "chooseAll" => { s.set("selecting", "1"); s.chosen = chat_ids(s) }
+        "cancelSelection" => cancel_selection(mut s)
+        "organize" => {
+            organize(mut s, a, b, "")
+        }
+        "organizeWith" => { let j = json(b); organize(mut s, a, j.s("op"), j.get("value").raw, "") }
+        "bulk" => bulk(mut s, a, b)
+        "editRoom" => { open_chat(mut s, a); open_panel(mut s, "edit", "") }
+        "bulkDelete" => {
+            let ids = s.chosen.clone()
+            let all: Vec<Msg> = [act("cancelSelection")]
+            for id in ids { all.push(push("access", id, "{\"op\":\"deleteChat\",\"target\":\"\",\"report\":false,\"confirmed\":true}")) }
+            confirm(mut s, if ids.len() == 1 { "Delete chat?" } else { "Delete ${ids.len()} chats?" },
+                "This deletes your copy of the chats. You can’t undo this.", "Delete", .Many { list: all }, true)
+        }
+        "bulkLabels" => { let ids = s.chosen.clone(); show_dialog(mut s, "labels", "{\"rooms\":${qs(ids)}}") }
+        "manage" => { let row = room_of(s, a).to_owned(); manage(mut s, row, b) }
+        "copy" => copy(mut s, a)
+        "link" => if a.starts_with("spoiler:") {
+            let (n, id) = split_two(a[8..a.len()].clone())
+            let was = s.var("spoiler:$id")
+            if !std.text.split(was, ",").contains(n) { s.set("spoiler:$id", if was.is_empty() { n } else { "$was,$n" }) }
+        } else { s.link.tell("chat", "openLink", q(a)) }
+        "respell" => {
+            let j = json(b)
+            let e = s.edits.remove(a) ?? Edit {}
+            let from = j.i("from").to_u64()
+            let to = j.i("to").to_u64()
+            if to <= e.text.len() && from <= to { e.swap(from, to, j.s("text")) }
+            s.edits.insert(a.clone(), move e)
+            s.set("touched", a)
+            s.want_focus = a.clone()
+        }
+        "memberManage" => { let r = desk_room(s); manage(mut s, r, a, json(b)) }
+        "linkText" => {
+            let url = b.trim()
+            if !url.is_empty() {
+                let k = a.clone()
+                let e = s.edit_now(field_of(k))
+                let label = if e.empty() { "link" } else { e.selected() }
+                insert_text(mut s, k, "[$label](${if spot(url, ":") is .None { "https://$url" } else { url }})")
+            }
+        }
+        "draftFill" => {
+            if s.app.view.selected == a && opening_chat(s) {
+                s.link.tell("chat", "draft", "${q(a)},${q(b)}")
+            } else if s.app.view.selected == a {
+                write_text(mut s, "main", b)
+                store_draft(mut s, "main", b)
+                s.want_focus = field_of("main")
+            }
+        }
+        "toast" => toast(mut s, a)
+        "splitDone" => { let w = list_w(s); s.set("dragWidth", ""); s.link.tell("chat", "preference", "\"sidebarWidth\",${std.f32.round(w)}") }
+        "discardDraft" => {
+            let row = room_of(s, a)
+            confirm(mut s, "Discard draft?", "This will remove the unsent draft in ${row.s("title")}.", "Discard",
+                tell("discardDraft", "${q(a)},${row.i("draftAt")}"), true)
+        }
+        "signOut" => confirm(mut s, "Log out of Bleeper?",
+            "This removes this device’s saved session and local message cache. Keep your recovery key or another verified device available.", "Log Out",
+            push("logout"), true)
+        "archiveRead" => {
+            let ids: Vec<str> = []
+            for id in chat_ids(s) {
+                let r = room_of(s, id)
+                if !r.b("archived") && r.i("unread") == 0 && !r.b("marked") && !r.b("pinned") && !r.b("request") { ids.push(id.clone()) }
+            }
+            if ids.is_empty() { toast(mut s, "No read chats to archive."); return }
+            let all: Vec<Msg> = [push("organize", id, "{\"op\":\"archive\",\"value\":true}") for id in ids]
+            confirm(mut s, "Archive ${ids.len()} chats?", "New messages will return these chats to your inbox.", "Archive", .Many { list: all })
+        }
+        "readEverything" => {
+            let n: u64 = 0
+            for r in all_rooms(s) { if (r.i("unread") > 0 || r.b("marked")) && !r.b("hidden") && r.s("mergedInto").is_empty() { n += 1 } }
+            if n == 0 { toast(mut s, "Everything is read."); return }
+            confirm(mut s, "Mark ${plural(n.to_i64(), "chat")} as read?", "Mark every chat as read?", "Mark as Read",
+                tell("settingsAction", "\"readAll\""))
+        }
+        "newChat" => {
+            if s.on("selecting") { cancel_selection(mut s) }
+            open_panel(mut s, "", "")
+            s.set("composing", "1")
+            to_top(mut s, "chats")
+            begin_chat(mut s, json(if a.is_empty() { "{}" } else { a.clone() }))
+        }
+        "panel" => open_panel(mut s, a, b)
+        "details" => { open_chat(mut s, a); open_panel(mut s, "details", "") }
+        "dialog" => show_dialog(mut s, a, if b.is_empty() { "{}" } else { b })
+        "dialogClose" => { let _ = close_top(mut s) }
+        "settings" => open_settings(mut s, if a.is_empty() { "General" } else { a }, b == "add")
+        "quit" => { s.link.tell("nativeApp", "quit"); s.quit = true }
+        _ => if !talk_act(mut s, op, a, b) { if !more_acts(mut s, op, a, b) { s.set("lost", op) } }
+    }
+}
+priv fn run_task(mut s: State, id: str) needs { Wire } {
+    let r = desk_room(s)
+    let room = r.s("id")
+    match id {
+        "threads" => perform(mut s, "unreadThreads", "", "")
+        "gallery" => perform(mut s, "album", "", "")
+        "archiveRead" => perform(mut s, "archiveRead", "", "")
+        "new" => perform(mut s, "newChat", "", "")
+        "newGroup" => perform(mut s, "newChat", "{\"mode\":\"group\"}", "")
+        "archive" => organize(mut s, room, "archive")
+        "incognito" => organize(mut s, room, "incognito")
+        "mute" => organize(mut s, room, "mute")
+        "pin" => organize(mut s, room, "pin")
+        "read" => organize(mut s, room, if r.b("marked") || r.i("unread") > 0 { "read" } else { "unread" })
+        "remind" => show_dialog(mut s, "remind", "{\"row\":${r.raw}}")
+        "deleteChat" => if r.get("access").b("deleteChat") { manage(mut s, r, "deleteChat") }
+        "cycle" | "down" => change(mut s, 1, false)
+        "reverse" | "up" => change(mut s, -1, false)
+        "nextUnread" => change(mut s, 1, true)
+        "next" => session_push(mut s, "next")
+        "previous" => session_push(mut s, "previous")
+        "profile" => open_panel(mut s, "person", "{\"id\":${q(r.s("peer"))},\"name\":${q(r.s("peerName"))},\"avatar\":${q(r.s("peerAvatar"))}}")
+        "chatInfo" => { let to = if s.panel(s.desk()) == "details" { "" } else { "details" }; open_panel(mut s, to, "") }
+        "commands" => perform(mut s, "commands", "", "")
+        "filters" => {
+            let i: u64 = 0
+            for k in 0..FILTERS.len() { if FILTERS[k].0 == s.app.view.filter { i = k } }
+            let to = FILTERS[(i + 1) % FILTERS.len()].0.clone()
+            session_push(mut s, "filter", to)
+        }
+        "account" => perform(mut s, "search", "account", "")
+        "all" => session_push(mut s, "filter")
+        "direct" | "drafts" | "groups" | "unanswered" | "unread" => session_push(mut s, "filter", id)
+        "shortcuts" => open_settings(mut s, "Hotkeys", false)
+        "feedback" | "issue" => open_settings(mut s, "Help", false)
+        "options" => open_settings(mut s, "Profile", false)
+        "minimize" => if s.pref().b("tray") && s.link.ask("nativeApp", "hasTray").yes() { s.shown = false }
+        "refresh" => session_push(mut s, "retry")
+        "reload" => s.link.tell("nativeApp", "restart")
+        "incognitoMode" => { let to = !s.pref().b("incognito"); s.link.tell("chat", "preference", "\"incognito\",$to") }
+        "quit" => perform(mut s, "quit", "", "")
+        "resetZoom" => s.link.tell("chat", "preference", "\"zoom\",100")
+        "zoomIn" => zoom(mut s, 10)
+        "zoomOut" => zoom(mut s, -10)
+        "search" => perform(mut s, "search", "", "")
+        "roomSearch" => perform(mut s, "search", "room", room)
+        "nextSpace" => account_step(mut s, 1)
+        "prevSpace" => account_step(mut s, -1)
+        "sidebar" => { let to = if s.on("hideList") { "" } else { "1" }; s.set("hideList", to) }
+        "spaces" => { let to = !s.pref().b("sidebar"); s.link.tell("chat", "preference", "\"sidebar\",$to") }
+        "saved" => show_dialog(mut s, "bookmarks", "{}")
+        "schedule" => show_dialog(mut s, "queue", "{}")
+        _ => perform(mut s, "talk", id, "")
+    }
+}
+priv fn zoom_of(s: State) -> i64 { let z = s.pref().i("zoom"); if z == 0 { 100 } else { max(80, min(160, z)) } }
+priv fn zoom(mut s: State, by: i64) needs { Wire } { let z = max(80, min(160, zoom_of(s) + by)); s.link.tell("chat", "preference", "\"zoom\",$z") }
+priv fn account_step(mut s: State, by: i64) needs { Wire } {
+    let ids: Vec<str> = [e.s("id") for e in s.prop("chat.spaces").items()]
+    if ids.is_empty() { return }
+    let at: i64 = if by < 0 { 0 } else { -1 }
+    for i in 0..ids.len() { if ids[i] == space_id(s) { at = i.to_i64() } }
+    change_space(mut s, ids[floor_mod(at + by, ids.len().to_i64()).to_u64()].clone())
+}
+
+priv fn open_menu(mut s: State, op: str, a: str, x: f32, y: f32, w: f32, h: f32) needs { Wire } {
+    let below = y + h
+    match op {
+        "profile" => {
+            let pr = s.pref()
+            let me = s.prop("chat.me").text()
+            show_menu(mut s, [heading(me), item("Settings", act("settings", "Profile"), key_for(s, "options", "Ctrl+,"), "settings"),
+                item("Accounts", act("settings", "Accounts"), "", "user-round"), item("Devices", act("settings", "Devices"), "", "laptop")
+                item("Restore Messages", push("showUnlock"), "", "key-round"), line(), option("Incognito Mode", pr.b("incognito"),
+                    pref("incognito", "${!pr.b("incognito")}")), item("Pause Notifications…", act("dialog", "pause"), "", "bell-off"), line()
+                item("Log Out", act("signOut"), "", "log-out", true), item("Quit Bleeper", act("quit"), key_for(s, "quit", "Ctrl+Q"))], x, below, 254.0, y)
+        }
+        "spaces" => {
+            let more = a == "more"
+            let shown = shown_spaces(s)
+            let here = space_id(s)
+            let list: Vec<Entry> = []
+            for e in all_spaces(s) {
+                let there = false
+                for t in shown { if t.id == e.id { there = true } }
+                if !more || !there { list.push(option(e.name, e.id == here, act("space", e.id))) }
+            }
+            list.push(line())
+            list.push(item("Select Chats", set("selecting", "1")))
+            list.push(item("Merge Chats", act("merge")))
+            list.push(line())
+            list.push(item("Create Label…", act("dialog", "label")))
+            list.push(item("Edit Spaces…", act("dialog", "spaces")))
+            list.push(item("Add/Remove Accounts…", act("settings", "Accounts")))
+            if more { show_menu(mut s, move list, x + w, y, 238.0) } else { show_menu(mut s, move list, x, below - 3.0, 238.0, y) }
+        }
+        "filter" => {
+            let here = space_id(s)
+            let list: Vec<Entry> = if listing_alarms(s) { alarm_options(s) } else { [] }
+            if !list.is_empty() { list.push(line()) }
+            for f in FILTERS { list.push(option(f.1, s.app.view.filter == f.0, act("filter", f.0))) }
+            let mine: Vec<Entry> = [option(if e.s("name").is_empty() { e.s("service") } else { e.s("name") }, here == "account:${e.s("id")}",
+                act("space", "account:${e.s("id")}")) for e in s.prop("chat.accounts").items()]
+            list.push(line())
+            if !mine.is_empty() { list.push(sub("Filter by Account", move mine)) }
+            list.push(item("Mark All as Read", act("readEverything")))
+            list.push(item("Archive All Read", act("archiveRead"), key_for(s, "archiveRead", "Ctrl+Shift+E")))
+            show_menu(mut s, move list, x - 72.0, below, 236.0, y)
+        }
+        "space" => {
+            if a == "more" { open_menu(mut s, "spaces", "more", x, y, 10.0, 0.0); return }
+            let name = a.clone()
+            let net = false
+            for e in all_spaces(s) { if e.id == a { name = e.name.clone(); net = !e.network.is_empty() } }
+            let list: Vec<Entry> = [item("Open $name", act("space", a))]
+            for l in s.prop("chat.labels").items() {
+                if "label:${l.s("id")}" != a { continue }
+                list.push(item("Edit Label…", act("dialog", "label", l.raw)))
+                list.push(if l.b("snoozed") { item("Unsnooze Label",
+                    push("label", "", "{\"op\":\"snooze\",\"id\":${q(l.s("id"))},\"until\":0}")) } else { item("Snooze Label…",
+                    act("dialog", "snoozeLabel", l.raw)) })
+            }
+            list.push(item("Edit Spaces…", act("dialog", "spaces")))
+            if net { list.push(item("Manage Accounts…", act("settings", "Accounts"))) }
+            show_menu(mut s, move list, x, y, 224.0)
+        }
+        "bulk" => bulk_menu(mut s, x, below, y)
+        "room" => room_menu(mut s, a, x, y)
+        _ => if !talk_menu(mut s, op, a, x, y, w, h) && !more_menu(mut s, op, a, x, y, w, h) { perform(mut s, op, a, "") }
+    }
+}
+priv fn bulk_menu(mut s: State, x: f32, y: f32, above: f32) {
+    if s.chosen.is_empty() { toast(mut s, "Select one or more chats."); return }
+    let ids = s.chosen.clone()
+    let rows: Vec<J> = [room_of(s, id).to_owned() for id in ids]
+    // What only makes sense for some of them is offered when it does.
+    let new = 0u64; let quiet = 0u64; let up = 0u64; let kept = 0u64; let low = 0u64; let gone = 0u64; let asleep = false; let due = false
+    for r in rows {
+        if r.i("unread") > 0 || r.b("marked") { new += 1 }
+        if r.b("muted") { quiet += 1 }
+        if r.b("pinned") { up += 1 }
+        if r.b("archived") { kept += 1 }
+        if r.b("low") { low += 1 }
+        if r.get("access").b("deleteChat") { gone += 1 }
+        if r.i("snooze") != 0 { asleep = true }
+        if r.i("reminder") != 0 { due = true }
+    }
+    let n = rows.len()
+    let data = "{\"rows\":${qs(ids)},\"row\":${rows[0].raw}}"
+    let list: Vec<Entry> = [heading(if n == 1 { "1 chat selected" } else { "$n chats selected" }),
+        item(if kept == n { "Unarchive" } else { "Archive" }, act("bulk", "archive", "${kept != n}"))]
+    if new > 0 { list.push(item("Mark as Read", act("bulk", "read"))) }
+    if new < n { list.push(item("Mark as Unread", act("bulk", "unread"))) }
+    list.push(line())
+    if quiet < n { list.push(item("Mute", act("bulk", "mute", "true"))) }
+    if quiet > 0 { list.push(item("Unmute", act("bulk", "mute", "false"))) }
+    if up < n { list.push(item("Pin", act("bulk", "pin", "true"))) }
+    if up > 0 { list.push(item("Unpin", act("bulk", "pin", "false"))) }
+    list.push(item(if low == n { "Move to Inbox" } else { "Move to Low Priority" }, act("bulk", "low", "${low != n}")))
+    list.push(line())
+    list.push(sub("Remind Me", later_entries(s, "remind", ids, act("dialog", "remind", data), due)))
+    list.push(sub("Snooze", later_entries(s, "snooze", ids, act("dialog", "snooze", data), asleep)))
+    list.push(label_entry(s, ids))
+    if n > 1 { list.push(item("Merge Chats…", act("merge", "chosen"))) }
+    if gone == n { list.push(line()); list.push(item(if n == 1 { "Delete Chat…" } else { "Delete Chats…" }, act("bulkDelete"), "", "trash-2", true)) }
+    show_menu(mut s, move list, x, y, 230.0, above)
+}
+priv fn room_menu(mut s: State, id: str, x: f32, y: f32) {
+    let row = room_of(s, id)
+    if row.s("id").is_empty() { return }
+    if s.on("selecting") { if !s.chosen.contains(id) { choose(mut s, id, false) }; bulk_menu(mut s, x, y, 0.0); return }
+    let unread = row.i("unread") > 0 || row.b("marked")
+    let access = row.get("access")
+    let group = row.b("group")
+    let data = "{\"row\":${row.raw}}"
+    let copies: Vec<Entry> = [item("Chat Name", act("copy", row.s("title"))), item("Chat ID", act("copy", id)), item("Chat Link", act("copy", chat_link(row))),
+        item("Matrix Link", act("copy", "https://matrix.to/#/$id"))]
+    if !row.s("peer").is_empty() { copies.push(item("User ID", act("copy", row.s("peer")))) }
+    let timed: Vec<Entry> = []
+    timed.push(if row.i("automatic") != 0 { item("Cancel Auto-Archive",
+        act("organizeWith", id, "{\"op\":\"autoArchive\",\"value\":0}")) } else { item("Auto-Archive…", act("dialog", "autoArchive", data)) })
+    if !row.b("muted") { timed.push(item("Mute Until…", act("dialog", "mute", data))) }
+    let list: Vec<Entry> = [
+        item(if row.b("archived") { "Unarchive" } else { "Archive" }, act("organize", id, "archive"), key_for(s, "archive", "Ctrl+E"))
+        item(if row.b("muted") { "Unmute" } else { "Mute" }, act("organize", id, "mute"), key_for(s, "mute", "Ctrl+Shift+M"))
+        item(if unread { "Mark as Read" } else { "Mark as Unread" }, act("organize", id, if unread { "read" } else { "unread" }),
+            key_for(s, "read", "Ctrl+Shift+U"))
+        item(if row.b("pinned") { "Unpin" } else { "Pin" }, act("organize", id, "pin"), key_for(s, "pin", "Ctrl+P"))
+        sub("Copy", move copies), line()
+        item("Search…", act("search", "room", id), key_for(s, "roomSearch", "Ctrl+F")), item("Chat Info", act("details", id)), line()
+        item(if row.b("low") { "Move to Inbox" } else { "Move to Low Priority" }, act("organize", id, "low")), remind_entry(s, row)
+        sub("Snooze", later_entries(s, "snooze", [id.clone()], act("dialog", "snooze", data), row.i("snooze") != 0)), label_entry(s,
+            [id.clone()]), sub("Timers", move timed), line()
+        item("Open in New Window", act("detach", id)), item("Begin Selecting", act("choose", id))
+    ]
+    if row.b("threadSupport") {
+        let all = row.b("followAllThreads")
+        list.push(item(if all { "Unfollow All Threads" } else { "Follow All Threads" },
+            tell("threadAction", "${q(if all { "some" } else { "all" })},${q(id)},\"\"")))
+    }
+    if (group || row.b("notebook")) && (access.b("name") || access.b("avatar") || access.b("topic")) {
+        list.push(item(if row.b("notebook") { "Edit Notebook…" } else { "Edit Group…" }, act("editRoom", id)))
+    }
+    if row.b("mergeable") { list.push(item("Merge Chats…", act("merge", "one", id))) }
+    if row.b("union") { list.push(item("Edit Merged Chat…", act("merge", "edit", id))) }
+    if !row.list("merged").is_empty() { list.push(item("Unmerge Chats…", act("merge", "split", id))) }
+    list.push(line())
+    if access.b("accept") { list.push(item(if group { "Accept Group Invitation" } else { "Accept Message Request" }, act("manage", id, "accept"))) }
+    if access.b("reject") {
+        list.push(item(if group { "Decline Group Invitation…" } else { "Decline Message Request…" }, act("manage", id, "reject"), "", "", true))
+    }
+    if access.b("block") { list.push(item("Block…", act("manage", id, "block"), "", "ban", true)) }
+    if access.b("unblock") { list.push(item("Unblock…", act("manage", id, "unblock"))) }
+    if access.b("leave") && group { list.push(item("Leave Chat…", act("manage", id, "leave"), "", "", true)) }
+    if access.b("deleteChat") { list.push(item("Delete for Me…", act("manage", id, "deleteChat"), "", "trash-2", true)) }
+    if access.b("deleteEveryone") { list.push(item("Delete for Everyone…", act("manage", id, "deleteEveryone"), "", "", true)) }
+    list.push(item("Report a Problem", act("settings", "Help"), key_for(s, "issue", "Ctrl+Shift+P")))
+    show_menu(mut s, move list, x, y, 278.0)
+}
+
+/// A signal from the engine.
+priv fn heard(mut s: State, from: str, name: str, args: Vec<J>) needs { Wire } {
+    match name {
+        "notice" => toast(mut s, args[0].text())
+        "globalShortcut" => {
+            s.shown = true
+            s.raise = true
+            if args[0].text() == "commands" && s.app.view.page == "inbox" && !is_modal(s) { perform(mut s, "commands", "", "") }
+        }
+        "threadRequested" => perform(mut s, "thread", args[0].text(), "{\"root\":${args[1].raw},\"event\":${args[2].raw}}")
+        "applicationLink" => perform(mut s, "follow", args[0].raw, "")
+        "actionDone" => {
+            if args[0].text() == "newChat" && args.len() > 1 && !args[1].text().is_empty() { s.set("composing", "") }
+            if !talk_heard(mut s, name, args) { more_heard(mut s, from, name, args) }
+        }
+        _ => if !viewer_heard(mut s, name, args) && !talk_heard(mut s, name, args) { more_heard(mut s, from, name, args) }
+    }
+}
+/// The open chat changed.
+priv fn selected(mut s: State, before: str) needs { Wire } {
+    s.draft_keys.clear()
+    if s.talks.contains("thread") { close_thread(mut s) }
+    s.set("composing", "")
+    if s.app.view.selected.is_empty() || s.panel("") != "details" { s.set("panel", ""); s.set("panelData", "") }
+    if !s.app.view.selected.is_empty() { let id = s.app.view.selected.clone(); show_chat(mut s, id) }
+    notes_flush(mut s, true)
+    form_clear(mut s, "panel")
+    talk_switched(mut s, before)
+    if s.on("pendingThread") {
+        let j = s.json("pendingThread")
+        s.set("pendingThread", "")
+        let room = j.s("room")
+        if or(room_of(s, room).s("mergedInto"), room) == s.app.view.selected { perform(mut s, "thread", room, j.raw) }
+    }
+}
+priv fn close_window(mut s: State) needs { Wire } {
+    let pr = s.pref().to_owned()
+    let k = s.zoomed.to_f32() / 100.0
+    if s.app.view.page == "inbox" && s.w * k >= 620.0 {
+        s.link.tell("chat", "preference", "\"windowSize\",[${std.f32.round(s.w * k).to_u32()},${std.f32.round(s.h * k).to_u32()}]")
+    }
+    if s.app.view.page == "inbox" && pr.b("tray") && !pr.b("quitOnClose") && s.link.ask("nativeApp", "hasTray").yes() { s.shown = false; return }
+    s.link.tell("nativeApp", "quit")
+    s.quit = true
+}
+
+/// A field's text changed.
+priv fn edited(mut s: State, id: str) needs { Wire } {
+    if id.starts_with("composer:") { let k = id[9..id.len()].clone(); composed(mut s, k) } else { form_edited(mut s, id) }
+}
+priv fn pasted(mut s: State, id: str, text: str) needs { Wire } {
+    // The engine would wait for this very program to hand over its own text.
+    if id.starts_with("composer:") && (text.is_empty() || text != s.copied) {
+        let file = s.link.chat("pasteImage").text()
+        if !file.is_empty() { let k = id[9..id.len()].clone(); attach(mut s, k, [file]); return }
+    }
+    if text.is_empty() { return }
+    // A field of one line has no room for the breaks in what was copied.
+    let one = if id.starts_with("composer:") || id.starts_with("chatNotes:") || among(id, "d:body note:text help:body prefs:qrBody prefs:mention") {
+        text.replace("\r\n", "\n")
+    } else {
+        std.text.join([t.trim() for t in std.text.split(text.trim(), "\n") if !t.trim().is_empty()], " ")
+    }
+    if !one.is_empty() { edit_field(mut s, id, .Insert { text: one }) }
+}

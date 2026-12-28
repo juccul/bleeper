@@ -1,0 +1,1025 @@
+namespace bleeper
+
+@derive(Copy, Eq)
+pub enum Win { Main, Door, Prefs, Pair, Help, Merge, Book, Album, Pip, Room { n: u64 } }
+priv fn win_key(id: Win) -> str {
+    match id {
+        .Main => ""
+        .Door => ""
+        .Prefs => "prefs"
+        .Pair => "pair"
+        .Help => "help"
+        .Merge => "merge"
+        .Book => "book"
+        .Album => "album"
+        .Pip => "pip"
+        .Room { n } => "w$n"
+    }
+}
+/// Signing in has a small window of its own, so the inbox opens at its full size.
+priv fn front(s: State) -> Win { if s.big { .Main } else { .Door } }
+priv fn win_at(s: State, key: str) -> Win { if key.is_empty() { front(s) } else { win_of_key(key) } }
+priv fn win_of_key(key: str) -> Win {
+    match key {
+        "prefs" => .Prefs
+        "pair" => .Pair
+        "help" => .Help
+        "merge" => .Merge
+        "book" => .Book
+        "album" => .Album
+        "pip" => .Pip
+        _ => if key.starts_with("w") { .Room { n: number(key[1..key.len()].clone()).to_u64() } } else { .Main }
+    }
+}
+/// The window a chat view is in.
+priv fn win_of(k: str) -> str { if k.starts_with("w") { k.clone() } else { "" } }
+
+/// Decode each row directly from the packet. Most deltas omit the order.
+priv fn Table.read_rows(mut t: Table, packet: std.json.Cursor, rev: u64) {
+    if (try packet.field("rows")) is .Ok(c) {
+        let c = c
+        loop {
+            let .Ok(.Some(value)) = try c.next_elem() else { break }
+            let J { raw, .. } = json_of(value)
+            let one = ready(move raw)
+            let id = one.s("id")
+            t.rows.insert(move id, move one)
+        }
+    }
+    let .Ok(c) = try packet.field("order") else { return }
+    let c = c
+    t.order.clear()
+    loop {
+        let .Ok(.Some(value)) = try c.next_elem() else { break }
+        t.order.push(value.as_str() ?? "")
+    }
+    t.order_rev = rev
+    if t.rows.len() > t.order.len() {
+        let keep: Map<str, J> = Map.new()
+        for id in t.order { if t.rows.remove(id) is .Some(row) { keep.insert(id.clone(), move row) } }
+        t.rows = move keep
+    }
+}
+/// Takes one message from the engine.
+priv fn receive(mut s: State, line: str) needs { Wire } {
+    let packet = std.json.Cursor.new(line)
+    let kind = packet.str_or("t", "") ?? ""
+    if kind == "rows" {
+        let key = packet.str_or("k", "") ?? ""
+        if key.starts_with("feed:") && !live_feed(s, key) { return }
+        s.tide += 1
+        let t = s.tables.remove(key) ?? Table {}
+        t.read_rows(packet, s.tide)
+        s.tables.insert(move key, move t)
+        return
+    }
+    let j = ready(line.clone())
+    if kind == "return" { answered(mut s, j.get("n").raw.clone(), j.get("v")); return }
+    // Decodes and progress updates don't invalidate cached engine answers.
+    if kind == "picture" { s.uploads.push(j); return }
+    if kind != "signal" || !among(j.s("k"), "progress playback frame recording") { s.tide += 1 }
+    match kind {
+        "state" => {
+            let key = j.s("k")
+            if key.starts_with("feed:") && !live_feed(s, key) { return }
+            s.props.insert(key.clone(), ready(j.get("v").raw.clone()))
+            if key == "chat.words" { s.tongue = lean.tongue(s.prop(key).text()) }
+            if key == "chat.prefs" || key == "chat.spaces" || key == "chat.labels" { s.vars.insert("spacesStale", "1") }
+        }
+        "event" => {
+            let v = j.get("v")
+            session_event(mut s, Event { kind: v.s("kind"), a: v.s("a"), b: v.s("b"), c: v.s("c") })
+        }
+        "signal" => heard(mut s, j.s("o"), j.s("k"), j.list("a"))
+        "show" => { s.shown = true; s.raise = true }
+        "day" => s.zone_at = 0
+        _ => {}
+    }
+}
+/// Keeps what the engine answered to a request nobody waited for.
+priv fn answered(mut s: State, n: str, v: J) {
+    let .Some(want) = s.asked.remove(n) else { return }
+    match want {
+        .Ask { key, name: _, args: _ } => {
+            if s.answers.remove(key) is .Some(a) { a.value = ready(v.raw.clone()); a.wait = false; a.rev += 1; s.answers.insert(key.clone(), move a) }
+        }
+        .File { url } => { let file = v.text(); if !file.is_empty() { s.files.insert(url.clone(), file) } }
+        .Media { room: _, id: _, key, thumb: _ } => { let file = v.text(); if !file.is_empty() { s.files.insert("m:$key", file) } }
+        .Preview { url } => { let file = v.text(); if !file.is_empty() { s.files.insert("m:$url", file) } }
+        .Card { room: _, id: _, key } => { let file = v.text(); if !file.is_empty() { s.files.insert("m:$key", file) } }
+        _ => {}
+    }
+}
+priv fn query(mut s: State, move want: Want, target: str, method: str, args: str) needs { Wire } {
+    let n = s.link.query(target, method, args)
+    s.asked.insert("$n", move want)
+}
+/// The engine no longer owns these conversations. Old async answers must not
+/// repopulate user-specific caches when someone else signs in.
+priv fn forget_account(mut s: State) {
+    s.tables.clear(); s.talks.clear(); s.lists.clear(); s.rects.clear()
+    s.files.clear(); s.asked.clear(); s.answers.clear(); s.rich.clear()
+    s.props.retain() { key, _ => !key.starts_with("feed:") }
+    s.chosen.clear(); s.last_chosen = ""; s.recent.clear(); s.hot = ""
+    s.back.clear(); s.panel_last.clear(); s.hits.clear(); s.hits_for = ""
+    s.seat = ""; s.at_win = ""; s.focus = ""; s.want_focus = ""; s.focusing = false
+    s.toast = ""; s.toast_until = 0; s.copied = ""; s.jobs.clear(); s.draft_keys.clear()
+    s.press = Press {}; s.film = Film {}; still(mut s)
+}
+priv fn session_event(mut s: State, event: Event) needs { Wire } {
+    let before = s.app.view.selected.clone()
+    let page = s.app.view.page.clone()
+    handle(mut s.app, event)
+    let out = std.mem.replace(mut s.app.outbox, [])
+    for m in out { s.link.op(m.0, m.1, m.2) }
+    s.link.op("view", std.json.encode(s.app.view))
+    if s.app.view.page == "inbox" && !s.app.view.notice.is_empty() && s.app.view.verification.is_empty() {
+        let good = s.app.view.unlocking || s.app.view.restored && s.app.view.notice == "Message keys restored."
+        toast(mut s, s.app.view.notice, !good)
+        s.app.view.notice = ""
+    }
+    if page != s.app.view.page {
+        // Moving between the sign-in screens keeps the address typed so far.
+        let address = s.var("in:address")
+        let who = s.edit("in:id")
+        let started = s.var("in:started")
+        let hide = s.var("hide")
+        s.menus.clear(); s.dialogs.clear(); s.vars.clear(); s.edits.clear(); s.outs.clear(); s.here = ""
+        s.set("hide", hide)
+        if page == "inbox" { forget_account(mut s) }
+        if s.app.view.page != "inbox" {
+            s.set("in:address", address)
+            s.set("in:started", started)
+            if s.app.view.page != "register" { put(mut s, "in:id", who) }
+            sign_focus(mut s)
+        }
+    }
+    if before != s.app.view.selected && s.app.view.page == "inbox" { selected(mut s, before); s.chose = !s.app.view.selected.is_empty() }
+}
+priv fn toast(mut s: State, text: str, bad: bool = false) {
+    if text.is_empty() { return }
+    s.toast = text.clone()
+    s.toast_win = if s.here == "merge" || s.here == "book" { "" } else { s.here.clone() }
+    s.toast_bad = bad
+    s.toast_until = s.now + (if bad { 5400 } else { 2900 })
+}
+
+/// Works through the lines the engine has sent.
+priv fn take(mut s: State) needs { Wire } {
+    loop {
+        if s.link.waiting.is_empty() { break }
+        let list = std.mem.replace(mut s.link.waiting, [])
+        for line in list { receive(mut s, line) }
+    }
+}
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Wire, std.sys.Clock } {
+    clock(mut s)
+    s.touched = true
+    if !(msg is .Tick) && !(msg is .Wake) { s.active = s.now; s.slim = false }
+    match move msg {
+        .Wake => {
+            s.link.pull(false)
+            take(mut s)
+            if s.zone_at == 0 { clock(mut s) }
+            if s.link.closed { s.quit = true }
+        }
+        .Tick => if resting(s) && !s.slim { s.slim = true; let _ = Wire.malloc_trim(0) }
+        .Close => close_window(mut s)
+        .Shape { win, w, h, scale, focused } => {
+            if focused && !s.shape(win).focused { s.caret_at = s.now }
+            if win.is_empty() {
+                s.w = w; s.h = h
+                if s.focused != focused { s.focused = focused; s.link.tell("nativeApp", "focus", "$focused") }
+            }
+            s.scale = scale
+            // Its final title is set by the next frame, so it is asked for on the second report too.
+            if win == "pip" && s.wins.lookup(win) is .None { s.set("pip:rise", "2") }
+            s.wins.insert(win.clone(), Shape { w, h, scale, focused })
+            if focused && s.here != win { s.here = win; s.menus.clear() }
+        }
+        .Shut { win } => shut(mut s, win)
+        m => apply(mut s, move m)
+    }
+    // The engine has a chat's messages in a few milliseconds, so the next frame
+    // can show them already.
+    if s.chose { s.chose = false; s.link.soon("messages", 8); take(mut s) }
+    game_step(mut s)
+    album_sync(mut s)
+    notes_flush(mut s, false)
+    if s.app.view.page == "inbox" { window_sync(mut s); prefs_sync(mut s) }
+    if s.app.view.page == "inbox" {
+        talk_sync(mut s)
+        sync_notes(mut s, "")
+        for win in ["w${o.n}" for o in s.outs] { sync_notes(mut s, win) }
+    }
+    if s.on("waiting") {
+        let inside = s.app.view.page == "inbox"
+        if (if inside { s.tables.contains("allChats") } else { !s.app.view.busy }) || s.now > s.wait_till { s.set("waiting", "") }
+    }
+    // Holding a chat still opens its menu.
+    if !s.press.id.is_empty() && !s.press.moved && s.now - s.press.at >= 800 {
+        let held = s.press.clone()
+        s.press = Press {}
+        open_menu(mut s, "room", held.id, held.x, held.y, 0.0, 0.0)
+    }
+    if s.on("touched") { let id = s.var("touched"); s.set("touched", ""); edited(mut s, id) }
+    if s.toast_until > 0 && s.now > s.toast_until { s.toast = ""; s.toast_until = 0 }
+    if s.focusing {
+        s.focusing = false
+        if s.ids.lookup(s.want_focus) is .Some(id) { cmds.focus(id); s.want_focus = ""; s.focus_at = s.now; s.caret_at = s.now }
+    }
+    if s.on("fullDue") { s.set("fullDue", ""); cmds.fullscreen() }
+    if s.quit { cmds.quit() }
+}
+priv fn clock(mut s: State) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    s.now = t.ns / 1000000
+    if s.now - s.zone_at > 60000 {
+        s.zone_at = s.now
+        s.off = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => s.off }
+        if s.zones.n == 0 { s.zones = zones_around(s.now, s.off) }
+    }
+}
+/// Finds the clock changes from some years back to the next few.
+priv fn zones_around(now: i64, here: i64) -> Zones needs { std.sys.Clock } {
+    let day: i64 = 86400000
+    let z = Zones {}
+    let from = now - day * 365 * 3
+    let last = zone_at(from, here)
+    z.off[0] = last
+    z.n = 1
+    for i in 1..2200i64 {
+        let t = from + day * i
+        let off = zone_at(t, here)
+        if off == last { continue }
+        let lo = t - day
+        let hi = t
+        while hi - lo > 1000 { let mid = lo + (hi - lo) / 2; if zone_at(mid, here) == last { lo = mid } else { hi = mid } }
+        if z.n == 12 { break }
+        z.from[z.n] = hi / 1000 * 1000
+        z.off[z.n] = off
+        z.n += 1
+        last = off
+    }
+    z
+}
+priv fn zone_at(ms: i64, here: i64) -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1000000 }) catch { std.sys.IoError { .. } => here }
+}
+priv fn apply(mut s: State, move msg: Msg) needs { Wire } {
+    match move msg {
+        .Push { kind, a, b, c } => session_event(mut s, Event { kind, a, b, c })
+        .Tell { target, name, args } => s.link.tell(target, name, args)
+        .Pref { key, value } => s.link.tell("chat", "preference", "${q(key)},$value")
+        .Set { key, value } => s.set(key, value)
+        .Act { op, a, b } => { if !among(op, "key typed unrooted dragBar") { s.menus.clear() }; perform(mut s, op, a, b) }
+        .At { op, a, x, y, w, h } => open_menu(mut s, op, a, x, y, w, h)
+        .Many { list } => for m in list { apply(mut s, m.clone()) }
+        .Edit { id, op } => edit_field(mut s, id, move op)
+        .Scroll { id, dy, precise } => {
+            turn_wheel(mut s, id, dy, precise)
+            // A tall menu scrolls itself; anything else that scrolls puts menus away.
+            if !id.starts_with("run:menu") { s.menus.clear() }
+        }
+        .Hover { depth, ix, y } => hover_menu(mut s, depth, ix, y)
+        .Pick { depth, ix } => {
+            if depth < s.menus.len() && ix < s.menus[depth].entries.len() {
+                let e = s.menus[depth].entries[ix].clone()
+                if !e.children.is_empty() { hover_menu(mut s, depth, ix); return }
+                s.menus.clear()
+                apply(mut s, e.msg.clone())
+            }
+        }
+        _ => {}
+    }
+}
+priv fn edit_field(mut s: State, id: str, move op: EditOp) needs { Wire } {
+    // A sidebar click changes the selection before the engine publishes its
+    // draft. Never edit the previous room or reuse positions from its layout.
+    if id == "composer:main" && !(op is .Focus { .. }) && opening_chat(s) {
+        if !(op is .Press { .. } || op is .Drag { .. } || op is .Move { .. } || op is .Cut { .. }) { s.draft_keys.push(move op) }
+        return
+    }
+    if id.starts_with("ro:") && (op is .Insert { .. } || op is .Cut { .. } || op is .Erase { .. } || op is .Paste || op is .Mark { .. } || op is .Undo
+            || op is .Redo) {
+        return
+    }
+    if id.starts_with("composer:") && (op is .Undo || op is .Redo) {
+        let held = pending_sends(s, id[9..id.len()].clone())
+        if !held.is_empty() {
+            let key = held[held.len() - 1].s("id")
+            if op is .Undo { s.link.tell("chat", "undoSend", q(key)) } else { s.link.tell("chat", "scheduleAction", "\"send\",{\"id\":${q(key)}}") }
+            return
+        }
+    }
+    if id.starts_with("ro:") && op is .CutOut { edit_field(mut s, id, .Copy); return }
+    match op {
+        .Focus { on } => {
+            if on { s.focus = id.clone() } else if s.focus == id { s.focus = "" }
+            if !on && s.var("pressing") == id { s.set("pressing", "") }
+        }
+        .All => if s.var("pressing") == id { s.set("pressing", "") }
+        .Copy => {
+            let t = s.edits.lookup(id) ?? Edit {}
+            if t.empty() && id.starts_with("composer:") {
+                copy_picked(mut s, id[9..id.len()].clone())
+            } else if !t.empty() {
+                s.jobs.push(.Copy { text: t.selected() })
+            }
+            return
+        }
+        .CutOut => {
+            let e = s.edits.lookup(id) ?? Edit {}
+            if e.empty() { return }
+            s.jobs.push(.Cut { id: id.clone(), text: e.selected(), rev: e.rev, from: e.from(), to: e.to() })
+            return
+        }
+        .Paste => { s.jobs.push(.Paste { id: id.clone() }); return }
+        .Press { .. } => { s.set("pressing", id); s.menus.clear() }
+        _ => {}
+    }
+    if !(op is .Focus { on: false }) { s.caret_at = s.now }
+    let e = s.edits.remove(id) ?? Edit {}
+    let changed = e.run(move op)
+    s.edits.insert(id.clone(), move e)
+    if changed { edited(mut s, id) }
+}
+
+priv fn font_files(folder: str) -> ui.app.FontSet {
+    let f = ui.app.FontSet.new()
+    f.add(REGULAR, "$folder/Inter-Regular.ttf")
+    f.add(MEDIUM, "$folder/Inter-Medium.ttf")
+    f.add(SEMIBOLD, "$folder/Inter-SemiBold.ttf")
+    f.add(BOLD, "$folder/Inter-Bold.ttf")
+    f.add(ITALIC, "$folder/Inter-Italic.ttf")
+    f.add(BOLD_ITALIC, "$folder/Inter-BoldItalic.ttf")
+    f.add(ICONS, "$folder/BleeperIcons.ttf")
+    f
+}
+priv fn first_existing(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for p in paths { if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) { return p.clone() } }
+    ""
+}
+/// Starts the engine and connects to it. Zero when another Bleeper took over.
+priv fn connect(mut s: State, folder: str, me: str) -> u8 needs { Wire, std.sys.Host } {
+    let args = std.os.args()
+    let link = if args.is_empty() { "" } else { args[0].clone() }
+    let run = if std.os.target() is .Windows { (std.sys.Env.var("TEMP") ?? "C:/Windows/Temp").replace("\\", "/") } else { std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp" }
+    let address = "$run/bleeper-ui-${std.sys.Process.pid()}.sock"
+    let engine = first_existing(["$folder/bleeper-engine.exe", "$folder/bleeper-engine", "$folder/../bleeper-engine", "$folder/../libexec/bleeper-engine"])
+    if engine.is_empty() { std.sys.Stdio.eprintln("Bleeper's engine is missing. Reinstall Bleeper."); return 1 }
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars()]
+    for x in ["BLEEPER_LINK=$address", "BLEEPER_APP=$me", "BLEEPER_UI_PID=${std.sys.Process.pid()}"] { env.push(x.clone()) }
+    let command = std.sys.Command { program: engine, args: [link], cwd: "", env: .Some(env), stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let started = try std.sys.spawn_io(command,
+        std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })
+    let .Ok(child) = move started else { return 1 }
+    let state: i32 = -1
+    for attempt in 0..604u64 {
+        let fd = link_open(address)
+        if fd >= 0 { s.link.fd = fd; state = 0; break }
+        let done = try child.try_wait()
+        if done is .Ok(.Some(exit)) { state = if exit is .Code { code } && code == 0 { 1 } else { 2 }; break }
+        std.sys.Clock.sleep(std.time.millis(if attempt < 4 { (1u64 << attempt).to_i64() } else { 20 }))
+    }
+    match std.sys.IoChild.detach(move child) { .Ok(_) => {}, .Err(e) => { let x = move e; let _ = try std.sys.IoChild.close(move x.child) } }
+    if state == 1 { return 0 }
+    if state != 0 { return 1 }
+    255
+}
+
+priv fn run() -> u8 needs { Wire, lean.Mem, std.sys.Host, ui.WindowHost } {
+    lean()
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "bleeper" }
+    if std.os.target() is .Windows { me = me.replace("\\", "/") }
+    let folder = std.path.parent(me) catch { NotFound { .. } => "." }
+    if std.os.target() is .Windows {
+        // An installed copy is opened through the program that knows the newest version.
+        let front = "$folder/../../Bleeper.exe"
+        if std.sys.Fs.exists(front) ?? false { me = std.path.normalize(front) }
+    }
+    let s = State {}
+    let code = connect(mut s, folder, me)
+    if code != 255 { return code }
+    defer { let _ = Wire.close(s.link.fd) }
+    clock(mut s)
+    let assets = first_existing(["$folder/../share/bleeper/BleeperIcons.ttf", "$folder/assets/BleeperIcons.ttf", "$folder/../assets/BleeperIcons.ttf"])
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let fonts = font_files(std.path.parent(assets) catch { NotFound { .. } => folder.clone() })
+    let p = Pen { look: look(false, "", "") }
+    let face = SCRIPTS
+    let mono = false
+    let files: Map<str, u8> = Map.new()
+    for f in s.link.ask("text", "fonts").items() {
+        let one = f.items()
+        if one.len() < 3 { continue }
+        let file = one[2].text()
+        if one[1].number() == 0.0 { fonts.add(MONO, file); mono = true; continue }
+        let slot = files.lookup(file) ?? face
+        if slot == face { fonts.add(face, file); files.insert(file, face); face += 1 }
+        p.scripts.push(Script { from: one[0].number().to_u32(), to: one[1].number().to_u32(), face: slot })
+    }
+    if !mono { fonts.add(MONO, "monospace") }
+    r.set_fonts(move fonts)
+    s.app.view.busy = true
+    s.link.op("restore")
+    s.system_dark = s.link.ask("nativeApp", "darkSystem").yes()
+    // An account that is signed in already goes straight to its own window.
+    // Opening the other one first would set up the graphics twice.
+    take(mut s)
+    // The first window waits a moment for the stored session. With "minimized on launch" the inbox stays in the tray.
+    s.set("waiting", "1")
+    s.wait_till = s.now + 1500
+    if s.pref().b("minimized") && s.link.ask("nativeApp", "hasTray").yes() { s.set("hide", "1") }
+    let live = true
+    while live {
+        s.frame += 1
+        if (s.app.view.page == "inbox") != s.big { swap_front(mut s, mut p) }
+        p.wants.clear()
+        p.ids.clear()
+        p.seen.clear()
+        p.swaps.clear()
+        p.slides.clear()
+        p.hint_seen = false
+        p.moving = false
+        p.later = false
+        p.hot = ""
+        p.order.clear()
+        p.marks.clear()
+        p.once = ""
+        p.album_end = false
+        p.cursor = .Default
+        p.hands = s.pref().b("handCursor")
+        let pr = s.pref()
+        let theme = pr.s("theme")
+        p.look = look(theme == "Dark" || theme != "Light" && s.system_dark, pr.s("accent"), pr.s("themeColor"))
+        live = r.next(mut s,
+            { s, mut sh => shell(s, mut sh) },
+            { id, s, mut v => draw(id, s, mut v, mut p) },
+            { mut s, move m, mut cmds => update(mut s, move m, mut cmds) })
+        after(mut s, mut r, mut p)
+        // Left alone for longer, the graphics driver's code can go too.
+        if s.now - s.active > 45000 && s.leaned <= s.active { s.leaned = s.now; lean.rest() }
+    }
+    0
+}
+/// Turns to the other main window and forgets what the old one held.
+priv fn swap_front(mut s: State, mut p: Pen) {
+    s.big = !s.big
+    s.zoomed = 100
+    if s.on("hide") { s.set("hide", ""); s.shown = false }
+    // The sign-in window and the entire inbox use different renderer instances.
+    s.pics.clear(); s.trim_pics = false
+    s.ids.clear(); s.id_wins.clear(); s.order.clear(); s.wins.clear()
+    let scripts = std.mem.replace(mut p.scripts, [])
+    p = Pen { look: p.look, scripts }
+}
+/// The caret stops blinking when nothing was typed or moved for a while, so an open window costs nothing.
+priv fn resting(s: State) -> bool { s.now - s.active > 10000 }
+/// Windows, timers and the engine's socket.
+priv fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let theme: ui.tokens.Theme = if s.pref().s("theme") == "Dark" { .Dark } else { .Light }
+    let kept = s.pref().get("windowSize").items()
+    let size = if !s.big {
+        ui.app.Size.new(330.0, 620.0)
+    } else if kept.len() == 2 {
+        ui.app.Size.new(kept[0].number().to_f32(), kept[1].number().to_f32())
+    } else {
+        ui.app.Size.new(1200.0, 800.0)
+    }
+    let (least_w, least_h) = least_size(s.zoomed)
+    let low = if s.big { ui.app.Size.new(least_w, least_h) } else { ui.app.Size.new(330.0, 550.0) }
+    sh.window_with(front(s), "Bleeper",
+        ui.app.WindowSpec { kind: .Standard { initial_size: size, min: .Some(low), close: .Ask, visible: s.shown && !s.on("waiting") }, theme, capacity: 512 })
+    sh.on_close(.Close)
+    sh.on_change() { i => .Shape { win: "", w: i.w, h: i.h, scale: i.scale, focused: i.focused } }
+    if s.big {
+        if s.on("prefs") { side_window(s, mut sh, .Prefs, "Settings", 960.0, 740.0, 660.0, 480.0, theme) }
+        if s.on("pair") {
+            side_window(s, mut sh, .Pair, if s.on("pair:account") { "Sign In Again" } else { "Add an Account" }, 400.0,
+                if s.on("pair:account") { 616.0 } else { 505.0 }, 370.0, 410.0, theme)
+        }
+        if s.on("help") { side_window(s, mut sh, .Help, if s.on("help:report") { "Report a Problem" } else { "Help" }, 408.0, 680.0, 360.0, 450.0, theme) }
+        if s.on("merge") { side_window(s, mut sh, .Merge, merge_title(s), 340.0, 570.0, 320.0, 400.0, theme) }
+        if s.on("newBook") { side_window(s, mut sh, .Book, "New Notebook", 341.0, 304.0, 341.0, 304.0, theme) }
+        if s.on("album") { side_window(s, mut sh, .Album, "Media", 1000.0, 720.0, 520.0, 400.0, theme) }
+        if s.on("pip") { let (w, h) = pip_size(s.json("pip")); side_window(s, mut sh, .Pip, PIP_TITLE, w, h, 200.0, 112.0, theme) }
+        for o in s.outs {
+            side_window(s, mut sh, .Room { n: o.n },
+                if !o.space.is_empty() { o.name.clone() } else { "${if o.root.is_empty() { "" } else { "Thread · " }}${or(s.prop("${o.feed}.room").s("title"), "Chat")} – Bleeper" }, if o.space.is_empty() { 630.0 } else { 330.0 }, 720.0, if o.space.is_empty() { 410.0 } else { 260.0 }, 345.0, theme)
+        }
+    }
+    sh.fd(s.link.fd, .Wake)
+    if s.on("waiting") { sh.every("waiting", std.time.millis(100), .Tick) }
+    if s.shape(s.here).focused && !s.focus.is_empty() && !resting(s) { sh.every("caret", std.time.millis(530), .Tick) }
+    if !s.press.id.is_empty() && !s.press.moved { sh.every("press", std.time.millis(100), .Tick) }
+    if s.later { sh.every("later", std.time.millis(270), .Tick) }
+    if s.moving { sh.every("moving", std.time.millis(50), .Tick) }
+    if game_running(s) || partying(s) { sh.every("play", std.time.millis(8), .Tick) }
+    if s.hinting { sh.every("hint", std.time.millis(160), .Tick) }
+    if window_wait(s) || prefs_wait(s) { sh.every("notes", std.time.millis(400), .Tick) }
+    if talk_busy(s) { sh.every("work", std.time.millis(120), .Tick) }
+    if s.toast_until > 0 { sh.every("toast", std.time.millis(300), .Tick) }
+    // Once more after the last input, to hand back memory. Then nothing runs.
+    if !s.slim { sh.every("slim", std.time.millis(10500), .Tick) } else if s.leaned <= s.active { sh.every("lean", std.time.millis(35000), .Tick) }
+}
+priv fn side_window(s: State, mut sh: ui.app.Shell<Win, Msg>, id: Win, title: str, w: f32, h: f32, least_w: f32, least_h: f32, theme: ui.tokens.Theme) {
+    // The desktop files a window under the title it opens with.
+    sh.window_with(id, if s.wins.contains(win_key(id)) { title } else { "Bleeper" },
+        ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(w, h), min: .Some(ui.app.Size.new(least_w, least_h)), close: .Ask }, theme,
+            capacity: 512 })
+    let win = win_key(id)
+    sh.on_close(.Shut { win: win.clone() })
+    sh.on_change() { i => .Shape { win: win.clone(), w: i.w, h: i.h, scale: i.scale, focused: i.focused } }
+}
+priv fn draw(id: Win, s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    p.win = win_key(id)
+    p.probing = v.is_probe
+    if s.scale != p.scale { p.scale = s.scale; p.blocks.clear(); p.young = 8 }
+    let size = s.shape(p.win)
+    p.w = size.w
+    p.h = size.h
+    glide(s, mut v, mut p, "pane:${p.win}")
+    let from = p.ids.len()
+    match id {
+        .Prefs => prefs_window(s, mut v, mut p)
+        .Pair => pair_window(s, mut v, mut p)
+        .Help => help_window(s, mut v, mut p)
+        .Merge => merge_window(s, mut v, mut p)
+        .Book => book_window(s, mut v, mut p)
+        .Album => album_window(s, mut v, mut p)
+        .Pip => pip_window(s, mut v, mut p)
+        .Room { n } => room_window(s, mut v, mut p, n)
+        .Main => home(s, mut v, mut p)
+        .Door => sign_in(s, mut v, mut p)
+    }
+    party(s, mut v, p)
+    // Shortcut and pointer probes skip unrelated subtrees. Publishing their
+    // partial ids would make a still-visible editor appear to have vanished.
+    if v.is_probe { p.ids.truncate(from) } else { p.marks.push((id, from, p.ids.len())) }
+}
+/// Everything a frame asked for, and what only the window can do.
+priv fn after(mut s: State, mut r: ui.app.Runner<Win, Msg>, mut p: Pen) needs { Wire, std.sys.Host, ui.WindowHost } {
+    p.turn()
+    let again = p.unsettled
+    let main = front(s)
+    p.unsettled = false
+    if !p.hint_seen { p.hint = ui.NO_KEY }
+    s.hinting = p.hint_seen
+    s.moving = p.moving
+    // A chat is made ready while the pointer is on its way to a click.
+    if p.hot != s.hot { for mark in p.marks { if mark.0 == main { s.hot = p.hot.clone(); s.link.tell("chat", "near", q(s.hot)); break } } }
+    s.later = p.later
+    if p.order.len() > 0 { s.order = p.order.clone() }
+    // Parts a redrawn window no longer shows are gone.
+    for mark in p.marks {
+        let gone: Vec<str> = [k.clone() for k in s.ids.keys_view() if s.id_wins.lookup(k) == .Some(mark.0)]
+        for k in gone { let _ = s.ids.remove(k) }
+    }
+    for e in p.ids { s.ids.insert(e.0.clone(), e.1) }
+    if s.press.moved && s.var("dropPin") != p.drop { s.set("dropPin", p.drop); again = true }
+    limited_sync(mut s, p.once)
+    if p.album_end && s.album.more && s.album.items.len() > 0 { s.album.more = false; s.set("album:n", "${album_most(s) + ALBUM_PAGE}"); again = true }
+    board_sync(mut s, p.board)
+    film_frame(mut s, mut r)
+    for e in p.picked { s.set("text:${e.0}", e.1) }
+    p.picked.clear()
+    // Kept while the window stands still: only a drawn list replaces the old one.
+    if !p.hits_for.is_empty() || !s.on("palette") {
+        s.hits = std.mem.replace(mut p.hits, [])
+        s.hits_for = std.mem.replace(mut p.hits_for, "")
+    }
+    // Return was pressed before the results were in.
+    if s.on("find:go") && s.hits_for == find_for(s) {
+        s.set("find:go", "")
+        again = true
+        let _ = r.send(mut s, main, act("findGo")) { mut s, move m, mut cmds => update(mut s, move m, mut cmds) }
+    }
+    if s.on("picker") {
+        if s.grid_key != p.grid_key {
+            s.grid = p.grid.clone()
+            s.grid_key = p.grid_key.clone()
+            if s.on("pop:group") && s.edit("pop:query").is_empty() { let to = s.var("pop:group"); group_top(mut s, to); again = true }
+        }
+    } else if !p.grid.is_empty() {
+        p.grid.clear()
+        p.grid_key = ""
+        s.grid.clear()
+        s.grid_key = ""
+    }
+    for w in p.wants { if serve(mut s, w) { again = true } }
+    // Lists that glide moved on while they were drawn.
+    let slides = std.mem.replace(mut p.slides, [])
+    if glide_on(mut s, mut r, slides) { again = true }
+    let frame = s.frame
+    for key in p.seen { let _ = s.pics.modify(key) { mut pic => pic.used = frame } }
+    if swap_frames(mut s, mut r, std.mem.replace(mut p.swaps, [])) { again = true }
+    // Let each batch appear once before deciding which pictures are off screen.
+    if s.trim_pics && !p.marks.is_empty() {
+        s.trim_pics = false
+        for mark in p.marks { if evict(mut s, mut r, mark.0) { s.trim_pics = true } }
+    }
+    let done = std.mem.replace(mut s.uploads, [])
+    if !done.is_empty() {
+        // Bound both the number of transfers and the bytes read per turn.
+        let budget: u64 = if slides.is_empty() { 12 } else { 4 }
+        let bytes: u64 = 0
+        let at: u64 = 0
+        while at < done.len() && at < budget && bytes < 8 * 1024 * 1024 {
+            bytes += upload(mut s, mut r, done[at])
+            at += 1
+        }
+        for i in at..done.len() { s.uploads.push(done[i].clone()) }
+        s.trim_pics = true
+        again = true
+    }
+    // Row heights and the places of named parts, now that layout has settled them.
+    let heights = std.mem.replace(mut p.tall, [])
+    for (list, i, id, h) in heights { let _ = s.lists.modify(list) { mut roll => if roll.measured(i, id, h) { again = true } } }
+    if take_places(mut s, mut r, mut p) { again = true }
+    // Pictures belong to the window that drew them.
+    let closing = std.mem.replace(mut s.closing, [])
+    for win in closing {
+        let gone: Vec<str> = [k.clone() for k in s.pics.keys_view() if k.starts_with("$win\u{1}")]
+        for k in gone { let _ = s.pics.remove(k) }
+        s.wins.remove(win)
+        p.known = [k.clone() for k in p.known if k != win]
+    }
+    let redrawn = false
+    for mark in p.marks { if mark.0 == win_at(s, s.here) { redrawn = true } }
+    if redrawn && p.cursor != s.cursor {
+        s.cursor = p.cursor
+        let shape = p.cursor
+        let _ = r.with_window(win_at(s, s.here)) { mut w => let _ = w.set_cursor(shape) }
+    }
+    let zoomed = if s.big { zoom_of(s) } else { 100 }
+    if zoomed != s.zoomed {
+        let was = s.zoomed
+        s.zoomed = zoomed
+        // Text is estimated again until the new size is measured, as in a new window.
+        p.blocks.clear()
+        p.young = 8
+        zoom_window(mut r, main, was, zoomed)
+        again = true
+    }
+    let here = win_at(s, s.here)
+    let jobs = std.mem.replace(mut s.jobs, [])
+    for j in jobs {
+        match j {
+            .Copy { text } => {
+                let ok = false
+                r.with_window(here) { mut w => ok = w.clipboard_write(text) }
+                if ok { s.copied = text.clone() } else { s.set("key:copied", ""); toast(mut s, "Couldn’t copy to the clipboard.", true); again = true }
+            }
+            .Cut { id, text, rev, from, to } => {
+                let ok = false
+                r.with_window(here) { mut w => ok = w.clipboard_write(text) }
+                if ok {
+                    s.copied = text.clone()
+                    let e = s.edit_now(id)
+                    if e.rev == rev && e.from() == from && e.to() == to && e.selected() == text { edit_field(mut s, id, .Cut { from, to }) }
+                } else { toast(mut s, "Couldn’t copy to the clipboard.", true) }
+                again = true
+            }
+            .Paste { id } => {
+                let got = ""
+                r.with_window(here) { mut w => if w.clipboard_read() is .Some(t) { got = t } }
+                pasted(mut s, id, got)
+                again = true
+            }
+            _ => {}
+        }
+    }
+    if place_focus(mut s, mut r, p.layers.lookup(s.here) ?? "", redrawn, main) { again = true }
+    // What the engine said while a reply was awaited.
+    if !s.link.waiting.is_empty() { again = true; let _ = r.send(mut s, main, .Wake) { mut s, move m, mut cmds => update(mut s, move m, mut cmds) } }
+    if again { r.invalidate_all() }
+    // A turn sleeps before it returns. After a change the next one must not:
+    // what it draws is measured here.
+    if again || s.touched { r.wake_now() }
+    s.touched = false
+}
+/// Asks for something a frame needed and did not have. True when it is here already.
+priv fn serve(mut s: State, w: Want) -> bool needs { Wire } {
+    match w {
+        .Ask { key, name, args } => {
+            if s.answers.get_view(key) is .Some(a) { if a.tide == s.tide || name.starts_with("=") { return false } }
+            let (target, method) = match spot(name, ".") {
+                .Some(i) => (name[0..i].clone(), name[i + 1..name.len()].clone())
+                .None => ("chat", if name.starts_with("=") { name[1..name.len()].clone() } else { name.clone() })
+            }
+            // A newer answer replaces the old one when it comes.
+            if s.answers.remove(key) is .Some(a) {
+                a.tide = s.tide
+                a.at = s.now
+                s.answers.insert(key.clone(), move a)
+                query(mut s, w.clone(), target, method, args)
+                return false
+            }
+            if s.answers.len() > 80 { s.answers.clear() }
+            if name.starts_with("~") {
+                // One at a time: what was typed meanwhile is asked for with the frame its answer brings.
+                if s.asked.values_view().any({ w => w is .Ask { name: old, .. } && old == name }) { return false }
+                s.answers.insert(key.clone(), Answer { tide: s.tide, at: s.now, wait: true })
+                query(mut s, w.clone(), "chat", name[(if name.starts_with("~=") { 2u64 } else { 1u64 })..name.len()].clone(), args)
+                return false
+            }
+            let value = s.link.ask(target, method, args)
+            s.answers.insert(key.clone(), Answer { value: ready(value.raw.clone()), tide: s.tide, at: s.now })
+            return true
+        }
+        .File { url } => ask_file(mut s, w, url, "avatar", q(url))
+        .Media { room, id, key, thumb } => ask_file(mut s, w, "m:$key", "download", "${q(room)},${q(id)},$thumb")
+        .Preview { url } => ask_file(mut s, w, "m:$url", "gifPreview", q(url))
+        .Card { room, id, key } => ask_file(mut s, w, "m:$key", "previewImage", "${q(room)},${q(id)}")
+        .Rich { key, text, html, shown } => {
+            if s.rich.contains(key) { return false }
+            if s.rich.len() > 600 { s.rich.clear() }
+            let done = s.link.chat("format", "${q(text)},${q(html)},[$shown]").text()
+            s.rich.insert(key.clone(), ready(s.link.ask("text", "rich", q(done)).raw.clone()))
+            return true
+        }
+        .Kept { key, raw } => { if s.rich.len() > 600 { s.rich.clear() }; s.rich.insert(key.clone(), ready(raw.clone())) }
+        .Picture { key, request } => {
+            if s.pics.contains(key) { return false }
+            s.serial += 1
+            let ticket = "${s.serial} $key"
+            s.pics.insert(key.clone(), Pic { pending: s.serial, used: s.frame })
+            s.link.write("{\"picture\":${q(ticket)},$request}")
+        }
+    }
+    false
+}
+/// Asks for a file once. `key` is what it is kept under.
+priv fn ask_file(mut s: State, w: Want, key: str, method: str, args: str) needs { Wire } {
+    if s.files.contains(key) { return }
+    s.files.insert(key.clone(), "")
+    query(mut s, w.clone(), "chat", method, args)
+}
+/// Moves on what glides by itself. True when something came to rest.
+priv fn glide_on(mut s: State, mut r: ui.app.Runner<Win, Msg>, slides: Vec<(str, f32, bool)>) -> bool needs { Wire, ui.WindowHost } {
+    let again = false
+    for (id, at, rest) in slides {
+        let .Some(g) = s.glides.remove(id) else { continue }
+        let by = at - g.done
+        if id.starts_with("pane:") {
+            let steps = std.f32.round((at - g.done) * 16.0).to_i32()
+            g.done = if rest { at } else { g.done + steps.to_f32() / 16.0 }
+            s.glides.insert(id.clone(), g)
+            if steps != 0 {
+                let _ = r.with_window(win_at(s, id[5..id.len()].clone())) { mut w => let _ = w.post_event(ui.engine.EV_SCROLL, PRECISE, 0, 0 - steps) }
+            }
+            continue
+        }
+        if rest && std.f32.abs(at) > 30000.0 { still(mut s) } else { g.done = at; s.glides.insert(id.clone(), g) }
+        slide(mut s, id, by)
+        if rest { again = true }
+    }
+    again
+}
+/// Puts the current frame of each visible animated picture into its one GPU texture.
+priv fn swap_frames(mut s: State, mut r: ui.app.Runner<Win, Msg>, move swaps: Vec<(str, u64)>) -> bool needs { ui.WindowHost } {
+    let again = false
+    for (key, ix) in swaps {
+        if s.pics.remove(key) is .Some(pic) {
+            let one = pic.pw * pic.ph * 4
+            if !pic.id.is_none() && one > 0 && ix != pic.shown_ix && ix < pic.frame_count && (ix + 1) * one <= pic.frames.len() {
+                let id = pic.id
+                r.with_window(pic_win(s, key)) { mut win => id = win.replace_image(id, pic.frames.view_of()[ix * one..(ix + 1) * one], pic.pw, pic.ph) }
+                if id.is_none() {
+                    // Keep the last good texture if the renderer rejected a new frame.
+                    pic.frames = []
+                    pic.frame_count = 1
+                } else { pic.id = id; pic.shown_ix = ix }
+                again = true
+            }
+            s.pics.insert(key.clone(), move pic)
+        }
+    }
+    again
+}
+/// Notes where the named parts of the redrawn windows ended up. True when one moved.
+priv fn take_places(mut s: State, mut r: ui.app.Runner<Win, Msg>, mut p: Pen) -> bool {
+    let again = false
+    for mark in p.marks {
+        let .Some(slot) = r.find_slot(mark.0) else { continue }
+        if move r.take_slot(slot) is .Some(lw) {
+            for i in mark.1..mark.2 {
+                let e = p.ids[i].clone()
+                s.id_wins.insert(e.0.clone(), mark.0)
+                let named = e.0.starts_with("box:")
+                let tall = e.0.starts_with("tall:")
+                if !named && !tall && !e.0.starts_with("view:") { continue }
+                let found = lw.session.scene.rect_of(e.1)
+                if found is .Some(rect) {
+                    if tall {
+                        let name = e.0[5..e.0.len()].clone()
+                        if p.tops.lookup(name) != .Some(rect.h) { p.tops.insert(name, rect.h); again = true }
+                        continue
+                    }
+                    if named {
+                        let name = e.0[4..e.0.len()].clone()
+                        let old = s.rects.lookup(name)
+                        s.rects.insert(name, rect)
+                        if old is .Some(o) { if o.h != rect.h || o.y != rect.y { again = true } } else { again = true }
+                        continue
+                    }
+                    let list = e.0[5..e.0.len()].clone()
+                    let _ = s.lists.modify(list) { mut roll =>
+                        if roll.view != rect.h { roll.viewport(rect.h); again = true }
+                    }
+                }
+            }
+            r.restore_slot(slot, move lw)
+        }
+    }
+    again
+}
+/// Shortcuts need a focused part: the window itself, when no field has it.
+/// Keys behind an overlay go nowhere, so each new layer takes them over and
+/// gives them back to the field that had them.
+priv fn place_focus(mut s: State, mut r: ui.app.Runner<Win, Msg>, top: str, redrawn: bool, main: Win) -> bool needs { Wire, std.sys.Host, ui.WindowHost } {
+    let again = false
+    let here = win_at(s, s.here)
+    // Use the last published controls even on a turn that only handled input.
+    if redrawn && !s.focus.is_empty() && !s.ids.contains(s.focus) && s.id_wins.lookup(s.focus) == .Some(here) { s.focus = ""; s.set("rooted", "") }
+    let seat = "${s.here}/$top"
+    // With a chat open, its message field is where keys belong.
+    let field = field_of(active_talk(s))
+    let rest = if (top.is_empty() || top.starts_with("window:") || top == "home") && s.ids.contains(field) && s.id_wins.lookup(field) == .Some(here)
+            && s.menus.is_empty() {
+        field.clone()
+    } else {
+        "root:${s.here}"
+    }
+    if !s.ids.contains(rest) || s.id_wins.lookup(rest) != .Some(here) { rest = "" }
+    // A part that never appears cannot have the keys.
+    if s.want_focus.is_empty() || s.ids.contains(s.want_focus) {
+        s.want_miss = 0
+    } else {
+        s.want_miss += 1
+        again = true
+        if s.want_miss > (if s.want_focus.starts_with("composer:") && s.app.view.selected.is_empty() { 0 } else { 3 }) {
+            s.want_focus = rest.clone()
+            s.want_miss = 0
+        }
+    }
+    if seat != s.seat {
+        // A field keeps its name here while another window has the keys, so only its own window gets it back.
+        if !s.seat.is_empty() && !s.focus.is_empty() && s.id_wins.lookup(s.focus) == .Some(win_at(s, s.at_win)) {
+            s.back.insert(s.seat.clone(), s.focus.clone())
+        }
+        s.seat = seat.clone()
+        let moved = s.at_win != s.here
+        s.at_win = s.here.clone()
+        if s.want_focus.is_empty() && !(moved && !s.focus.is_empty() && s.id_wins.lookup(s.focus) == .Some(win_at(s, s.here))) {
+            let old = s.back.remove(seat) ?? ""
+            s.want_focus = if !old.is_empty() && s.ids.contains(old) && s.id_wins.lookup(old) == .Some(here) { old } else { rest }
+        }
+    } else if s.focus.is_empty() && s.want_focus.is_empty() && (rest == field || s.var("rooted") != top) && s.ids.contains(rest) {
+        // The part that just got the keys may not have said so yet.
+        if s.now - s.focus_at > 200 { s.want_focus = rest.clone() } else { s.later = true }
+    }
+    if !s.want_focus.is_empty() && s.ids.contains(s.want_focus) {
+        again = true
+        s.focusing = true
+        let at = s.id_wins.lookup(s.want_focus) ?? main
+        let ok = r.send(mut s, at, .Tick) { mut s, move m, mut cmds => update(mut s, move m, mut cmds) }
+        if !ok { s.want_focus = ""; s.focusing = false; return false }
+    }
+    again
+}
+/// The smallest window at a zoom, in the points of that zoom.
+priv fn least_size(zoom: i64) -> (f32, f32) { let k = 100.0 / max(100.0, zoom.to_f32()); (max(470.0, 620.0 * k), max(330.0, 460.0 * k)) }
+/// Zoom changes what a window holds. The window itself keeps its size.
+priv fn zoom_window(mut r: ui.app.Runner<Win, Msg>, id: Win, was: i64, now: i64) needs { ui.WindowHost } {
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    if r.find_slot(id) is .Some(slot) {
+        if move r.take_slot(slot) is .Some(lw) { w = lw.session.scene.slab.v.vw; h = lw.session.scene.slab.v.vh; r.restore_slot(slot, move lw) }
+    }
+    let (least_w, least_h) = least_size(now)
+    let k = was.to_f32() / now.to_f32()
+    let to_w = max(least_w, std.f32.round(w * k))
+    let to_h = max(least_h, std.f32.round(h * k))
+    let _ = r.with_window(id) { mut win =>
+        win.set_min_size(least_w, least_h)
+        win.set_ui_scale(now.to_u64() * 10)
+        if w > 0.0 && h > 0.0 {
+            win.set_logical_size(to_w.to_u32(), to_h.to_u32())
+            // The toolkit reports only sizes it did not set itself.
+            let _ = win.post_event(ui.engine.EV_RESIZE, 0, to_w.to_i32() * 16, to_h.to_i32() * 16)
+        }
+    }
+}
+/// A worker can finish after a window closed, or after the same picture was requested again.
+priv fn take_picture(mut s: State, ticket: str) -> Option<str> {
+    let (tag, key) = split_two(ticket)
+    let .Some(pic) = s.pics.get_view(key) else { return .None }
+    if pic.pending == 0 || "${pic.pending}" != tag { return .None }
+    // Every failure below must leave a retryable entry instead of a permanent spinner.
+    s.pics.modify(key) { mut entry => entry.pending = 0; entry.bad = true }
+    .Some(key)
+}
+priv fn upload(mut s: State, mut r: ui.app.Runner<Win, Msg>, u: J) -> u64 needs { std.sys.Host, ui.WindowHost } {
+    let path = u.s("path")
+    defer { if !path.is_empty() { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } } }
+    let .Some(key) = take_picture(mut s, u.s("k")) else { return 0 }
+    if path.is_empty() || u.i("w") <= 0 || u.i("w") > 4096 || u.i("h") <= 0 || u.i("h") > 4096 { return 0 }
+    let w = u.i("w").to_u64()
+    let h = u.i("h").to_u64()
+    let one = w * h * 4
+    // The decoder permits one large still, or at most 80 frames totalling 24 MiB.
+    let limit = max(one, min(80 * one, 24 * 1024 * 1024))
+    let data: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, limit)
+    let .Some(raw) = move data else { return 0 }
+    let bytes = std.bytes.Bytes.into_vec(move raw)
+    let size = bytes.len()
+    let count = size / one
+    if count == 0 || count > 80 || size % one != 0 { return size }
+    let pic = Pic { w: w.to_f32(), h: h.to_f32(), pw: w, ph: h, frame_count: count, used: s.frame }
+    r.with_window(pic_win(s, key)) { mut win =>
+        pic.id = win.upload_image(bytes.view_of()[0..one], w, h)
+    }
+    if pic.id.is_none() { return size }
+    if count > 1 {
+        let delays = u.list("delays")
+        for i in 0..count {
+            let d = if i < delays.len() { max(20, std.f64.round(delays[i].number()).to_i64()) } else { 100 }
+            pic.delays.push(d)
+            pic.total += d
+        }
+        pic.frames = move bytes
+    }
+    s.pics.insert(key, move pic)
+    size
+}
+/// Puts the newest video frame on its texture, or frees the texture.
+priv fn film_frame(mut s: State, mut r: ui.app.Runner<Win, Msg>) needs { Wire, std.sys.Host, ui.WindowHost } {
+    if !s.film.old.is_none() {
+        let (id, at) = (s.film.old, s.film.old_win.clone())
+        s.film.old = ui.ImageId.none()
+        let _ = r.with_window(win_at(s, at)) { mut win => win.release_image(id) }
+    }
+    if s.on("pip:rise") && s.film.win == "pip" && !s.film.id.is_none() { s.set("pip:rise", ""); s.link.tell("nativeApp", "keepAbove", q(PIP_TITLE)) }
+    let f = s.film.clone()
+    if s.on("filmStop") { s.set("filmStop", ""); s.link.tell("media", "stop", q(FILM)) }
+    if f.stop {
+        s.film = Film {}
+        if !f.id.is_none() { let _ = r.with_window(win_at(s, f.win)) { mut win => win.release_image(f.id) } }
+        return
+    }
+    if f.path.is_empty() { return }
+    s.film.path = ""
+    let data = try std.sys.Fs.read(f.path)
+    let .Ok(bytes) = data else { return }
+    if bytes.len() != f.w * f.h * 4 || bytes.is_empty() { return }
+    let id = f.id
+    r.with_window(win_at(s, f.win)) { mut win => id = win.replace_image(id, bytes.view_of(), f.w, f.h) }
+    if !id.is_none() { s.film.id = id }
+    r.invalidate_all()
+}
+priv fn pic_win(s: State, key: str) -> Win { match spot(key, "\u{1}") { .Some(i) => win_at(s, key[0..i].clone()), .None => front(s) } }
+/// An animation occupies one renderer slot but can hold many decoded frames in RAM.
+/// Keep visible pictures even when they alone exceed the budget, then trim on the next draw.
+priv fn picture_victims(s: State, win: Win, limit: u64, slots: u64) -> (Vec<str>, bool) {
+    let bytes: u64 = 0
+    let held: u64 = 0
+    let cold: Vec<(u64, u64, str)> = []
+    let victims: Vec<str> = []
+    let prefix = picture_key(win_key(win), "")
+    let limited = "${prefix}lim|"
+    let current = "$limited${s.var("lim:token")}|"
+    for key in s.pics.keys_view() {
+        if key.starts_with(limited) && (!s.on("limited") || !key.starts_with(current)) { victims.push(key.clone()); continue }
+        if !key.starts_with(prefix) { continue }
+        let .Some(pic) = s.pics.get_view(key) else { continue }
+        if pic.pending != 0 { continue }
+        let size = pic.pw * pic.ph * 4 + pic.frames.len()
+        held += 1
+        bytes += size
+        if pic.used < s.frame { cold.push((pic.used, size, key.clone())) }
+    }
+    if held <= slots && bytes <= limit { return (victims, false) }
+    cold.sort_by() { a, b => a.0.cmp(b.0) }
+    for (_, size, key) in cold {
+        if held <= slots && bytes <= limit { break }
+        victims.push(key.clone())
+        bytes -= size
+        held -= 1
+    }
+    (victims, held > slots || bytes > limit)
+}
+priv fn evict(mut s: State, mut r: ui.app.Runner<Win, Msg>, win: Win) -> bool needs { ui.WindowHost } {
+    let (gone, over) = picture_victims(s, win, 96 * 1024 * 1024, 210)
+    for key in gone {
+        if move s.pics.remove(key) is .Some(pic) {
+            let id = pic.id
+            if !id.is_none() { let _ = r.with_window(win) { mut w => w.release_image(id) } }
+        }
+    }
+    over
+}
+
+pub fn main() -> u8 { provide { Wire, lean.Mem, std.sys.Host, ui.WindowHost } { run() } }

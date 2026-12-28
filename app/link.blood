@@ -1,0 +1,140 @@
+namespace bleeper
+
+extern service Wire {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+    fn recv(fd: i32, mut into: [u8], flags: i32) -> i64 = "recv"
+    fn send(fd: i32, data: [u8], flags: i32) -> i64 = "send"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(@ptr mut fds: [u32], count: u64, timeout: i32) -> i32 = "poll"
+    fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
+    fn malloc_trim(keep: u64) -> i32 = "malloc_trim"
+}
+priv const DONTWAIT: i32 = 64
+priv const NOSIGNAL: i32 = 16384
+
+/// Whether a path starts at a root; on Windows, at a drive or a share.
+pub fn rooted(path: str) -> bool {
+    if std.os.target() is .Windows { return path.starts_with("//") || path.len() > 2 && path.byte(1) == ':' && path.byte(2) == '/' }
+    path.starts_with("/")
+}
+/// The connection to the engine process, which owns accounts, history and
+/// everything the operating system offers. One JSON object per line.
+pub struct Link {
+    fd: i32 = -1
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    waiting: Vec<str> = []
+    serial: i64 = 0
+    closed: bool = false
+}
+
+priv fn link_open(path: str) -> i32 needs { Wire } {
+    let fd = Wire.socket(1, 1 + 524288, 0)
+    if fd < 0 { return -1 }
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(1)
+    address.push_str(path)
+    while address.len() < 110 { address.push_byte(0) }
+    if Wire.connect(fd, address.view_of()) != 0 {
+        Wire.close(fd)
+        return -1
+    }
+    fd
+}
+
+/// Has freed memory go back to the system. The runtime tells the allocator to
+/// hold on to it with its first big buffer, so this has to come after one.
+priv fn lean() needs { Wire } {
+    let first = std.bytes.Bytes.zeroed(262144)
+    first.push_byte(1)
+    Wire.mallopt(-3, 1048576)
+    let _ = Wire.mallopt(-1, 2097152)
+}
+/// Where a byte first is, or the length.
+priv fn seek(s: [u8], b: u8) -> u64 { let i: u64 = 0; while i < s.len() && s[i] != b { i += 1 }; i }
+/// Reads what has arrived. With `wait`, blocks until at least one read ends.
+pub fn Link.pull(mut l: Link, wait: bool) needs { Wire } {
+    let flags = if wait { 0 } else { DONTWAIT }
+    if l.chunk.is_empty() { l.chunk = std.bytes.Bytes.zeroed(65536) }
+    loop {
+        if l.closed { return }
+        let n = Wire.recv(l.fd, mut l.chunk.slice_mut(0, 65536), flags)
+        if n == 0 { l.closed = true; return }
+        if n < 0 { return }
+        let end = n.to_u64()
+        let from: u64 = 0
+        while from < end {
+            let some = l.chunk.view_of()[from..end]
+            let stop = seek(some, '\n')
+            l.partial.push_bytes(some[0..stop])
+            if stop == some.len() { break }
+            let line = try std.text.from_utf8_slice(l.partial.view_of())
+            if move line is .Ok(t) { l.waiting.push(move t) }
+            // The first lines hold every chat; later ones are short.
+            if l.partial.len() > 262144 { l.partial = std.bytes.Bytes.new() } else { l.partial.clear() }
+            from += stop + 1
+        }
+        flags = DONTWAIT
+    }
+}
+/// Waits for the rows of a table that is on its way, for `ms` at most. Other
+/// lines stay queued in order.
+pub fn Link.soon(mut l: Link, table: str, ms: i64) needs { Wire, std.sys.Clock } {
+    let mark = "{\"k\":${q(table)},"
+    let until = std.sys.Clock.wall().ns / 1000 + ms * 1000
+    let from: u64 = 0
+    loop {
+        while from < l.waiting.len() { if l.waiting[from].starts_with(mark) { return }; from += 1 }
+        let left = (until - std.sys.Clock.wall().ns / 1000 + 999) / 1000
+        if l.closed || left <= 0 || left > ms { return }
+        let fds: Vec<u32> = [l.fd.to_u32(), 1]
+        if Wire.poll(mut fds.slice_mut(0, 2), 1, left.to_i32()) <= 0 { return }
+        l.pull(false)
+    }
+}
+pub fn Link.write(mut l: Link, line: str) needs { Wire } {
+    if l.closed { return }
+    let data = std.bytes.of_str(line)
+    data.push('\n')
+    let at: u64 = 0
+    while at < data.len() {
+        let n = Wire.send(l.fd, data.view_of()[at..data.len()], NOSIGNAL)
+        if n <= 0 { l.closed = true; return }
+        at += n.to_u64()
+    }
+}
+/// Runs an engine method without waiting for it.
+pub fn Link.tell(mut l: Link, target: str, method: str, args: str = "") needs { Wire } {
+    l.write("{\"o\":${q(target)},\"m\":${q(method)},\"a\":[$args]}")
+}
+pub fn Link.op(mut l: Link, op: str, a: str = "", b: str = "") needs { Wire } {
+    l.write("{\"op\":${q(op)},\"a\":${q(a)},\"b\":${q(b)}}")
+}
+/// Asks without waiting. The answer arrives as a line with the returned number.
+pub fn Link.query(mut l: Link, target: str, method: str, args: str = "") -> i64 needs { Wire } {
+    l.serial += 1
+    l.write("{\"n\":${l.serial},\"o\":${q(target)},\"m\":${q(method)},\"a\":[$args]}")
+    l.serial
+}
+/// Runs an engine method and returns its result. Anything else that arrives
+/// first stays queued in order.
+pub fn Link.ask(mut l: Link, target: str, method: str, args: str = "") -> J needs { Wire } {
+    l.serial += 1
+    let mark = "\"n\":${l.serial},\"t\":\"return\""
+    l.write("{\"n\":${l.serial},\"o\":${q(target)},\"m\":${q(method)},\"a\":[$args]}")
+    let from = l.waiting.len()
+    loop {
+        while from < l.waiting.len() {
+            if l.waiting[from].contains(mark) && l.waiting[from].starts_with("{\"n\"") {
+                let j = json(l.waiting[from])
+                let _ = l.waiting.remove(from) ?? ""
+                return j.get("v")
+            }
+            from += 1
+        }
+        if l.closed { return J {} }
+        l.pull(true)
+    }
+}
+pub fn Link.chat(mut l: Link, method: str, args: str = "") -> J needs { Wire } { l.ask("chat", method, args) }

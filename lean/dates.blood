@@ -1,0 +1,26 @@
+namespace lean
+
+/// Days from 1970-01-01 to a date of the Gregorian calendar.
+pub fn days_from(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+/// The other way round: year, month and day.
+pub fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = std.i64.div_floor(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+test "dates and day numbers" {
+    assert date_of(0) == (1970, 1, 1) && date_of(20812) == (2026, 12, 25) && date_of(11016) == (2000, 2, 29) && date_of(-1) == (1969, 12, 31)
+    for day in [-800000i64, -1, 0, 59, 11016, 20812, 47541] { let (y, m, d) = date_of(day); assert days_from(y, m, d) == day }
+}

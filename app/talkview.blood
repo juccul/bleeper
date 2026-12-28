@@ -1,0 +1,632 @@
+namespace bleeper
+
+// The avatar sits just over the title pill. Keep the start of history
+// and its scroll bar below both, including an optional pinned message.
+priv const FLOATING_HEAD: f32 = 79.0
+priv const CHAT_HEAD: f32 = 56.0
+priv const PIN_HEAD: f32 = 33.0
+priv fn head_height(r: J, threaded: bool) -> f32 {
+    if threaded { CHAT_HEAD } else if !r.get("pin").s("id").is_empty() { FLOATING_HEAD + PIN_HEAD } else { FLOATING_HEAD }
+}
+
+priv fn conversation(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk) {
+    let l = p.look
+    let k = t.key
+    let c = talk_of(s, k)
+    let r = room_in(s, k)
+    let threaded = !c.root.is_empty()
+    let lead = head_height(r, threaded)
+    let board = is_board(r, c, s.prop("chat.canNotebook").yes())
+    let wall = or(r.s("wallpaper"), s.pref().s("wallpaper"))
+    let until = s.num("shake")
+    let swing: f32 = if until > s.now {
+        p.moving = true
+        let left = (until - s.now).to_f32() / 1000.0
+        let decay = ui.clamp01(left / 0.55)
+        std.f32.sin(left * 38.0) * decay * 8.0
+    } else { 0.0 }
+    v.stack("talk", ui.Box { pad: ui.Insets { left: max(0.0, swing), right: max(0.0, 0.0 - swing) }, ..fixed(t.w, t.h) }) { mut v =>
+        if wall.starts_with("#") { fill(mut v, "wall", 0.0, 0.0, t.w, t.h, ui.Style { bg: .Some(parse_color(wall, l.canvas)), radius: 10.0 }) }
+        else if rooted(wall) {
+            let w = px(s, t.w - 4.0)
+            let h = px(s, t.h - 4.0)
+            place(mut v, "wall", 2.0, 2.0, t.w - 4.0, t.h - 4.0) { mut v =>
+                if picture(s, mut p, "w|${w / 40}|${h / 40}|$wall",
+                        "\"file\":${q(wall)},\"w\":$w,\"h\":$h,\"cover\":true,\"radius\":${px(s, 9.0)}") is .Some(im) {
+                    v.image("p", ui.Size { w: t.w - 4.0, h: t.h - 4.0 }, im.0)
+                }
+            }
+        }
+        v.col("c", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("lead", .Fill, .Fixed(lead))
+            p.redact = s.on("redacted")
+            if board { board_view(s, mut v, mut p, t, c, r) } else { timeline(s, mut v, mut p, t, c, r) }
+            p.redact = false
+            v.col("foot", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 8.0 } }) { mut v =>
+                p.ids.push(("box:foot:$k", v.scope_id()))
+                footer(s, mut v, mut p, t, c, r, board)
+            }
+        }
+        p.redact = s.on("redacted")
+        if threaded { thread_head(s, mut v, mut p, t, r) } else { talk_head(s, mut v, mut p, t, c, r, board) }
+        p.redact = false
+        if !board { talk_bar(s, mut v, p, t, lead) }
+        if !board { jump_button(s, mut v, mut p, t, c) }
+        if !c.choices.is_empty() && s.focus == field_of(k) { completions(s, mut v, mut p, t, c) }
+    }
+}
+priv fn timeline(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r: J) {
+    let k = t.key
+    let id = "talk:$k"
+    if s.lists.get_view(id) is .Some(roll) {
+        let shown = roll.list.shown()
+        p.roll = id.clone()
+        glide(s, mut v, mut p, id)
+        // What comes into view next is fetched ahead (static first frame so offscreen GIFs never stall scroll).
+        if !v.is_probe && s.pref().b("autoMedia") {
+            let early = if shown.first > 20 { shown.first - 20 } else { 0 }
+            for i in early..min(roll.ids.len(), shown.end + 10) {
+                if i >= shown.first && i < shown.end { continue }
+                let m = table_row(s, c.feed, roll.ids[i])
+                if among(m.s("kind"), "image sticker video") && !m.s("src").is_empty() && !m.b("redacted") {
+                    let file = media_file(s, mut p, m, true, !s.on("failed:${m.s("src")}"))
+                    // The nearest are decoded too, so they are there at once.
+                    if !file.is_empty() && i + 6 >= shown.first && i < shown.end + 4 {
+                        let apart = media_apart(m)
+                        let (w, h) = media_size(m, 340.0, apart)
+                        let _ = still_of(s, mut p, file, w, h, false, apart)
+                    }
+                }
+            }
+        }
+        let clip = v.style(ui.Style { clip_children: true })
+        let scrolling = match s.glides.get_view(id) { .Some(g) => g.done != g.goal, .None => false }
+        v.stack("viewport", ui.Box { h: .Fill, style: clip }) { mut v =>
+            let tools = message_rows(s, mut v, mut p, t, c, r, roll, shown, scrolling)
+            for (i, layout) in tools {
+                let one = roll.ids[i]
+                let y = ui.engine.points(roll.list.rows.top(i) - roll.list.offset())
+                v.stack("tools:$one", ui.Box { h: .Fill }) { mut v =>
+                    message_tools(s, mut v, mut p, t, r, table_row(s, c.feed, one), layout, y, roll.view)
+                }
+            }
+        }
+        p.roll = ""
+    } else { v.stack("rows", ui.Box { h: .Fill }) { mut _v => {} } }
+    wheel(mut v, id)
+}
+/// A probe for a reply or reaction can skip the list's closure. Measure
+/// through the same list scope so its sibling buttons keep their hit areas.
+priv fn message_rows(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r: J, roll: Roll, shown: ui.ListAt, scrolling: bool) -> Vec<(u64,
+        MessageLayout)> {
+    let k = t.key
+    let room = c.room
+    let id = p.roll
+    let rest = if shown.first == 0 { roll.total() - roll.tall("top") } else { 0.0 }
+    let layer = v.scope_id()
+    let tools: Vec<(u64, MessageLayout)> = []
+    let first_visible = roll.list.anchor.row
+    let last_visible = roll.list.rows.seek(roll.list.offset() + roll.list.view).row
+    let rows = v.open_list("rows", ui.Box { h: .Fill, style: v.style(ui.Style { snap_children: true }) }, shown)
+    defer v.end(move rows)
+    p.ids.push(("view:$id", v.scope_id()))
+    for i in shown.first..shown.end {
+        if v.is_probe && v.request_consumed { break }
+        // The virtual list may include a final empty row.
+        if i >= roll.ids.len() { v.spacer("end", .Fill, .Fixed(0.0)); continue }
+        let one = roll.ids[i].clone()
+        if one == "top" {
+            let more = feed_flag(s, c, "hasMore")
+            let least: f32 = if more { 46.0 } else { 8.0 }
+            let h = max(least, roll.view - rest)
+            v.col("top", ui.Box { h: .Fixed(h), align: .Center, justify: .Start, pad: ui.Insets { top: 8.0 } }) { mut v =>
+                if more {
+                    button(s, mut v, mut p, "more", if feed_flag(s, c, "loading") { "Loading…" } else { "Load Earlier Messages" },
+                        ButtonLook { kind: .Subtle, off: feed_flag(s, c, "loading") }, act("talkIn", "$k earlier"))
+                }
+            }
+            if !v.is_probe && roll.tall(one) != h { p.tall.push((id.clone(), i, one, h)) }
+            continue
+        }
+        let m = table_row(s, c.feed, one)
+        p.prefetching = v.is_probe || i < first_visible || i > last_visible
+        let layout = message(s, mut v, mut p, t, c, r, m, "m:$room:$one", layer.child("tools:$one"), scrolling)
+        p.prefetching = false
+        if !v.is_probe && roll.tall(one) != layout.h { p.tall.push((id.clone(), i, one, layout.h)) }
+        if layout.buttons || !layout.stamp.is_empty() { tools.push((i, layout)) }
+    }
+    tools
+}
+
+/// A chat's scroll bar.
+priv fn talk_bar(s: State, mut v: ui.View<Msg>, p: Pen, t: Talk, top: f32) {
+    let id = "talk:${t.key}"
+    let .Some(roll) = s.lists.get_view(id) else { return }
+    let most = roll.most()
+    let h = roll.view
+    if most < 1.0 || h < 60.0 { return }
+    let bar = max(28.0, h * h / (most + h))
+    let off = min(roll.offset(), most)
+    let span = most / max(1.0, h - bar)
+    place(mut v, "bar", t.w - 9.0, top + (h - bar) * off / most, 9.0, bar) { mut v =>
+        let st = v.style(ui.Style { radius: 3.0, bg: .Some(wash(p.look.dim, 0.45)), hover_bg: .Some(wash(p.look.dim, 0.8)) })
+        v.stack("b", ui.Box { pad: ui.Insets { left: 1.0, right: 2.0 }, ..fixed(9.0, bar) }) { mut v => v.rect("r", ui.Box { style: st, ..fixed(6.0, bar) }) }
+        v.on_drag() { e => match e.kind { .Start => .Some(set("grab:$id", "$off")), .Move => .Some(act("dragTalk", id, "${e.dy * span}")), _ => .None } }
+    }
+}
+/// Scrolls a list the interface keeps the position of.
+priv fn wheel(mut v: ui.View<Msg>, id: str) {
+    v.on_input() { move e => match e.kind { .Wheel { dx: _, dy, precise } => .Send(.Scroll { id: id.clone(), dy, precise }), _ => .Pass } }
+}
+priv fn jump_button(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft) {
+    let end = match s.lists.get_view("talk:${t.key}") { .Some(roll) => roll.at_end(), .None => true }
+    if end && !feed_flag(s, c, "hasNewer") { return }
+    let foot = match s.rects.lookup("foot:${t.key}") { .Some(x) => x.h, .None => 52.0 }
+    let wrap = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 10.0, transition: .Curve(M_POP) })
+    let st = v.style(ui.Style { radius: 18.0, bg: .Some(p.look.card), ..shadowed(p.look, 10.0) })
+    place_styled(mut v, "latest", t.w - 49.0, t.h - foot - 40.0, 36.0, 36.0, wrap) { mut v =>
+        v.stack("b", ui.Box { style: st, ..fixed(36.0, 36.0) }) { mut v =>
+            icon_button(s, mut v, mut p, "i", "arrow-down", IconLook { size: 36.0, round: 18.0, hint: "Jump to Latest" }, act("talkIn", "${t.key} bottom"))
+        }
+    }
+}
+priv fn thread_head(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, r: J) {
+    let l = p.look
+    let k = t.key
+    let own = k != "thread"
+    v.col("head", ui.Box { h: .Hug }) { mut v =>
+        v.row("r", ui.Box { h: .Fixed(CHAT_HEAD - 1.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 16.0, right: 10.0 } }) { mut v =>
+            say(s, mut v, mut p, "t", "Thread", 15.0, SEMIBOLD, l.ink)
+            v.space()
+            let on = r.b("following")
+            button(s, mut v, mut p, "f", if on { "Following" } else { "Follow" },
+                ButtonLook { kind: .Subtle, glyph: if on { "bell" } else { "bell-off" }, h: 27.0, pad: 7.0, icon: 14.0, size: 12.0 },
+                act("talkIn", "$k follow"))
+            menu_button(s, mut v, mut p, "o", "ellipsis", IconLook { hint: "Thread Options" }, "threadMenu", k)
+            if !own {
+                icon_button(s, mut v, mut p, "x", "external-link", IconLook { icon: 15.0, hint: "Open Thread in New Window" }, act("talkIn", "$k popThread"))
+                icon_button(s, mut v, mut p, "c", "x", IconLook { hint: "Close Thread" }, act("panel", ""))
+            }
+        }
+        rule(mut v, l, "rule")
+    }
+}
+priv fn talk_head(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r: J, board: bool) {
+    let l = p.look
+    let k = t.key
+    let pr = s.pref()
+    let main = k == "main"
+    let info = if main { act("panel", if s.on("panel") { "" } else { "details" }) } else { act("detachInfo", k) }
+    let show_list = main && s.on("hideList")
+    let notebook = r.b("notebook") && s.prop("chat.canNotebook").yes()
+    let secret = pr.b("incognitoIcon") && (r.b("incognito") || pr.b("incognito"))
+    let locked = r.s("kind") == "locked"
+    let feedback = pr.b("feedback") && !s.on("panel")
+    let available = (t.w - 40.0) / 2.0 - 14.0 - (if notebook { 31.0 } else { 0.0 }) - (if secret { 29.0 } else { 0.0 })
+    v.col("head", ui.Box { h: .Hug, align: .Center, pad: ui.Insets { top: 44.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 14.0, bg: .Some(l.floating), hover_bg: .Some(l.panel), shadow_blur: 10.0, shadow_dy: 3.0,
+            shadow_alpha: if l.dark { 0.4 } else { 0.14 }, transition: .Curve(M_QUICK) })
+        hand(mut v, mut p, "name")
+        v.row("name", ui.Box { w: .Hug, h: .Fixed(28.0), style: st, align: .Center, gap: 4.0, pad: ui.Insets { left: 11.0, right: 6.0 } }) { mut v =>
+            v.on_click(info.clone())
+            say_own(s, mut v, mut p, "t", r.s("title"), 13.0, SEMIBOLD, l.ink, t.w - 56.0)
+            glyph(mut v, "g", "chevron-right", 12.0, l.dim)
+        }
+        context(mut v, p.roll, "room", c.room)
+        let pin = r.get("pin")
+        if !pin.s("id").is_empty() {
+            let ps = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: -4.0, transition: .Curve(M_QUICK) })
+            v.col("pinWrap", ui.Box { w: .Hug, h: .Fixed(PIN_HEAD), pad: ui.Insets { top: 5.0 }, style: ps }) { mut v =>
+                let st = v.style(ui.Style { radius: 14.0, bg: .Some(l.panel), hover_bg: .Some(l.selected), transition: .Curve(M_FAST) })
+                v.row("pin", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 6.0, style: st }) { mut v =>
+                    v.on_click(act("msg", "$k jump x", "{\"id\":${q(pin.s("id"))}}"))
+                    glyph(mut v, "g", "pin", 14.0, l.blue)
+                    say_own(s, mut v, mut p, "t", flat(s.tongue.preview(pin.s("kind"), pin.s("preview"))), 12.0, MEDIUM, l.sub, min(300.0, t.w - 64.0))
+                }
+            }
+        }
+    }
+    v.row("top", ui.Box { h: .Fixed(48.0), justify: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        hand(mut v, mut p, "face")
+        v.stack("face", fixed(40.0, 40.0)) { mut v =>
+            v.on_click(info.clone())
+            avatar(s, mut v, mut p, "a", Face { label: r.s("title"), url: r.s("avatar"), group: r.b("group"), member: r.s("peerName"),
+                member_url: r.s("peerAvatar"), size: 40.0, back: l.canvas })
+        }
+        context(mut v, p.roll, "room", c.room)
+    }
+    if show_list {
+        let ss = v.style(ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(M_QUICK) })
+        place_styled(mut v, "show", 5.0, 5.0, 32.0, 32.0, ss) { mut v =>
+            icon_button(s, mut v, mut p, "b", "panel-left-open", IconLook { hint: "Show chat list" }, set("hideList", ""))
+        }
+    }
+    v.row("tools", ui.Box { h: .Hug, gap: 5.0, align: .Center, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
+        if notebook {
+            icon_button(s, mut v, mut p, "board", if board { "message-circle" } else { "notebook-pen" },
+                IconLook { size: 26.0, h: 25.0, icon: 17.0, hint: if board { "Show as conversation" } else { "Show as notes" } }, act("talkIn", "$k board"))
+        }
+        if secret { icon_button(s, mut v, mut p, "eye", "eye-off", IconLook { size: 24.0, icon: 16.0, hint: "Incognito Mode" }, act("talkIn", "$k incognito")) }
+        if locked {
+            let text = if s.app.view.unlocking { "Restoring…" } else { "Restore Messages" }
+            if available >= 154.0 { button(s, mut v, mut p, "restore", text, ButtonLook { h: 25.0, off: s.app.view.unlocking }, push("showUnlock")) }
+            else { icon_button(s, mut v, mut p, "restore", "lock-keyhole", IconLook { size: 25.0, hint: text, off: s.app.view.unlocking }, push("showUnlock")) }
+        } else if feedback && available < 73.0 {
+            icon_button(s, mut v, mut p, "feedback", "message-circle-more", IconLook { size: 25.0, ink: l.hint, hint: "Feedback" }, act("settings", "Help"))
+        } else if feedback {
+            let st = v.style(ui.Style { radius: 4.0, bg: .Some(l.canvas), hover_bg: .Some(l.panel), border_w: 1.0, border: .Some(l.outline) })
+            let fw = max(73.0, words_w(s, mut v, mut p, "Feedback?", 11.0, REGULAR) + 18.0)
+            v.row("feedback", ui.Box { style: st, ..centred(fw, 24.0) }) { mut v =>
+                v.on_click(act("settings", "Help"))
+                say(s, mut v, mut p, "t", "Feedback?", 11.0, REGULAR, l.ink)
+            }
+        }
+    }
+}
+priv fn completions(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft) {
+    let l = p.look
+    let k = t.key
+    let w = min(348.0, t.w - 66.0)
+    let h = c.choices.len().to_f32() * 36.0 + 10.0
+    let top = match s.rects.lookup("input:$k") { .Some(x) => { let base = s.rects.lookup("foot:$k") ?? x; t.h - base.h + (x.y - base.y) }, .None => t.h - 44.0 }
+    let wrap = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(M_POP) })
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.card), border_w: 1.0, border: .Some(l.outline), pad: ui.Insets.all(5.0), overlay: true,
+        blocks_input: false, ..shadowed(l) })
+    place_styled(mut v, "choices", 52.0, max(4.0, top - h - 6.0), w, h, wrap) { mut v =>
+        v.col("c", ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+            for i in 0..c.choices.len() {
+                let e = c.choices[i]
+                let one = v.style(ui.Style { radius: 7.0, bg: .Some(if i == c.choice { l.selected } else { CLEAR }), hover_bg: .Some(l.hover),
+                    transition: .Curve(M_QUICK) })
+                v.row_ix(i, ui.Box { h: .Fixed(36.0), style: one, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.on_click(act("talkIn", "$k complete", "$i"))
+                    if c.query == "@" { avatar(s, mut v, mut p, "a", Face { label: e.s("name"), url: e.s("avatar"), size: 26.0 }) }
+                    if c.query == ":" {
+                        if e.s("src").is_empty() {
+                            say_own(s, mut v, mut p, "e", e.s("text"), 20.0, REGULAR, l.ink)
+                        } else {
+                            emoji_image(s, mut v, mut p, "e", e.s("src"), 22.0)
+                        }
+                    }
+                    say_own(s, mut v, mut p, "t", if e.s("id") == "@room" { "@room   ${s.t("Notify everyone")}" } else { "${if c.query == "/" { "/" } else { "" }}${e.s("name")}" }, 13.0, REGULAR, l.ink, w - 60.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn footer(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r: J, board: bool) {
+    let l = p.look
+    let k = t.key
+    let pr = s.pref()
+    let w = t.w - 16.0
+    let post = can_post(r)
+    let unread = r.i("unread") > 0 || r.b("marked")
+    if !c.choosing && post && (pr.b("incognito") || r.b("incognito")) && unread {
+        v.row("quiet", ui.Box { h: .Fixed(25.0), align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+            glyph(mut v, "g", "eye-off", 14.0, l.hint)
+            say(s, mut v, mut p, "t", "Unread until you reply", 12.0, REGULAR, l.sub)
+            button(s, mut v, mut p, "b", "Mark as Read", ButtonLook { kind: .Subtle, h: 25.0, off: !s.prop("chat.online").yes() }, act("talkIn", "$k markRead"))
+        }
+    }
+    if !c.root.is_empty() && !c.choosing && !in_edit(c) && among(r.s("network"), "beeper matrix slack") {
+        v.row("also", ui.Box { h: .Fixed(26.0), align: .Center, gap: 7.0, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            toggle(mut v, p, "b", c.also, act("talkIn", "$k also"))
+            say(s, mut v, mut p, "t", "Also send to chat", 12.0, REGULAR, l.sub)
+        }
+    }
+    if !r.s("typing").is_empty() {
+        let ts = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 4.0, transition: .Curve(M_QUICK) })
+        v.row("typing", ui.Box { h: .Fixed(16.0), pad: ui.Insets { left: 8.0 }, style: ts }) { mut v =>
+            say(s, mut v, mut p, "t", "${r.s("typing")} is typing…", 13.0, REGULAR, l.hint, w - 16.0)
+        }
+    }
+    if c.choosing {
+        let list = chosen_messages(s, k)
+        let mine = !list.is_empty()
+        for m in list { if !m.b("mine") { mine = false } }
+        let off = list.is_empty()
+        let cs = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+        v.row("choose", ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0, style: cs }) { mut v =>
+            icon_button(s, mut v, mut p, "x", "x", IconLook {}, act("talkIn", "$k clear"))
+            say(s, mut v, mut p, "n", "${c.selection.len()} selected", 13.0, MEDIUM, l.ink)
+            button(s, mut v, mut p, "c", "Copy", ButtonLook { off }, act("talkIn", "$k copyChosen"))
+            button(s, mut v, mut p, "f", "Forward", ButtonLook { off }, act("talkIn", "$k forwardChosen"))
+            if !off && (t.w > 437.0 || !mine) { button(s, mut v, mut p, "r", "Remove", ButtonLook {}, act("talkIn", "$k removeChosen")) }
+            if mine { button(s, mut v, mut p, "d", "Delete", ButtonLook { kind: .Danger }, act("talkIn", "$k deleteChosen")) }
+        }
+        return
+    }
+    if is_request(r) && !c.room.is_empty() {
+        let access = r.get("access")
+        let off = access.b("busy") || !s.prop("chat.online").yes()
+        v.row("request", ui.Box { h: .Fixed(36.0), align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            if access.b("block") { button(s, mut v, mut p, "b", "Block", ButtonLook { kind: .Danger, off }, act("manage", c.room, "block")) }
+            if access.b("reject") { button(s, mut v, mut p, "d", "Decline", ButtonLook { kind: .Danger, off }, act("manage", c.room, "reject")) }
+            if access.b("unblock") { button(s, mut v, mut p, "u", "Unblock", ButtonLook { kind: .Primary, off }, act("manage", c.room, "unblock")) }
+            if access.b("accept") { button(s, mut v, mut p, "a", "Accept", ButtonLook { kind: .Primary, off }, act("manage", c.room, "accept")) }
+            if !access.b("block") && !access.b("reject") && !access.b("unblock") && !access.b("accept") {
+                say(s, mut v, mut p, "t", if r.b("blocked") { "Blocked on ${r.s("service")}" } else { "Respond in ${r.s("service")} to start chatting" }, 13.0,
+                    REGULAR, l.hint, min(360.0, w - 8.0))
+            }
+        }
+        return
+    }
+    if !post {
+        v.row("closed", ui.Box { h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+            if !c.room.is_empty() {
+                say(s, mut v, mut p, "t", if r.b("notebook")
+                    && !r.b("encrypted") { "Waiting for notebook encryption…" } else { "You can’t send messages in this chat" }, 13.0, REGULAR, l.hint)
+            }
+        }
+        return
+    }
+    composer(s, mut v, mut p, t, c, r, board, w)
+}
+/// Says how many messages of a chat are scheduled.
+priv fn queue_strip(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, c: Draft, w: f32, accent: ui.Color) {
+    let waiting: Vec<J> = [m.clone() for m in s.prop("chat.queue").items() if (!m.b("undo") || m.b("failed")) && m.s("room") == c.to && m.s("thread") == c.root]
+    if waiting.is_empty() { return }
+    let failed = false
+    for m in waiting { if m.b("failed") { failed = true } }
+    let text = if failed {
+        "Scheduled message failed · Review"
+    } else {
+        "${plural(waiting.len().to_i64(), "scheduled message")}${if w > 330.0 { " · ${s.clock().when(waiting[0].i("due"))}" } else { "" }}"
+    }
+    v.row("queue", ui.Box { h: .Fixed(25.0), justify: .Center }) { mut v =>
+        button(s, mut v, mut p, "b", text,
+            ButtonLook { kind: .Subtle, glyph: if failed { "circle-alert" } else { "clock" }, icon: 14.0, h: 25.0,
+                ink: if failed { p.look.danger } else { accent } }, act("talkIn", "$k queue"))
+    }
+}
+/// A message that waits a moment, so that sending it can be undone.
+priv fn held_strip(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, w: f32) {
+    let l = p.look
+    p.moving = true
+    let id = m.s("id")
+    let left = max(0, (m.i("due") - s.now + 999) / 1000)
+    let online = s.prop("chat.online").yes()
+    let names: Vec<str> = [or(f.s("filename"), f.s("name")) for f in m.list("files")]
+    let what = or(flat(m.s("body")), std.text.join(names, ", "))
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input), fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(M_SMOOTH) })
+    v.row("held:$id", ui.Box { h: .Fixed(40.0), style: st, align: .Center, gap: 5.0, pad: ui.Insets { left: 12.0, right: 7.0 } }) { mut v =>
+        if s.pref().b("undoClick") { v.on_click(tell("undoSend", q(id))) }
+        say_own(s, mut v, mut p, "t", "${s.t(if !online { "Waiting to connect" } else if left > 0 { "Sending in ${left}s" } else { "Sending…" })} · $what",
+            13.0, REGULAR, l.ink, w - (if w > 520.0 { 370.0 } else { 180.0 }))
+        v.space()
+        if w > 520.0 && k == "main" { say(s, mut v, mut p, "h", "Ctrl+Shift+Z to send instantly", 11.0, REGULAR, l.hint) }
+        button(s, mut v, mut p, "u", "Undo", ButtonLook { kind: .Primary, h: 26.0 }, tell("undoSend", q(id)))
+        button(s, mut v, mut p, "s", "Send Now", ButtonLook { kind: .Subtle, h: 26.0, off: !online }, tell("scheduleAction", "\"send\",{\"id\":${q(id)}}"))
+    }
+}
+/// What the writing help is doing, or what it suggests.
+priv fn task_strip(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, c: Draft, w: f32) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input), pad: ui.Insets { left: 12.0, right: 9.0, top: 6.0, bottom: 7.0 }, fade_enter: true,
+        fade_exit: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+    v.col("task", ui.Box { h: .Hug, style: st, gap: 6.0 }) { mut v =>
+        v.row("h", ui.Box { h: .Fixed(28.0), align: .Center, gap: 7.0 }) { mut v =>
+            glyph(mut v, "g", "sparkles", 16.0, l.blue)
+            say(s, mut v, mut p, "t", "${c.task_title}${if c.task.is_empty() { "" } else { "…" }}", 13.0, SEMIBOLD, l.blue)
+            v.space()
+            icon_button(s, mut v, mut p, "x", "x", IconLook { size: 28.0, hint: "Dismiss" }, act("talkIn", "$k clearTask"))
+        }
+        if !c.suggestion.is_empty() {
+            pane(mut v, p.win.clone(), "s", ui.Box { h: .Hug, max_h: 145.0 }) { mut v =>
+                para_own(s, mut v, mut p, "t", c.suggestion, 13.0, REGULAR, l.ink, w - 30.0)
+            }
+            v.row("b", ui.Box { h: .Hug, gap: 6.0, justify: .End }) { mut v =>
+                button(s, mut v, mut p, "c", "Copy", ButtonLook { kind: .Subtle }, act("copy", c.suggestion))
+                button(s, mut v, mut p, "i", "Insert", ButtonLook { kind: .Primary }, act("talkIn", "$k useSuggestion"))
+            }
+        }
+    }
+}
+/// Buttons that format the selected text.
+priv fn format_bar(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str) {
+    let l = p.look
+    let st = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(M_QUICK) })
+    v.row("style", ui.Box { h: .Fixed(32.0), justify: .Center, style: st }) { mut v =>
+        let look = IconLook { size: 30.0, h: 32.0, round: 16.0, ink: l.hint }
+        for f in [("bold", "Bold", "**"), ("italic", "Italic", "_"), ("strikethrough", "Strikethrough", "~~"), ("code", "Inline Code", "`")] {
+            icon_button(s, mut v, mut p, f.0, f.0, IconLook { hint: f.1.clone(), ..look }, act("talkIn", "$k wrap", "{\"a\":${q(f.2)},\"b\":${q(f.2)}}"))
+        }
+        icon_button(s, mut v, mut p, "link", "link", IconLook { hint: "Insert Link", ..look }, act("talkIn", "$k insertLink"))
+        for f in [("quote", "Quote", "> "), ("list", "Bullet List", "- "), ("list-ordered", "Numbered List", "1. ")] {
+            icon_button(s, mut v, mut p, f.0, f.0, IconLook { hint: f.1.clone(), ..look }, act("talkIn", "$k block", f.2))
+        }
+        icon_button(s, mut v, mut p, "spoil", "eye-off", IconLook { hint: "Spoiler", ..look }, act("talkIn", "$k wrap", "{\"a\":\"||\",\"b\":\"||\"}"))
+    }
+}
+priv fn composer(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r: J, board: bool, w: f32) {
+    let l = p.look
+    let k = t.key
+    let pr = s.pref()
+    let accent = parse_color(r.s("accent"), l.accent)
+    let route = route_of(s, k)
+    let editing = in_edit(c)
+    queue_strip(s, mut v, mut p, k, c, w, accent)
+    for m in pending_sends(s, k) {
+        held_strip(s, mut v, mut p, k, m, w)
+    }
+    if !c.task.is_empty() || !c.suggestion.is_empty() {
+        task_strip(s, mut v, mut p, k, c, w)
+    }
+    if c.card.has("title") && !pr.b("disableLinkPreview") && c.files.is_empty() {
+        note_strip(s, mut v, mut p, "card", w, 54.0, accent, c.card.s("title"), l.ink, or(c.card.s("description"), c.url), 13.0, act("talkIn", "$k dropCard"))
+    }
+    if editing || in_reply(c) || !c.thread.is_empty() {
+        let title = if editing {
+            if c.editing.s("src").is_empty() { "Editing message" } else { "Editing caption" }
+        } else if !c.thread.is_empty() {
+            "Reply in Thread"
+        } else {
+            "Replying to ${if c.quote.b("mine") { "yourself" } else { c.quote.s("name") }}"
+        }
+        note_strip(s, mut v, mut p, "mode", w, 49.0, accent, title, l.blue, if editing { c.editing.s("body") } else { quote_line(s, c.quote) }, 12.0,
+            act("talkIn", if editing { "$k stopEdit" } else { "$k stopReply" }), if editing { J {} } else { c.quote })
+    }
+    if !c.files.is_empty() {
+        let fs = v.style(ui.Style { clip_children: true, fade_enter: true, fade_exit: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+        v.row("files", ui.Box { h: .Fixed(86.0), gap: 5.0, style: fs }) { mut v => for i in 0..c.files.len() { file_chip(s, mut v, mut p, k, c.files[i], i) } }
+    }
+    let field = field_of(k)
+    let selected = match s.edits.get_view(field) { .Some(e) => !e.empty(), .None => false }
+    let blank = match s.edits.get_view(field) { .Some(e) => e.text.is_empty(), .None => true }
+    if pr.b("formatting") && selected && s.focus == field {
+        format_bar(s, mut v, mut p, k)
+    }
+    if c.recording { recording_bar(s, mut v, mut p, k, c); return }
+    let ready = populated(s, k)
+    let more_t = ui.clamp01(v.spring("more:$k", if c.more && w >= 440.0 { 1.0 } else { 0.0 }, T_SLIDE))
+    let more_w = std.f32.round(min(154.0 * more_t, max(0.0, w - 260.0)))
+    let float = v.style(ui.Style { radius: 18.0, bg: .Some(l.floating), border_w: 1.0, border: .Some(l.rule), shadow_blur: if l.dark { 0.0 } else { 8.0 },
+        shadow_dy: 2.0, shadow_alpha: if l.dark { 0.0 } else { 0.065 } })
+    // The drawer already interpolates the field's width. A second layout
+    // spring on its trailing buttons would carry them through Send.
+    v.row("input", ui.Box { h: .Hug, align: .End, snap: true }) { mut v =>
+        v.stack("plus", ui.Box { style: float, ..fixed(36.0, 36.0) }) { mut v =>
+            icon_button(s, mut v, mut p, "b", "plus",
+                IconLook { size: 36.0, round: 18.0, icon: 20.0, ink: l.sub, hint: if c.more && w >= 440.0 { "Close Attachments" } else { "Add Attachment" },
+                    turn: 45.0 * more_t }, act("talkIn", "$k more"))
+        }
+        if w < 440.0 { opens(mut v, p.roll, "plusMenu", k, true) } else { context(mut v, p.roll, "plusMenu", k) }
+        if more_w > 0.5 {
+            let ms = v.style(ui.Style { clip_children: true, opacity: ui.clamp01(more_t * 1.4) })
+            v.row("moreWrap", ui.Box { w: .Fixed(more_w), h: .Fixed(36.0), align: .Center, style: ms }) { mut v =>
+                v.row("more", ui.Box { w: .Fixed(154.0), h: .Fixed(36.0), align: .Center, pad: ui.Insets { left: 4.0 } }) { mut v =>
+                    let look = IconLook { size: 30.0, h: 32.0, round: 16.0 }
+                    icon_button(s, mut v, mut p, "f", "paperclip", IconLook { hint: "Attach File", ..look }, act("talkIn", "$k file"))
+                    icon_button(s, mut v, mut p, "i", "image", IconLook { hint: "Photo or Video", ..look }, act("talkIn", "$k media"))
+                    icon_button(s, mut v, mut p, "m", "mic", IconLook { hint: "Record Audio", ink: l.hint, ..look }, act("talkIn", "$k record"))
+                    icon_button(s, mut v, mut p, "p", "palette", IconLook { hint: "Chat Appearance", ink: l.hint, ..look }, act("talkIn", "$k appearance"))
+                    menu_button(s, mut v, mut p, "e", "ellipsis", IconLook { hint: "More", ink: l.hint, ..look }, "plusMenu", k)
+                }
+            }
+        }
+        v.spacer("s1", .Fixed(8.0), .Fixed(1.0))
+        let iw = max(80.0, w - 88.0 - more_w)
+        let union = r.b("union")
+        let net = union || !r.list("merged").is_empty() || pr.b("networkIcons") && blank
+        let net_w: f32 = if !net { 1.0 } else if union { 36.0 } else { 22.0 }
+        let first = or(pr.s("composerFirst"), "Emoji Picker")
+        let second = or(pr.s("composerSecond"), "Record Audio")
+        let tools: Vec<str> = []
+        if iw > 140.0 && first != "None" && (first != "Stickers" || pr.b("stickerPacks")) && (first != "Nudge" || can_nudge(s, route)) { tools.push(first) }
+        if iw > 210.0 && second != "None" && (second != "Stickers" || pr.b("stickerPacks")) && !tools.contains(second)
+                && (second != "Nudge" || can_nudge(s, route)) {
+            tools.push(second)
+        }
+        let tools_w = tools.len().to_f32() * 30.0
+        let fw = iw - 10.0 - net_w - tools_w - 10.0
+        let size: f32 = if r.i("fontSize") > 0 { r.i("fontSize").to_f32() } else if pr.i("textSize") > 0 { pr.i("textSize").to_f32() } else { 13.0 }
+        let hint_text = if !c.files.is_empty()
+                || editing && !c.editing.s("src").is_empty() { "Add a caption…" } else if editing { "Edit message" } else if !c.root.is_empty() { "Reply in thread…" } else if in_reply(c) { "Reply…" } else if board { "Add a new note" } else {
+            let name = "Message ${route.s("title")}"
+            let full = "$name on ${or(route.s("service"), "Beeper")}"
+            if words_w(s, mut v, mut p, full, size, REGULAR) <= fw { full } else { name }
+        }
+        v.row("box", ui.Box { w: .Fixed(iw), h: .Hug, min_h: 36.0, style: float, snap: true, align: .End,
+                pad: ui.Insets { left: 10.0, right: 5.0 } }) { mut v =>
+            p.ids.push(("box:input:$k", v.scope_id()))
+            v.row("net", ui.Box { align: .Center, ..fixed(net_w, 36.0) }) { mut v =>
+                if net {
+                    v.on_click(act("menuClose"))
+                    network(s, mut v, mut p, "n", or(route.s("network"), "beeper"), if union { 18.0 } else { 14.0 })
+                    if union { v.space(); glyph(mut v, "g", "chevron-down", 12.0, l.hint) }
+                    let id = v.scope_id()
+                    hint(s, mut v, mut p, if union { "Send via ${or(route.s("service"), "Beeper")} · Switch account" } else { or(route.s("service"),
+                        "Beeper") }, id, -40.0)
+                }
+            }
+            if net { opens(mut v, p.roll, "routeMenu", k) }
+            v.col("f", ui.Box { w: .Fixed(fw), h: .Hug, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                let _ = editor(s, mut v, mut p, field, FieldLook { size, w: fw, lines: 9, hint: hint_text, bad: c.bad.clone() })
+            }
+            v.space()
+            for name in tools {
+                let what = quick_tool(name)
+                menu_button(s, mut v, mut p, "q:$name", what.0, IconLook { size: 30.0, h: 36.0, round: 15.0, icon: 20.0, ink: l.sub, hint: name.clone() },
+                    "quickTool", "$k $name")
+            }
+        }
+        v.spacer("s2", .Fixed(8.0), .Fixed(1.0))
+        let busy = false
+        for f in c.files { if f.b("uploading") { busy = true } }
+        icon_button(s, mut v, mut p, "send", if editing { "check" } else { "arrow-up" },
+            IconLook { size: 36.0, round: 18.0, icon: 20.0, ink: WHITE, fill: if ready { accent } else if l.dark { hex(0x41444c) } else { hex(0xb5bac4) },
+                off: busy, hint: if editing { "Save Edit" } else { "Send" } }, act("talkIn", "$k send"))
+        context(mut v, p.roll, "sendMenu", k)
+    }
+}
+/// A bar above the message field with a title, one line and a close button.
+priv fn note_strip(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, h: f32, accent: ui.Color, title: str, ink: ui.Color, text: str, size: f32,
+        move msg: Msg, quote: J = J {}) {
+    let l = p.look
+    let photo = quoted_photo(quote)
+    let text_w = w - 64.0 - (if photo { QUOTE_SIDE + 7.0 } else { 0.0 })
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input), fade_enter: true, fade_exit: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+    let bar = v.style(ui.Style { radius: 1.5, bg: .Some(accent) })
+    v.row(key, ui.Box { h: .Fixed(h), style: st, align: .Center, gap: 7.0, pad: ui.Insets { left: 9.0, right: 6.0 } }) { mut v =>
+        v.rect("b", ui.Box { style: bar, ..fixed(3.0, h - 16.0) })
+        v.col("t", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            say(s, mut v, mut p, "a", title, size, SEMIBOLD, ink, text_w)
+            say_own(s, mut v, mut p, "b", flat(text), 12.0, REGULAR, l.sub, text_w)
+        }
+        if photo { reply_photo(s, mut v, mut p, quote, l.sub) }
+        icon_button(s, mut v, mut p, "x", "x", IconLook { size: 30.0, h: 32.0, round: 16.0, ink: l.hint }, move msg)
+    }
+}
+priv fn file_chip(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, f: J, i: u64) {
+    let l = p.look
+    let voice = f.b("voice")
+    let w: f32 = if voice { 255.0 } else { 116.0 }
+    let gone = f.b("unavailable")
+    let busy = f.b("uploading")
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input), clip_children: true, opacity: if busy { 0.6 } else { 1.0 }, fade_enter: true, fade_exit: true,
+        transition: .Curve(M_POP) })
+    v.stack_ix(i, ui.Box { style: st, ..fixed(w, 86.0) }) { mut v =>
+        if f.s("kind") == "image" && !gone {
+            let nw = px(s, w - 8.0)
+            let nh = px(s, 78.0)
+            place(mut v, "p", 4.0, 4.0, w - 8.0, 78.0) { mut v =>
+                if picture(s, mut p, "f|$nw|${f.s("file")}", "\"file\":${q(f.s("file"))},\"w\":$nw,\"h\":$nh") is .Some(im) {
+                    v.col("c", amid()) { mut v => v.image("i", ui.Size { w: im.1 / s.scale, h: im.2 / s.scale }, im.0) }
+                }
+            }
+        } else {
+            v.col("c", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 7.0 }) { mut v =>
+                glyph(mut v, "g", if gone { "circle-alert" } else if voice { "audio-lines" } else if f.s("kind") == "video" { "video" } else { "file" },
+                    26.0, l.blue)
+                if gone { say(s, mut v, mut p, "r", "Reattach file", 11.0, REGULAR, l.danger) }
+                let name = "${f.s("name")}${if voice { " · ${duration(f.i("duration"))}" } else { "" }}"
+                let short = middle(mut v, name, 12.0, REGULAR, w - 12.0)
+                say_own(s, mut v, mut p, "t", short, 12.0, REGULAR, l.ink, w - 12.0)
+            }
+        }
+        if !busy {
+            place(mut v, "x", w - 24.0, 3.0, 21.0, 21.0) { mut v =>
+                icon_button(s, mut v, mut p, "b", "x", IconLook { size: 21.0, icon: 13.0, round: 10.5, ink: WHITE, fill: hex(0, 0.6), hint: "Remove" },
+                    act("talkIn", "$k dropFile", "$i"))
+            }
+        }
+        else { glyph(mut v, "busy", "clock", 16.0, l.hint) }
+    }
+}
+priv fn recording_bar(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, c: Draft) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: 22.0, bg: .Some(l.input), fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(M_SMOOTH) })
+    let dot = v.style(ui.Style { radius: 5.0, bg: .Some(l.danger) })
+    v.row("recording", ui.Box { h: .Fixed(44.0), style: st, align: .Center, gap: 6.0, pad: ui.Insets { left: 5.0, right: 6.0 } }) { mut v =>
+        icon_button(s, mut v, mut p, "x", "trash-2", IconLook { ink: l.danger, hint: "Cancel recording" }, act("talkIn", "$k cancelRecord"))
+        v.space()
+        v.rect("d", ui.Box { style: dot, ..fixed(10.0, 10.0) })
+        say(s, mut v, mut p, "t", "${if c.paused { "Paused  " } else if c.dictating { "Talk to Type  " } else { "Recording  " }}${duration(c.record_ms)}", 13.0,
+            MEDIUM, l.ink)
+        v.space()
+        icon_button(s, mut v, mut p, "p", if c.paused { "play" } else { "pause" }, IconLook { hint: "Pause or resume" }, act("talkIn", "$k pauseRecord"))
+        icon_button(s, mut v, mut p, "s", "square", IconLook { ink: WHITE, round: 16.0, fill: l.danger, hint: "Finish recording" },
+            act("talkIn", "$k finishRecord"))
+    }
+}

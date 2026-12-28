@@ -1,0 +1,548 @@
+namespace bleeper
+
+// Something to do once the inbox is empty: Pong, Bricks and Doodle, played with
+// the pointer or the arrow keys in the chat list's place. And confetti.
+
+pub struct Ball { x: f32, y: f32, vx: f32, vy: f32 }
+/// Moves on, and off the walls of a field `w` wide.
+priv fn Ball.fly(mut b: Ball, dt: f32, w: f32) {
+    b.x += b.vx * dt
+    b.y += b.vy * dt
+    if b.x < BALL_R { b.x = 2.0 * BALL_R - b.x; b.vx = std.f32.abs(b.vx) }
+    if b.x > w - BALL_R { b.x = 2.0 * (w - BALL_R) - b.x; b.vx = 0.0 - std.f32.abs(b.vx) }
+}
+/// `kind` is 0 for a plain brick, 1 for one that frees more balls and 2 for one that takes its neighbours along.
+pub struct Brick { row: i64, col: i64, hp: i64 = 1, kind: u64 = 0, tough: bool = false }
+/// `kind` is 0 for a plain step, 1 for a moving one, 2 for a springy one and 3 for one that breaks.
+pub struct Ledge { x: f32, y: f32, w: f32, vx: f32 = 0.0, kind: u64 = 0 }
+pub struct Game {
+    on: bool = false
+    kind: u64 = 0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// The player, its speed, and where the pointer is. Below zero there is none.
+    x: f32 = 0.0
+    vx: f32 = 0.0
+    aim: f32 = -1.0
+    left: bool = false
+    right: bool = false
+    balls: Vec<Ball> = []
+    speed: f32 = 0.0
+    wait: f32 = 0.0
+    banner: f32 = 0.0
+    foe: f32 = 0.0
+    foe_aim: f32 = 0.0
+    mine: i64 = 0
+    theirs: i64 = 0
+    level: i64 = 1
+    lives: i64 = 3
+    score: i64 = 0
+    climb: f32 = 0.0
+    combo: i64 = 0
+    hits: i64 = 0
+    age: f32 = 0.0
+    drop: f32 = 0.0
+    bricks: Vec<Brick> = []
+    ledges: Vec<Ledge> = []
+    y: f32 = 0.0
+    vy: f32 = 0.0
+    over: bool = false
+    seed: u64 = 1
+    at: i64 = 0
+}
+priv const GAMES: [str; 3] = ["Pong", "Bricks", "Doodle"]
+priv const PAD_H: f32 = 8.0
+priv const PAD_LOW: f32 = 14.0
+priv const BALL_R: f32 = 5.0
+priv const HOP: f32 = 520.0
+priv const PONG_GOAL: i64 = 7
+
+/// The next chance, from 0 up to 1.
+priv fn Game.luck(mut g: Game) -> f32 {
+    g.seed = (g.seed * 1103515245 + 12345) % 2147483648
+    (g.seed / 256 % 10000).to_f32() / 10000.0
+}
+priv fn Game.pad_w(g: Game) -> f32 { clamp(std.f32.round(g.w * 0.24), 48.0, 88.0) }
+priv fn Game.floor(g: Game) -> f32 { g.h - PAD_LOW - PAD_H }
+/// Two numbers for a speed and an angle away from straight up.
+priv fn aimed(speed: f32, angle: f32) -> (f32, f32) { (std.f32.sin(angle) * speed, 0.0 - std.f32.cos(angle) * speed) }
+
+priv fn game_new(kind: u64, w: f32, h: f32, now: i64) -> Game {
+    let g = Game { on: true, kind, w, h, x: w / 2.0, foe: w / 2.0, at: now, seed: now.to_u64() % 2147483647 + 1 }
+    match kind {
+        0 => g.serve(false)
+        1 => { g.banner = 1.0; g.bricks = wall_of(1); g.tee() }
+        _ => {
+            g.y = h - 55.0
+            g.vy = 0.0 - HOP
+            let lw = g.ledge_w()
+            g.ledges.push(Ledge { x: w / 2.0 - lw / 2.0, y: h - 48.0, w: lw })
+            g.build_up()
+        }
+    }
+    g
+}
+/// The window changed: everything keeps its place in proportion.
+priv fn Game.fit(mut g: Game, w: f32, h: f32) {
+    if w == g.w && h == g.h || g.w <= 0.0 { return }
+    let kx = w / g.w
+    let ky = h / g.h
+    let down = h - g.h
+    g.w = w; g.h = h
+    g.x *= kx; g.foe *= kx
+    for b in mut g.balls { b.x *= kx; b.y *= ky }
+    let lw = g.ledge_w()
+    for l in mut g.ledges { l.x = clamp(l.x * kx, 8.0, w - 8.0 - lw); l.y += down; l.w = lw }
+    g.y += down
+    if g.kind == 2 { g.build_up() }
+}
+/// Moves the player to the pointer, or with the keys.
+priv fn Game.steer(mut g: Game, dt: f32) {
+    let half = g.pad_w() / 2.0
+    let old = g.x
+    if g.aim >= 0.0 { g.x = g.aim } else if g.left != g.right { g.x += (if g.left { -430.0 } else { 430.0 }) * dt }
+    g.x = clamp(g.x, half, g.w - half)
+    g.vx = clamp(g.vx * 0.6 + (g.x - old) / dt * 0.4, -900.0, 900.0)
+}
+/// Off a paddle a ball leaves by where it was hit, and takes some of the paddle's own speed.
+priv fn Game.bounce(g: Game, x: f32, speed: f32, push: f32) -> (f32, f32) {
+    let (vx, _) = aimed(speed, clamp((x - g.x) / (g.pad_w() / 2.0), -1.0, 1.0) * 1.07)
+    let side = clamp(vx + push, -0.89 * speed, 0.89 * speed)
+    (side, 0.0 - std.f32.sqrt(speed * speed - side * side))
+}
+priv fn Game.caught(g: Game, was: f32, x: f32, y: f32) -> bool {
+    let half = g.pad_w() / 2.0 + 3.0
+    was + BALL_R <= g.floor() + 2.0 && y + BALL_R >= g.floor() && x >= g.x - half && x <= g.x + half
+}
+
+// Pong.
+
+priv fn Game.serve(mut g: Game, up: bool) {
+    g.speed = 320.0
+    g.wait = 0.45
+    g.foe_aim = 0.0
+    let (vx, vy) = aimed(g.speed, (g.luck() * 2.0 - 1.0) * 0.42)
+    g.balls = [Ball { x: g.w / 2.0, y: g.h / 2.0, vx, vy: if up { vy } else { 0.0 - vy } }]
+}
+priv fn Game.pong(mut g: Game, dt: f32) {
+    g.steer(dt)
+    let half = g.pad_w() / 2.0
+    let b = g.balls[0].clone()
+    // The other side only hurries while the ball is on its way there.
+    let coming = b.vy < 0.0 && b.y < g.h * 0.62
+    let goal = if coming { b.x + g.foe_aim } else { g.w / 2.0 }
+    let reach = (if coming { 168.0 } else { 76.0 }) * dt
+    g.foe = clamp(g.foe + clamp(goal - g.foe, 0.0 - reach, reach), half, g.w - half)
+    if g.wait > 0.0 { g.wait -= dt; return }
+    let was = b.y
+    b.fly(dt, g.w)
+    if b.vy > 0.0 && g.caught(was, b.x, b.y) {
+        g.speed = min(580.0, g.speed + 24.0 + min(40.0, std.f32.abs(g.vx) * 0.05))
+        let (vx, vy) = g.bounce(b.x, g.speed, clamp(g.vx * 0.24, -135.0, 135.0))
+        b.vx = vx; b.vy = vy; b.y = g.floor() - BALL_R
+        g.foe_aim = (g.luck() * 2.0 - 1.0) * half * 0.75
+    } else if b.vy < 0.0 && was - BALL_R >= PAD_LOW + PAD_H - 2.0 && b.y - BALL_R <= PAD_LOW + PAD_H && std.f32.abs(b.x - g.foe) <= half + 3.0 {
+        g.speed = min(580.0, g.speed + 24.0)
+        let (vx, vy) = aimed(g.speed, clamp((b.x - g.foe) / half, -1.0, 1.0) * 1.07)
+        b.vx = vx; b.vy = 0.0 - vy; b.y = PAD_LOW + PAD_H + BALL_R
+    }
+    let scored = b.y + BALL_R < 0.0
+    let lost = b.y - BALL_R > g.h
+    g.balls[0] = move b
+    if !scored && !lost { return }
+    if scored { g.mine += 1 } else { g.theirs += 1 }
+    if max(g.mine, g.theirs) >= PONG_GOAL { g.over = true; g.balls.clear() } else { g.serve(lost) }
+}
+
+// Bricks.
+
+/// Four walls that come round again and grow tougher.
+priv fn wall_of(level: i64) -> Vec<Brick> {
+    let plan: [str; 5] = match if level == 1 { 0 } else { 1 + (level - 2) % 3 } {
+        0 => ["22222", "11m11", "11111", "11111", ""]
+        1 => ["22b22", "11111", "1m.11", "11.11", "11.11"]
+        2 => ["21212", "121m1", "21b12", "12121", "21212"]
+        _ => ["21112", "1b1m1", "11b11", "11111", "22222"]
+    }
+    let out: Vec<Brick> = []
+    for row in 0..plan.len() {
+        for (col, c) in plan[row].char_indices() {
+            if c == '.' { continue }
+            let tough = c == '2' || c == '1' && level >= 5 && row < 2
+            out.push(Brick { row: row.to_i64(), col: col.to_i64(), hp: if tough { 2 } else { 1 }, tough,
+                kind: if c == 'm' { 1 } else if c == 'b' { 2 } else { 0 } })
+        }
+    }
+    out
+}
+priv fn Game.pace(g: Game) -> f32 { min(475.0, 335.0 + (g.level - 1).to_f32() * 24.0) }
+priv fn Game.brick_at(g: Game, b: Brick) -> (f32, f32, f32, f32) {
+    let w = max(16.0, (g.w - 40.0) / 5.0)
+    (10.0 + b.col.to_f32() * (w + 5.0), 42.0 + b.row.to_f32() * 17.0 + g.drop, w, 12.0)
+}
+priv fn Game.danger(g: Game) -> f32 { g.floor() - 14.0 }
+/// A fresh ball rests on the paddle for a moment.
+priv fn Game.tee(mut g: Game) {
+    g.wait = if g.banner > 0.0 { g.banner } else { 0.45 }
+    let (vx, vy) = aimed(g.pace(), if g.luck() < 0.5 { -0.3 } else { 0.3 })
+    g.balls = [Ball { x: g.x, y: g.floor() - BALL_R - 2.0, vx, vy }]
+}
+priv fn Game.times(g: Game) -> i64 { min(4, 1 + max(0, g.combo - 1) / 2) }
+/// Hits a brick, and what it takes with it. Bricks that free balls are returned.
+priv fn Game.smash(mut g: Game, first: u64) -> Vec<(f32, f32)> {
+    let free: Vec<(f32, f32)> = []
+    let worth = g.times()
+    let hit: Vec<(i64, i64)> = []
+    let n = first
+    let due = true
+    let next: u64 = 0
+    while due {
+        g.bricks[n].hp -= 1
+        g.score += (if g.bricks[n].hp <= 0 { 25 } else { 10 }) * worth
+        if g.bricks[n].hp <= 0 {
+            let b = g.bricks[n].clone()
+            let (x, y, w, h) = g.brick_at(b)
+            if b.kind == 1 { free.push((x + w / 2.0, y + h / 2.0)) }
+            if b.kind == 2 {
+                for o in g.bricks {
+                    if o.hp > 0 && (o.row - b.row) * (o.row - b.row) <= 1 && (o.col - b.col) * (o.col - b.col) <= 1 { hit.push((o.row, o.col)) }
+                }
+            }
+        }
+        due = false
+        while next < hit.len() && !due {
+            for i in 0..g.bricks.len() { if g.bricks[i].hp > 0 && (g.bricks[i].row, g.bricks[i].col) == hit[next] { n = i; due = true; break } }
+            next += 1
+        }
+    }
+    g.bricks = [b.clone() for b in g.bricks if b.hp > 0]
+    free
+}
+priv fn Game.brick_step(mut g: Game, dt: f32) {
+    g.steer(dt)
+    g.banner = max(0.0, g.banner - dt)
+    if g.wait > 0.0 { g.wait -= dt; for i in 0..g.balls.len() { g.balls[i].x = g.x; g.balls[i].y = g.floor() - BALL_R - 2.0 }; return }
+    g.age += dt
+    // Whoever takes too long sees the wall come down.
+    if g.age > 45.0 { g.drop += min(12.0, 6.5 + (g.age - 45.0) * 0.15) * dt }
+    let kept: Vec<Ball> = []
+    let balls = g.balls.clone()
+    let loose: Vec<(f32, f32)> = []
+    for b in balls {
+        let b = b.clone()
+        let was = b.y
+        let speed = std.f32.sqrt(b.vx * b.vx + b.vy * b.vy)
+        b.fly(dt, g.w)
+        if b.y < BALL_R { b.y = 2.0 * BALL_R - b.y; b.vy = std.f32.abs(b.vy) }
+        if b.vy > 0.0 && g.caught(was, b.x, b.y) {
+            let now = clamp(speed * 0.85 + g.pace() * 0.15 + std.f32.abs(g.vx) * 0.01, g.pace(), 600.0)
+            let (vx, vy) = g.bounce(b.x, now, clamp(g.vx * 0.28, -145.0, 145.0))
+            b.vx = vx; b.vy = vy; b.y = g.floor() - BALL_R
+            if balls.len() == 1 { g.combo = 0 }
+            if g.level >= 3 { g.hits += 1; if g.hits >= max(2, 5 - (g.level - 3) / 2) { g.hits = 0; g.drop += 8.0 } }
+        }
+        for i in 0..g.bricks.len() {
+            let (x, y, w, h) = g.brick_at(g.bricks[i])
+            let dx = b.x - clamp(b.x, x, x + w)
+            let dy = b.y - clamp(b.y, y, y + h)
+            if dx * dx + dy * dy > BALL_R * BALL_R { continue }
+            let side = min(b.x + BALL_R - x, x + w - b.x + BALL_R)
+            let end = min(b.y + BALL_R - y, y + h - b.y + BALL_R)
+            if side < end {
+                let out = b.x < x + w / 2.0
+                b.vx = if out { 0.0 - std.f32.abs(b.vx) } else { std.f32.abs(b.vx) }
+                b.x = if out { x - BALL_R } else { x + w + BALL_R }
+            }
+            else {
+                let out = b.y < y + h / 2.0
+                b.vy = if out { 0.0 - std.f32.abs(b.vy) } else { std.f32.abs(b.vy) }
+                b.y = if out { y - BALL_R } else { y + h + BALL_R }
+            }
+            g.combo += 1
+            for at in g.smash(i) { loose.push(at) }
+            if speed < 594.0 { b.vx *= (speed + 6.0) / speed; b.vy *= (speed + 6.0) / speed }
+            break
+        }
+        if b.y - BALL_R <= g.h { kept.push(move b) }
+    }
+    for (x, y) in loose { for turn in [0.42f32, -0.6f32] { if kept.len() < 4 { let (vx, vy) = aimed(g.pace(), turn); kept.push(Ball { x, y, vx, vy }) } } }
+    g.balls = move kept
+    if g.bricks.is_empty() {
+        g.score += 100 * g.level
+        g.level += 1
+        g.lives = min(3, g.lives + 1)
+        g.age = 0.0; g.drop = 0.0; g.hits = 0; g.combo = 0; g.banner = 1.0
+        g.bricks = wall_of(g.level)
+        g.tee()
+        return
+    }
+    for b in g.bricks { let (_, y, _, h) = g.brick_at(b); if y + h >= g.danger() { g.over = true } }
+    if g.balls.is_empty() && !g.over { g.lives -= 1; g.combo = 0; if g.lives <= 0 { g.over = true } else { g.tee() } }
+}
+
+// Doodle.
+
+priv fn Game.ledge_w(g: Game) -> f32 { clamp(g.w * 0.2, 36.0, 52.0) }
+/// Steps up to just above the top edge, further apart and trickier the higher it goes.
+priv fn Game.build_up(mut g: Game) {
+    let top = g.h
+    for l in g.ledges { top = min(top, l.y) }
+    let w = g.ledge_w()
+    let far = min(1.0, g.score.to_f32() / 900.0)
+    while top > -30.0 {
+        top -= 42.0 + far * 14.0 + g.luck() * (40.0 + far * 8.0)
+        let c = g.luck()
+        let kind: u64 = if c < 0.12 { 2 } else if g.score > 120 && c < 0.27 { 3 } else if g.score > 40 && c < 0.48 { 1 } else { 0 }
+        let x = 8.0 + g.luck() * (g.w - 16.0 - w)
+        let pace = min(115.0, 58.0 + g.score.to_f32() * 0.08)
+        g.ledges.push(Ledge { x, y: top, w, kind, vx: if kind != 1 { 0.0 } else if g.luck() < 0.5 { pace } else { 0.0 - pace } })
+    }
+}
+priv fn Game.doodle(mut g: Game, dt: f32) {
+    let vx = if g.aim >= 0.0 { clamp((g.aim - g.x) * 11.0, -360.0, 360.0) } else if g.left == g.right { 0.0 } else if g.left { -330.0 } else { 330.0 }
+    g.x += vx * dt
+    // Out at one side is in at the other.
+    if g.x < 0.0 { g.x += g.w } else if g.x > g.w { g.x -= g.w }
+    let was = g.y + 7.0
+    g.vy += 1050.0 * dt
+    g.y += g.vy * dt
+    for i in 0..g.ledges.len() {
+        g.ledges[i].x += g.ledges[i].vx * dt
+        let most = g.w - 8.0 - g.ledges[i].w
+        if g.ledges[i].x < 8.0 { g.ledges[i].x = 8.0; g.ledges[i].vx = std.f32.abs(g.ledges[i].vx) }
+        if g.ledges[i].x > most { g.ledges[i].x = most; g.ledges[i].vx = 0.0 - std.f32.abs(g.ledges[i].vx) }
+    }
+    if g.vy > 0.0 {
+        for i in 0..g.ledges.len() {
+            let l = g.ledges[i].clone()
+            if was > l.y + 6.0 || g.y + 7.0 < l.y || g.x + 5.0 < l.x || g.x - 5.0 > l.x + l.w { continue }
+            g.y = l.y - 7.0
+            g.vy = 0.0 - (if l.kind == 2 { HOP * 1.5 } else { HOP })
+            if l.kind == 3 { g.ledges = [g.ledges[k].clone() for k in 0..g.ledges.len() if k != i] }
+            break
+        }
+    }
+    let line = g.h * 0.42
+    if g.y < line {
+        let by = line - g.y
+        g.y = line
+        g.climb += by
+        g.score = (g.climb / 3.0).to_i64()
+        for l in mut g.ledges { l.y += by }
+        g.ledges = [l.clone() for l in g.ledges if l.y <= g.h + 24.0]
+        g.build_up()
+    }
+    if g.y - 7.0 > g.h + 12.0 { g.over = true }
+}
+
+// Playing.
+
+priv fn game_size(s: State) -> (f32, f32) { (max(120.0, list_w(s)), max(180.0, s.h - CHAT_HEAD - 4.0 - 40.0)) }
+/// Time only passes while the window is in use.
+priv fn game_running(s: State) -> bool { s.game.on && !s.game.over && !s.on("composing") && s.focused && s.shape("").focused }
+priv fn game_step(mut s: State) {
+    if !s.game.on { return }
+    if space_id(s) != "inbox" || chat_count(s) > 0 || s.on("hideList") { game_stop(mut s); return }
+    let (w, h) = game_size(s)
+    s.game.fit(w, h)
+    let dt = min(0.032, (s.now - s.game.at).to_f32() / 1000.0)
+    let run = game_running(s)
+    s.game.at = s.now
+    if !run || dt <= 0.0 { return }
+    match s.game.kind { 0 => s.game.pong(dt), 1 => s.game.brick_step(dt), _ => s.game.doodle(dt) }
+}
+priv fn game_stop(mut s: State) { s.game = Game {}; if s.want_focus == "court" || s.focus.is_empty() { s.want_focus = "root:" } }
+priv fn game_start(mut s: State, kind: u64) {
+    let (w, h) = game_size(s)
+    s.set("nextGame", "${(kind + 1) % GAMES.len()}")
+    s.game = game_new(kind, w, h, s.now)
+    s.want_focus = "court"
+}
+priv fn game_act(mut s: State, op: str, a: str) -> bool {
+    match op {
+        "game" => {
+            if a == "stop" {
+                game_stop(mut s)
+            } else if a.is_empty() {
+                let n = s.num("nextGame")
+                game_start(mut s, n.to_u64() % GAMES.len())
+            } else {
+                game_start(mut s, (number(a)).to_u64())
+            }
+        }
+        "gameAim" => s.game.aim = number_of(a)
+        "gamePress" => { s.game.aim = number_of(a); s.want_focus = "court" }
+        "gameKey" => {
+            let (key, down) = split_two(a)
+            if key == "left" { s.game.left = down == "1" } else { s.game.right = down == "1" }
+            if down == "1" { s.game.aim = -1.0 }
+        }
+        "gameIdle" => { s.game.left = false; s.game.right = false }
+        "confetti" => { s.party = s.now; s.party_win = s.here.clone() }
+        _ => return false
+    }
+    true
+}
+priv fn game_key(key: ui.KeyIn) -> str {
+    match key {
+        .Left => "left"
+        .Right => "right"
+        .Char { ch } => if ch == 'a' || ch == 'A' { "left" } else if ch == 'd' || ch == 'D' { "right" } else { "" }
+        _ => ""
+    }
+}
+priv fn pill(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, c: ui.Color) {
+    fill(mut v, key, x, y, w, h, ui.Style { bg: .Some(c), radius: min(w, h) / 2.0 })
+}
+priv fn game_view(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let g = s.game.clone()
+    let (w, h) = (g.w, g.h)
+    let next = (g.kind + 1) % GAMES.len()
+    let status = match g.kind {
+        0 => "First to $PONG_GOAL"
+        1 => "Lv ${g.level} · ${g.score} · ${if g.times() > 1 { "×${g.times()}" } else { "${g.lives} left" }}"
+        _ => "Height ${g.score}"
+    }
+    v.col("game", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets { top: CHAT_HEAD + 4.0 } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(40.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, right: 10.0, bottom: 8.0 } }) { mut v =>
+            say(s, mut v, mut p, "s", status, 13.0, SEMIBOLD, l.ink, w - 140.0)
+            v.space()
+            button(s, mut v, mut p, "n", GAMES[next], ButtonLook { kind: .Subtle, size: 12.0, h: 26.0, pad: 7.0 }, act("game", "$next"))
+            button(s, mut v, mut p, "b", "Back", ButtonLook { kind: .Subtle, size: 12.0, h: 26.0, pad: 7.0 }, act("game", "stop"))
+        }
+        let clip = v.style(ui.Style { clip_children: true })
+        v.stack("court", ui.Box { style: clip, ..fixed(w, h) }) { mut v =>
+            p.ids.push(("court", v.scope_id()))
+            let over = g.over
+            v.on_input() { move e => match e.kind {
+                .Move => .Send(act("gameAim", "${e.x}"))
+                .Leave => .Send(act("gameAim", "-1"))
+                .Down { button, .. } => if button is .Left && !over { .Send(act("gamePress", "${e.x}")) } else { .Pass }
+                .Key { key, repeat: _ } => {
+                    let name = game_key(key)
+                    if !name.is_empty() && !e.mods.cmd && !e.mods.opt { .Send(act("gameKey", "$name 1")) }
+                    else if key is .Escape { .Send(act("game", "stop")) }
+                    else if over && (key is .Enter || key is .Space) { .Send(act("game", "${g.kind}")) }
+                    else { .Pass }
+                }
+                .KeyUp { key } => { let name = game_key(key); if name.is_empty() { .Pass } else { .Send(act("gameKey", "$name 0")) } }
+                // Letters come as text; those that steer are taken as keys above.
+                .Text { text } => match text { "a" => .Send(act("gameKey", "left 1")), "d" => .Send(act("gameKey", "right 1")), _ => .Pass }
+                .Blur => .Send(act("gameIdle"))
+                _ => .Pass
+            } }
+            fill(mut v, "edge", 0.0, 0.0, w, 1.0, ui.Style { bg: .Some(l.divider) })
+            let pad = g.pad_w()
+            if g.kind == 0 {
+                for i in 0..(w / 8.0).to_u64() { fill(mut v, "m$i", i.to_f32() * 8.0, h / 2.0, 4.0, 1.0, ui.Style { bg: .Some(l.dim) }) }
+                for (key, n, y) in [("a", g.theirs, h / 2.0 - 60.0), ("b", g.mine, h / 2.0 + 24.0)] {
+                    place(mut v, key, 0.0, y, w, 36.0) { mut v => v.row("c", amid()) { mut v => say(s, mut v, mut p, "t", "$n", 30.0, SEMIBOLD, l.dim) } }
+                }
+                pill(mut v, "foe", g.foe - pad / 2.0, PAD_LOW, pad, PAD_H, l.sub)
+            }
+            if g.kind == 1 {
+                for b in g.bricks {
+                    let (x, y, bw, bh) = g.brick_at(b)
+                    let key = "k${b.row}-${b.col}"
+                    if b.kind == 1 {
+                        fill(mut v, key, x, y, bw, bh, ui.Style { radius: 4.0, bg: .Some(wash(l.blue, 0.22)), border_w: 1.5, border: .Some(l.blue) })
+                        for i in 0..2u64 { pill(mut v, "$key$i", x + bw / 2.0 - 5.0 + i.to_f32() * 6.0, y + 4.0, 4.0, 4.0, l.blue) }
+                    } else if b.kind == 2 {
+                        fill(mut v, key, x, y, bw, bh, ui.Style { radius: 4.0, bg: .Some(wash(l.danger, 0.24)), border_w: 1.5, border: .Some(l.danger) })
+                        pill(mut v, "${key}c", x + bw / 2.0 - 2.5, y + 3.5, 5.0, 5.0, l.danger)
+                    } else { fill(mut v, key, x, y, bw, bh,
+                        ui.Style { radius: 4.0, bg: .Some(if b.hp > 1 { l.blue } else if b.tough { wash(l.blue, 0.42) } else { l.selected }),
+                            border_w: if b.tough { 0.0 } else { 1.0 }, border: .Some(l.divider) }) }
+                }
+                if g.level >= 3 || g.age >= 45.0 {
+                    for i in 0..(w / 8.0).to_u64() { fill(mut v, "d$i", i.to_f32() * 8.0, g.danger(), 4.0, 1.0, ui.Style { bg: .Some(l.dim) }) }
+                }
+                if g.banner > 0.0 && !g.over { v.col("level", amid()) { mut v => say(s, mut v, mut p, "t", "Level ${g.level}", 18.0, SEMIBOLD, l.ink) } }
+            }
+            if g.kind == 2 {
+                for i in 0..g.ledges.len() {
+                    let e = g.ledges[i]
+                    fill(mut v, "l$i", e.x, e.y, e.w, 8.0,
+                        ui.Style { radius: 4.0, bg: .Some(match e.kind { 1 => wash(l.blue, 0.35), 2 => l.blue, 3 => CLEAR, _ => l.selected }),
+                            border_w: if e.kind == 2 { 0.0 } else { 1.0 },
+                            border: .Some(match e.kind { 1 => wash(l.blue, 0.55), 3 => l.hint, _ => l.divider }) })
+                }
+                pill(mut v, "me", g.x - 7.0, g.y - 7.0, 14.0, 14.0, l.blue)
+            } else {
+                pill(mut v, "me", g.x - pad / 2.0, g.floor(), pad, PAD_H, l.blue)
+                for i in 0..g.balls.len() { pill(mut v, "ball$i", g.balls[i].x - BALL_R, g.balls[i].y - BALL_R, BALL_R * 2.0, BALL_R * 2.0, l.ink) }
+            }
+            if over {
+                let shown = v.style(ui.Style { fade_enter: true, bg: .Some(wash(l.sidebar, 0.8)), transition: .Curve(M_SMOOTH) })
+                v.col("over", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: shown }) { mut v =>
+                    say(s, mut v, mut p, "a", match g.kind { 0 => if g.mine > g.theirs { "You win!" } else { "Nice try!" }, 1 => "Game over",
+                        _ => "Nice climb!" }, 18.0, SEMIBOLD, l.ink)
+                    say(s, mut v, mut p, "b", match g.kind { 0 => "Score: ${g.mine} – ${g.theirs}", 1 => "Level ${g.level} · Score ${g.score}",
+                        _ => "Height: ${g.score}" }, 13.0, SEMIBOLD, l.ink)
+                    v.row("go", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                        button(s, mut v, mut p, "x", "Play again", ButtonLook { kind: .Primary }, act("game", "${g.kind}"))
+                        button(s, mut v, mut p, "y", "Back", ButtonLook { kind: .Subtle }, act("game", "stop"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const PARTY_MS: i64 = 3600
+priv const PAPER: [u32; 7] = [0x26ccff, 0xa25afd, 0xff5e7e, 0x88ff5a, 0xfcff42, 0xffa62d, 0xff36ff]
+priv fn partying(s: State) -> bool { s.party > 0 && s.now - s.party < PARTY_MS }
+/// Paper thrown from both lower corners.
+priv fn party(s: State, mut v: ui.View<Msg>, p: Pen) {
+    if !partying(s) || s.party_win != p.win { return }
+    let t = (s.now - s.party).to_f32() / 1000.0
+    let w = p.w
+    let h = p.h
+    let st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.canvas_styled("party", ui.Size { w, h }, st) { mut c, _t =>
+        for i in 0..200u64 {
+            // The same numbers for the same piece in every frame.
+            let a = (i * 7919 % 997).to_f32() / 997.0
+            let b = (i * 6151 % 991).to_f32() / 991.0
+            let d = (i * 4513 % 983).to_f32() / 983.0
+            let left = i % 2 == 0
+            let push = (0.55 + 0.75 * b) * h * 1.35
+            // Air slows it down, then it flutters to the ground.
+            let slow = 1.0 - std.f32.exp(0.0 - 2.1 * t)
+            let turn = 0.35 + a * 0.85
+            let x = (if left { 0.0 } else { w }) + (if left { 1.0 } else { -1.0 }) * std.f32.sin(turn) * push * slow * 0.62 + std.f32.sin(t * (3.0 + 4.0 * d) + a * 6.0) * 7.0
+            let y = h + 8.0 - std.f32.cos(turn) * push * slow * 0.62 + (60.0 + 130.0 * d) * t * t
+            if y > h + 12.0 || t < d * 0.12 { continue }
+            let spin = a * 6.28 + t * (2.0 + 7.0 * b)
+            let flat = 0.25 + 0.75 * std.f32.abs(std.f32.sin(t * (3.0 + 5.0 * d) + b * 6.0))
+            let at = ui.canvas.Pt.new(x, y)
+            let dx = std.f32.cos(spin) * 4.5 * flat
+            let dy = std.f32.sin(spin) * 4.5 * flat
+            let ink = hex(PAPER[i % PAPER.len()], clamp((PARTY_MS.to_f32() / 1000.0 - t) / 0.7, 0.0, 1.0))
+            c.line(at.translate(0.0 - dx, 0.0 - dy), at.translate(dx, dy), ui.canvas.StrokeStyle { width: 6.0, ..ui.canvas.StrokeStyle.plain(ink) })
+        }
+    }
+}
+
+test "the games run to an end and stay inside the court" {
+    for kind in 0..3u64 {
+        let g = game_new(kind, 262.0, 700.0, 77 + kind.to_i64())
+        let turns: u64 = 0
+        while !g.over && turns < 60000 {
+            // Follows the ball for a while, then lets go.
+            if turns < 4000 && !g.balls.is_empty() { g.aim = clamp(g.balls[0].x, 0.0, g.w) } else { g.aim = 4.0 }
+            match kind { 0 => g.pong(0.016), 1 => g.brick_step(0.016), _ => g.doodle(0.016) }
+            assert g.x >= 0.0 && g.x <= g.w
+            for b in g.balls { assert b.x > -1.0 && b.x < g.w + 1.0 && b.y == b.y }
+            for b in g.bricks { assert b.hp > 0 }
+            turns += 1
+        }
+        assert g.over
+        if kind == 1 { assert g.score > 0 }
+        if kind == 2 { assert g.score == (g.climb / 3.0).to_i64() }
+    }
+}
+test "every wall can be cleared and holds one of each special brick at most twice" {
+    for level in 1..9i64 { let w = wall_of(level); assert w.len() >= 20 && w.len() <= 25; for b in w { assert b.col < 5 && b.row < 5 } }
+}

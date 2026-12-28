@@ -1,0 +1,145 @@
+namespace bleeper
+
+priv const ROW: f32 = 28.0
+priv fn entry_h(e: Entry) -> f32 { match e.kind { 1 => 9.0, 2 => 24.0, _ => ROW } }
+/// How tall a menu stands: one that does not fit its window scrolls.
+priv fn menu_shown(s: State, m: Menu) -> f32 { min(menu_h(m), max(80.0, s.shape(s.menu_win).h - 12.0)) }
+priv fn menu_h(m: Menu) -> f32 { let h: f32 = 10.0; for e in m.entries { h += entry_h(e) }; h }
+
+priv fn show_menu(mut s: State, move entries: Vec<Entry>, x: f32, y: f32, w: f32, above: f32 = 0.0) {
+    s.menus.clear()
+    s.menu_win = s.here.clone()
+    let size = s.shape(s.here)
+    // Separators only stand between entries.
+    let clean: Vec<Entry> = []
+    for e in entries {
+        if e.kind == 1 && (clean.is_empty() || clean[clean.len() - 1].kind == 1) { continue }
+        clean.push(e.clone())
+    }
+    while !clean.is_empty() && clean[clean.len() - 1].kind == 1 { let _ = clean.pop() catch { NotFound { .. } => break } }
+    if clean.is_empty() { return }
+    let m = Menu { x, y, w, entries: move clean, above }
+    let h = menu_shown(s, m)
+    to_top(mut s, "menu0")
+    if m.y + h > size.h - 6.0 { m.y = if above > 0.0 && above - h > 6.0 { above - h } else { max(6.0, size.h - h - 6.0) } }
+    if m.x + w > size.w - 6.0 { m.x = max(6.0, size.w - w - 6.0) }
+    if m.x < 6.0 { m.x = 6.0 }
+    s.menus.push(move m)
+}
+priv fn hover_menu(mut s: State, depth: u64, ix: u64, at: f32 = -1.0) {
+    if depth >= s.menus.len() || ix >= s.menus[depth].entries.len() { return }
+    if s.menus[depth].on == ix.to_i64() { return }
+    s.menus[depth].on = ix.to_i64()
+    while s.menus.len() > depth + 1 { let _ = s.menus.pop() catch { NotFound { .. } => break } }
+    let e = s.menus[depth].entries[ix].clone()
+    if e.children.is_empty() { return }
+    let base = s.menus[depth].clone()
+    let size = s.shape(s.menu_win)
+    let y = base.y + 5.0
+    for i in 0..ix { y += entry_h(base.entries[i]) }
+    if at >= 0.0 { y = at }
+    let w: f32 = 230.0
+    let m = Menu { x: if base.x + base.w + w - 4.0 > size.w - 6.0 { base.x - w + 4.0 } else { base.x + base.w - 4.0 }, y: y - 5.0, w,
+        entries: e.children.clone() }
+    let h = menu_shown(s, m)
+    to_top(mut s, "menu${depth + 1}")
+    if m.y + h > size.h - 6.0 { m.y = max(6.0, size.h - h - 6.0) }
+    s.menus.push(move m)
+}
+/// Arrow keys, Enter and Escape while a menu is open. True when it used the key.
+priv fn menu_key(mut s: State, name: str) -> bool needs { Wire } {
+    if s.menus.is_empty() { return false }
+    let depth = s.menus.len() - 1
+    let count = s.menus[depth].entries.len().to_i64()
+    let on = s.menus[depth].on
+    match name {
+        "Esc" => { let _ = s.menus.pop() catch { NotFound { .. } => return true } }
+        "Left" => { if depth > 0 { let _ = s.menus.pop() catch { NotFound { .. } => return true } } }
+        "Up" | "Down" => {
+            let step: i64 = if name == "Up" { -1 } else { 1 }
+            let i = if name == "Up" { max(on, 0) } else { on }
+            for _ in 0..count { i = floor_mod(i + step, count); if s.menus[depth].entries[i.to_u64()].kind == 0 { break } }
+            s.menus[depth].on = i
+            reveal(mut s, "menu$depth", i)
+        }
+        "Right" => {
+            if on >= 0 && !s.menus[depth].entries[on.to_u64()].children.is_empty() {
+                s.menus[depth].on = -1
+                hover_menu(mut s, depth, on.to_u64())
+                if s.menus.len() > depth + 1 { let _ = menu_key(mut s, "Down") }
+            }
+        }
+        "Return" => {
+            if on >= 0 {
+                if !s.menus[depth].entries[on.to_u64()].children.is_empty() { s.menus[depth].on = -1 }
+                apply(mut s, .Pick { depth, ix: on.to_u64() })
+            }
+        }
+        _ => {}
+    }
+    true
+}
+priv fn menus(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if s.menus.is_empty() || s.menu_win != p.win { return }
+    let l = p.look
+    let veil = v.style(ui.Style { overlay: true, fade_enter: true, fade_exit: true, enter_dy: 6.0, transition: .Curve(M_POP) })
+    v.stack("menus", ui.Box { style: veil, h: .Fill }) { mut v =>
+        layer(mut p, "menus", v.scope_id())
+        v.stack("away", ui.Box { h: .Fill }) { mut _v => {} }
+        v.on_input() { move e => match e.kind {
+            .Down { button: _, clicks: _ } => .Send(act("menuClose"))
+            .Wheel { .. } => .Take
+            _ => .Pass
+        } }
+        for d in 0..s.menus.len() {
+            let m = s.menus[d]
+            let h = menu_shown(s, m)
+            let sub_st = if d > 0 {
+                v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 4.0, transition: .Curve(M_QUICK) })
+            } else {
+                ui.StyleId.none()
+            }
+            let card = v.style(ui.Style { bg: .Some(l.floating), radius: 12.0, border_w: 1.0, border: .Some(l.outline), pad: ui.Insets.all(5.0),
+                clip_children: true, ..shadowed(l, 22.0) })
+            v.col_ix(d + 10, ui.Box { w: .Fixed(m.x + m.w), h: .Fixed(m.y + h), pad: ui.Insets { left: m.x, top: m.y }, style: sub_st }) { mut v =>
+                v.col("card", ui.Box { style: card, ..fixed(m.w, h) }) { mut v =>
+                    if h < menu_h(m) {
+                        let tall: Vec<f32> = [entry_h(e) for e in m.entries]
+                        vlist(s, mut v, mut p, "menu$d", m.w - 10.0, h - 10.0, tall) { mut v, mut p, i => menu_row(s, mut v, mut p, m, d, i) }
+                    } else { for i in 0..m.entries.len() { menu_row(s, mut v, mut p, m, d, i) } }
+                }
+            }
+        }
+    }
+    root_keys(mut v, "menus")
+}
+priv fn menu_row(s: State, mut v: ui.View<Msg>, mut p: Pen, m: Menu, d: u64, i: u64) {
+    let l = p.look
+    let e = m.entries[i]
+    let w = m.w - 10.0
+    if e.kind == 1 { v.col_ix(i, ui.Box { h: .Fixed(9.0), pad: ui.Insets.xy(8.0, 4.0) }) { mut v => rule(mut v, l, "r") }; return }
+    if e.kind == 2 {
+        v.row_ix(i, ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            say(s, mut v, mut p, "t", e.text, 11.0, SEMIBOLD, l.hint, w - 18.0)
+        }
+        return
+    }
+    let on = m.on == i.to_i64()
+    let color = if e.danger { l.danger } else { l.ink }
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(if on { l.hover } else { CLEAR }), transition: .Curve(M_QUICK) })
+    v.row_ix(i, ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Pick { depth: d, ix: i })
+        let room = w - 18.0
+        if e.check > 0 { v.col("c", fixed(15.0, 15.0)) { mut v => if e.check == 2 { glyph(mut v, "g", "check", 15.0, l.blue) } }; room -= 23.0 }
+        if !e.glyph.is_empty() { glyph(mut v, "i", e.glyph, 16.0, if e.danger { l.danger } else { l.sub }); room -= 24.0 }
+        let tail: f32 = if !e.children.is_empty() { 14.0 } else if e.key.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(e.key, font(11.0, REGULAR))) }
+        say(s, mut v, mut p, "t", e.text, 13.0, REGULAR, color, room - tail - 8.0)
+        v.space()
+        if !e.children.is_empty() {
+            glyph(mut v, "a", "chevron-right", 14.0, l.hint)
+        } else if !e.key.is_empty() {
+            say(s, mut v, mut p, "k", e.key, 11.0, REGULAR, l.hint)
+        }
+    }
+    v.on_input() { move ev => match ev.kind { .Move => if on { .Pass } else { .Send(.Hover { depth: d, ix: i, y: ev.rect.y }) }, _ => .Pass } }
+}

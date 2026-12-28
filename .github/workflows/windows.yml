@@ -1,0 +1,64 @@
+# Builds the Windows installer. `make release` takes it from here; nothing is
+# signed or published by this.
+name: Windows installer
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  programs:
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    timeout-minutes: 60
+    steps:
+      - name: Tools and libraries
+        run: |
+          dnf -y install --setopt=install_weak_deps=False git make patch which diffutils findutils gcc clang lld python3 curl bsdtar openssl zstd \
+            cairo pango librsvg2 qrencode-libs enchant2 gstreamer1 gstreamer1-plugins-base gtk3 webkit2gtk4.1
+      - uses: actions/checkout@v6
+      - name: Blood
+        run: |
+          curl -fsSL --retry 3 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
+          echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz' | sha256sum --check
+          mkdir -p /opt/blood && tar -xzf blood.tar.gz -C /opt/blood
+          echo /opt/blood >> "$GITHUB_PATH"
+      - name: Build
+        run: make windows BLEEPER_CLANG=/usr/bin/clang
+      - name: Pack
+        run: |
+          test "$GITHUB_REF_TYPE" != tag || test "$GITHUB_REF_NAME" = "v$(make -s print-version)"
+          make -s print-version > .build/win/version
+          tar -C .build/win -cf windows.tar app Bleeper.exe version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programs
+          path: windows.tar
+          retention-days: 1
+  installer:
+    needs: programs
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: programs
+      - name: Build the installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          mkdir tree | Out-Null
+          tar -xf windows.tar -C tree
+          curl.exe -fsSL --retry 3 -o inno.exe https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe
+          if ((Get-FileHash inno.exe).Hash -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') { throw 'Inno Setup is not the expected file.' }
+          Start-Process .\inno.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=C:\inno' -Wait
+          & C:\inno\ISCC.exe /Q "/DVersion=$((Get-Content tree\version).Trim())" "/DTree=$pwd\tree\app" "/O$pwd\out" tools\win\bleeper.iss
+          if ($LASTEXITCODE) { throw 'The installer was not built.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: out/*-Setup.exe

@@ -1,0 +1,208 @@
+namespace engine
+
+// Finding people: contacts of an account, its network's search, and the
+// chats that exist already.
+
+priv fn first_of(c: V, names: [str]) -> str { for n in names { let v = c.s(n); if !v.is_empty() { return v } }; "" }
+priv fn phone_number(text: str) -> str {
+    let digits = std.bytes.Bytes.new()
+    if text.len() < 4 || text.len() > 31 { return "" }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' || c == '+' && i == 0 { digits.push_byte(c) } else if c != ' ' && c != '(' && c != ')' && c != '-' { return "" }
+    }
+    digits.to_str() ?? ""
+}
+priv fn person_from(c: V) -> V {
+    let id = first_of(c, ["id", "user_id", "mxid", "identifier"])
+    let info = c.get("user_info")
+    let r = obj().ks("id", id).ks("name", or(first_of(c, ["name", "display_name", "displayname"]), or(first_of(info, ["name", "displayname"]), localpart(id))))
+        .ks("avatar", or(first_of(c, ["avatar_url", "avatar"]), first_of(info, ["avatar_url", "avatar"]))).ks("existing",
+            first_of(c, ["dm_room_mxid", "existing"]))
+    for k in ["username", "email", "phone", "mxid"] { if c.is(k, 's') { r.sets(k, c.s(k)) } }
+    for x in c.strs("identifiers") {
+        let value = after(x, ":")
+        if value.is_empty() { continue }
+        match before(x, ":") {
+            "tel" => r.sets("phone", value)
+            "mailto" => r.sets("email", value)
+            "twitter" | "discord" | "linkedin" | "instagram" | "telegram" | "tumblr" | "threads" => r.sets("username", value)
+            _ => {}
+        }
+    }
+    r.sets("hint", first_of(r, ["username", "phone", "email", "id"]))
+    r
+}
+priv fn person_fits(item: V, term: str, number: str) -> bool {
+    if term.is_empty() { return true }
+    for k in ["name", "id", "username", "phone", "email"] { if has_fold(item.s(k), term) { return true } }
+    !number.is_empty() && phone_number(item.s("phone")).contains(number)
+}
+priv fn active_account(e: Eng, a: V) -> bool { e.s.connected && !among(["LOGGED_OUT", "UNCONFIGURED", "DISABLED", "BAD_CREDENTIALS"], a.s("state")) }
+
+// A question has several parts under way; `left` counts them.
+pub struct ContactQuery {
+    left: i64 = 1
+    term: str
+    number: str
+    done: V
+    seen: Set<str> = Set.new()
+    results: V = V { kind: 'a' }
+    ok: bool = false
+    error: str = ""
+}
+priv fn ContactQuery.add(mut q: ContactQuery, me: str, move item: V, filter: bool) {
+    let id = item.s("id")
+    if id.is_empty() || id == me || filter && !person_fits(item, q.term, q.number) { return }
+    if q.seen.insert(move id) { q.results.add(move item) }
+}
+priv fn Eng.query_part(mut e: Eng, key: str, filter: bool = false) -> V {
+    e.s.queries.modify(key) { mut q => q.left += 1 }
+    job("people.part").ks("key", key).kb("filter", filter)
+}
+priv fn Eng.query_end(mut e: Eng, key: str) needs { All } {
+    let .Some(q) = e.s.queries.remove(key) else { return }
+    q.left -= 1
+    if q.left > 0 { e.s.queries.insert(key.clone(), move q); return }
+    e.answer(q.done, q.results, if q.ok || !q.results.is_empty() { "" } else { q.error })
+}
+/// People an account can write to. The job gets a list.
+pub fn Eng.query_contacts(mut e: Eng, account: V, text: str, search: bool, resolve: bool, move done: V) needs { All } {
+    let key = "q${e.next()}"
+    let term = text.trim()
+    let number = phone_number(term)
+    e.s.queries.insert(key.clone(), ContactQuery { term: term.clone(), number: number.clone(), done: move done })
+    let id = account.s("id")
+    let bridge = account.s("bridge")
+    let remote = login_id(account)
+    let caps = e.s.capabilities.get_cloned(bridge) ?? obj()
+    let options = caps.get("resolve_identifier")
+    let any = caps.is_empty()
+    let active = active_account(e, account)
+    if id == e.h.me {
+        if active && search && chars_in(term) >= 2 { let j = e.query_part(key); e.call("searchUserDirectory", [txt(term)], j) }
+    } else if !remote.is_empty() {
+        if any || options.b("contact_list") {
+            let cache = e.s.contacts.get_cloned(id) ?? obj()
+            let j = e.query_part(key, true)
+            if cache.i("loaded") > 0 && (now() - cache.i("loaded") < 90000 || !active) { e.resume(j, cache.get("rows"), "") }
+            else if active {
+                let waiting = e.s.waiting_contacts.remove(id) ?? []
+                waiting.push(move j)
+                let first = waiting.len() == 1
+                e.s.waiting_contacts.insert(id.clone(), move waiting)
+                if first { e.call("contactList", [txt(bridge), txt(remote)], job("people.list").ks("id", id)) }
+            } else { e.resume(j, arr(), "") }
+        }
+        if search && active && !term.is_empty() {
+            if any || options.b("search") { let j = e.query_part(key); e.call("searchUsers", [txt(bridge), txt(remote), txt(term)], j) }
+            let want = if number.is_empty() { term.clone() } else { number.clone() }
+            let ask = if !number.is_empty() {
+                "lookup_phone"
+            } else if want.contains("@") && !want.starts_with("@") {
+                "lookup_email"
+            } else {
+                "lookup_username"
+            }
+            if !number.is_empty() && options.b("any_phone") {
+                if want.len() >= 5 {
+                    let me = e.me()
+                    let _ = e.s.queries.modify(key) { mut q => q.add(me, person_from(obj().ks("name", want).ks("id", want).ks("phone", want)), false) }
+                }
+            }
+            else if resolve && want.len() > 2 && !want.contains(" ") && (any || options.b(ask)) {
+                let j = e.query_part(key)
+                e.call("resolveIdentifier", [txt(bridge), txt(remote), txt(want)], j)
+            }
+        }
+    }
+    e.query_end(key)
+}
+/// Looks for someone in every account, or in one. Results arrive as they come.
+pub fn Eng.lookup(mut e: Eng, text: str, account: str = "") needs { All } {
+    if !e.h.is_open() { return }
+    e.searching += 1
+    let turn = "${e.searching}"
+    let term = text.trim()
+    let direct = obj()
+    for id in e.s.all.ids {
+        let .Some(r) = e.s.all.rows.get_view(id) else { continue }
+        let peer = r.s("peer")
+        if !peer.is_empty() && !r.b("group") && !r.b("invited") && !r.b("hidden") && (account.is_empty() || r.s("account") == account) {
+            direct.sets("${r.s("account")}\n$peer", id)
+        }
+    }
+    let chosen = [a.clone() for a in e.s.accounts.items() if account.is_empty() || a.s("id") == account]
+    e.s.lookups.clear()
+    e.s.lookups.insert(turn.clone(),
+        obj().ki("left", chosen.len().to_i64() + 1).kv("direct", move direct).ks("term", term).kv("items", arr()).kv("seen", obj()))
+    let local = arr()
+    if account.is_empty() || account == e.h.me {
+        for c in e.h.contacts(term) { if network_id(e.ms(c.s("room"), "network")) == "beeper" { local.add(person_from(c)) } }
+        if term.starts_with("@") && term.len() > 1 && !term.contains(" ") && !term.contains("/") {
+            let id = if term.contains(":") { term.clone() } else { "$term:beeper.com" }
+            local.add(person_from(obj().ks("id", id).ks("name", id)))
+        }
+    }
+    for a in chosen {
+        e.query_contacts(a, term, true, !account.is_empty(), job("people.found").ks("turn", turn).ks("account", a.s("id")).ks("network", a.s("network")))
+    }
+    let me = e.h.me.clone()
+    e.found(turn, me, "beeper", local.items(), "")
+}
+priv fn Eng.found(mut e: Eng, turn: str, account: str, network: str, list: Vec<V>, why: str) needs { All } {
+    let Some(r) = e.s.lookups.remove(turn) else { return }
+    let r = move r
+    if !why.is_empty() { r.sets("error", why) }
+    let items = r.drop("items")
+    let seen = r.drop("seen")
+    for c in list {
+        if items.len() >= 500 { break }
+        let id = c.s("id")
+        let key = "$account\n$id"
+        if id.is_empty() || id == e.h.me || seen.has(key) { continue }
+        let room = c.s("existing")
+        if room.is_empty() { room = r.get("direct").s("$account\n${or(c.s("mxid"), id)}") }
+        seen.setb(key, true)
+        items.add(c.clone().ks("account", account).ks("network", network).ks("existing", room))
+    }
+    r.seti("left", r.i("left") - 1)
+    let last = r.i("left") <= 0
+    let shown = items.clone()
+    let term = r.s("term")
+    let error = r.s("error")
+    r.set("items", move items)
+    r.set("seen", move seen)
+    if !last { e.s.lookups.insert(turn.clone(), move r) }
+    e.chat("directory", [txt(term), move shown, yes(last), txt(error)])
+}
+pub fn Eng.people_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "part" => {
+            let key = j.s("key")
+            let .Some(q) = e.s.queries.remove(key) else { return }
+            if why.is_empty() {
+                let list = if v.kind == 'a' { v.items() } else if v.is("results", 'a') { v.list("results") } else { v.list("contacts") }
+                if v.is("id", 's') { list.push(v.clone()) }
+                q.ok = true
+                let filter = j.b("filter")
+                for x in list { q.add(e.h.me, if filter { x.clone() } else { person_from(x) }, filter) }
+            } else { q.error = why.clone() }
+            e.s.queries.insert(key.clone(), move q)
+            e.query_end(key)
+        }
+        "list" => {
+            let id = j.s("id")
+            let cache = e.s.contacts.get_cloned(id) ?? obj().kv("rows", arr())
+            if why.is_empty() {
+                cache.seti("loaded", now())
+                cache.set("rows", list_of([person_from(x) for x in (if v.kind == 'a' { v.items() } else { v.list("contacts") })]))
+                e.s.contacts.insert(id.clone(), cache.clone())
+            }
+            let rows = cache.get("rows")
+            for w in e.s.waiting_contacts.remove(id) ?? [] { e.resume(w, rows, if rows.is_empty() { why } else { "" }) }
+        }
+        "found" => e.found(j.s("turn"), j.s("account"), j.s("network"), v.items(), why)
+        _ => {}
+    }
+}

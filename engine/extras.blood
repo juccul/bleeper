@@ -1,0 +1,411 @@
+namespace engine
+
+// Custom emoji, GIFs, contact files, exports and media that can be seen a
+// limited number of times.
+
+pub fn message_emoji(html: str) -> V {
+    let out = arr()
+    let from: u64 = 0
+    while spot_from(html, "<img", from) is .Some(i) {
+        let .Some(end) = spot_from(html, ">", i) else { break }
+        let tag = html[i..end].clone()
+        from = end
+        if tag.contains("data-mx-emoticon") { out.add(obj().ks("src", attribute(tag, "src")).ks("name", or(attribute(tag, "title"), attribute(tag, "alt")))) }
+    }
+    out
+}
+/// The account's emoji, which it shares with Beeper's own apps.
+pub fn Eng.custom_emoji(e: Eng) -> V {
+    let pack = e.s.globals.get("m.image_pack")
+    let images = pack.get("images")
+    let common = pack.get2("pack", "usage")
+    let out = arr()
+    for k in sorted_keys(images) {
+        let x = images.get(k)
+        let usage = if x.has("usage") { x.get("usage") } else { common.clone() }
+        if x.s("url").starts_with("mxc://") && (usage.is_empty() || usage.holds("emoticon")) { out.add(obj().ks("name", k).ks("src", x.s("url"))) }
+    }
+    out
+}
+pub fn Eng.save_emoji(mut e: Eng, name: str, src: str) needs { All } {
+    if !e.s.connected { e.error("Reconnect before changing custom emoji."); return }
+    if !emoji_name(name) { e.error("Use letters, numbers, dashes or underscores in the emoji name."); return }
+    let pack = e.s.globals.get("m.image_pack")
+    if pack.kind != 'o' { pack = obj() }
+    let images = pack.get("images")
+    if images.kind != 'o' { images = obj() }
+    if src.is_empty() { let _ = images.drop(name) }
+    else if !src.starts_with("mxc://") { return }
+    else if images.has(name) { e.error("You already have a custom emoji named $name."); return }
+    else { images.set(name, obj().ks("url", src).kv("usage", texts(["emoticon"]))) }
+    pack.set("images", move images)
+    e.account_data("", "m.image_pack", pack, job("extras.emoji").ks("name", name).kb("removed", src.is_empty()).kv("pack", pack.clone()))
+}
+pub fn Eng.upload_emoji(mut e: Eng, name: str, path: str) needs { All } {
+    if !e.s.connected { e.error("Reconnect before adding custom emoji."); return }
+    let (w, h) = image_size(path)
+    if w < 1 || w > 1024 || h > 1024 || file_info(path).size > 1048576 { e.error("Choose an image under 1 MB and 1024 pixels."); return }
+    let rooms = e.s.rooms.keys()
+    if rooms.is_empty() { return }
+    e.call("beginFileUpload", [txt(rooms[0]), yes(true)], job("extras.upload").ks("name", name).ks("path", path))
+}
+/// A picture that moves and is small enough to play in a list.
+pub fn animated(url: str) -> bool needs { All } {
+    let path = if url.starts_with("file:") { local_file(url) } else { url.clone() }
+    if file_info(path).size >= 4194304 { return false }
+    let b = read_file(path, 4194304) ?? []
+    if b.len() < 32 { return false }
+    if contains_bytes(b.view_of()[0..6], "GIF8") {
+        // More than one picture: a second graphics control block follows.
+        let n: i64 = 0
+        for i in 0..b.len() - 3 { if b[i] == 0 && b[i + 1] == 0x21 && b[i + 2] == 0xf9 { n += 1; if n > 1 { return true } } }
+        return false
+    }
+    contains_bytes(b.view_of()[0..32], "WEBPVP8X") && b[20] & 2 != 0
+}
+pub fn Eng.blocked_chats(e: Eng) -> V {
+    let out = arr()
+    for id in e.s.all.ids { if e.rb(id, "blocked") && !e.rb(id, "hidden") { out.add(e.room(id)) } }
+    out
+}
+pub fn Eng.export_chat(mut e: Eng, title: str, text: str) -> str needs { All } {
+    let name = std.bytes.Bytes.new()
+    let short = left(simplified(title), 80)
+    for i in 0..short.len() {
+        let c = short.byte(i)
+        if c < 32 || "/\\:*?\"<>|".contains("${char_text(c)}") && c < 128 { name.push_byte('-') } else { name.push_byte(c) }
+    }
+    let folder = e.prefs.s("downloadFolder")
+    let path = "$folder/Bleeper export ${name.to_str() ?? "chat"} ${now()}.txt"
+    if text.is_empty() || folder.is_empty() || !make_folder(folder) || !write_private(path, std.bytes.of_str(text).view_of()) {
+        e.error("Couldn’t export these messages.")
+        return ""
+    }
+    path
+}
+priv fn char_text(c: u8) -> str { let b: Vec<u8> = [c]; utf8(b.view_of()) }
+
+// Contact files are written to the private outgoing folder and then attached.
+
+priv fn card_escape(s: str) -> str { s.replace("\\", "\\\\").replace("\n", "\\n").replace(",", "\\,").replace(";", "\\;") }
+priv fn card_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < s.len() { i += 1; let n = s.byte(i); out.push_byte(if n == 'n' || n == 'N' { '\n' } else { n }) } else { out.push_byte(c) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+pub fn Eng.contact_file(mut e: Eng, person: V) -> str needs { All } {
+    let name = left(simplified(person.s("name")), 200)
+    if name.is_empty() { return "" }
+    let text = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${card_escape(name)}\r\nN:${card_escape(after(name, " "))};${card_escape(before(name, " "))};;;\r\n"
+    if !person.s("phone").is_empty() { text = "${text}TEL;TYPE=CELL:${card_escape(person.s("phone"))}\r\n" }
+    if !person.s("email").is_empty() { text = "${text}EMAIL:${card_escape(person.s("email"))}\r\n" }
+    let id = person.s("id")
+    if id.ends_with(":beeper.com") { text = "${text}IMPP:matrix:u/${card_escape(skip_start(id, 1))}\r\n" }
+    text = "${text}END:VCARD\r\n"
+    let file = name.replace("/", "-")
+    while file.starts_with(".") { file = skip_start(file, 1) }
+    let folder = "${e.media_folder()}/outgoing/${uuid()}"
+    let path = "$folder/${or(left(file, 80), "Contact")}.vcf"
+    if !private_folder("${e.media_folder()}/outgoing") || !private_folder(folder) || !write_private(path, std.bytes.of_str(text).view_of()) {
+        e.error("Couldn’t save this contact.")
+        return ""
+    }
+    path
+}
+priv fn contacts_in(raw: str) -> Vec<V> {
+    let text = raw.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "")
+    let people: Vec<V> = []
+    let person = obj()
+    let details = arr()
+    for line in text.split("\n") {
+        let .Some(colon) = spot(line, ":") else { continue }
+        if colon < 1 { continue }
+        let key = std.text.upper(after_last(before(line[0..colon].clone(), ";"), "."))
+        let value = left(card_text(skip_start(line, colon + 1)).trim(), 500)
+        if key == "BEGIN" { person = obj(); details = arr() }
+        else if key == "END" {
+            if people.len() < 100 && (person.has("name") || !details.is_empty()) { people.push(person.clone().kv("details", details.clone())) }
+        }
+        else if value.is_empty() { continue }
+        else if key == "FN" { person.sets("name", value) }
+        else if key == "ORG" || key == "TITLE" { person.sets("work", value) }
+        else if details.len() < 40 && among(["TEL", "EMAIL", "URL"], key) {
+            details.add(obj().ks("type", low(key)).ks("value", if value.starts_with("tel:") { skip_start(value, 4) } else { value }))
+        }
+    }
+    people
+}
+pub fn Eng.open_contact(mut e: Eng, room: str, event: str) needs { All } {
+    e.load_media(room, event, job("extras.contact").ks("room", room).ks("event", event))
+}
+
+// GIFs come from a public catalogue through the library's process.
+
+priv fn catalog_url(url: str) -> bool {
+    let h = host_of(url)
+    h == "upload.wikimedia.org" || h.ends_with(".klipy.com") || h.ends_with(".klipy.co")
+}
+priv fn thumbnail_url(url: str) -> bool { url.starts_with("https://api.openverse.org/v1/images/") }
+priv fn gif_key() -> str needs { All } { std.sys.Env.var("BLEEPER_KLIPY_KEY") ?? "" }
+pub fn gif_provider() -> str needs { All } { if gif_key().is_empty() { "Openverse" } else { "KLIPY" } }
+pub fn Eng.gif_search(mut e: Eng, text: str, page: i64, request: i64) needs { All } {
+    if !e.h.is_open() { return }
+    let term = left(simplified(text), 160)
+    let key = gif_key()
+    let at = clamp(page, 1, 100)
+    let url = if !key.is_empty() {
+        "https://api.klipy.com/api/v1/${percent(key, "-._~")}${if term.is_empty() { "/gifs/trending" } else { "/gifs/search" }}?per_page=24&content_filter=high&page=$at"
+    } else { if term.is_empty() { term = "happy" }; "https://api.openverse.org/v1/images/?extension=gif&source=wikimedia&page_size=20&mature=false&page=$at" }
+    if !term.is_empty() { url = "$url&q=${percent(term, "-._~")}" }
+    e.call("catalog", [obj().ks("url", url).ki("max", 2097152)], job("extras.gifs").ki("request", request).ki("page", page).kb("klipy", !key.is_empty()))
+}
+priv fn Eng.gifs_found(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let doc = v.get("body")
+    let klipy = j.b("klipy")
+    let items = if klipy { doc.get("data").list("data") } else { doc.list("results") }
+    let out = arr()
+    for o in items {
+        let src = ""
+        let preview = ""
+        let caption = ""
+        if klipy {
+            for size in ["hd", "md", "sm", "xs"] {
+                let gif = o.get("file").get2(size, "gif")
+                if !catalog_url(gif.s("url")) { continue }
+                if src.is_empty() && gif.i("size") < 16777216 { src = gif.s("url") }
+                preview = gif.s("url")
+            }
+        } else {
+            if o.b("mature") || o.i("filesize") > 16777216 { continue }
+            src = o.s("url")
+            preview = o.s("thumbnail")
+            if !thumbnail_url(preview) { continue }
+            if o.s("license") != "cc0" && o.s("license") != "pdm" { caption = "${o.s("attribution")}\n${o.s("foreign_landing_url")}" }
+        }
+        if !catalog_url(src) || preview.is_empty() { continue }
+        out.add(obj().ks("url", src).ks("preview", preview).ks("name", o.s("title")).ks("caption", caption))
+    }
+    let more = if klipy { doc.b2("data", "has_next") } else { doc.i("page_count") > j.i("page") }
+    let status = v.i("status")
+    let error = if status == 429 {
+        "Too many searches. Please try again later."
+    } else if !why.is_empty() || status != 200 || doc.is_empty() {
+        "Couldn’t load GIFs from ${gif_provider()}. Try again."
+    } else {
+        ""
+    }
+    e.chat("gifResults", [num(j.i("request")), move out, yes(more), txt(error)])
+}
+pub fn cache_home() -> str needs { All } {
+    if std.os.target() is .Windows { return "${win_folder(1)}/Bleeper/Cache" }
+    let c = std.sys.Env.var("XDG_CACHE_HOME") ?? ""; if c.starts_with("/") { c } else { "${home()}/.cache" }
+}
+/// A small picture of a GIF, or nothing while it is fetched.
+pub fn Eng.gif_preview(mut e: Eng, src: str) -> str needs { All } {
+    if !e.h.is_open() || !catalog_url(src) && !thumbnail_url(src) { return "" }
+    let folder = "${cache_home()}/Bleeper/Bleeper/gifs"
+    let path = "$folder/${key_for(src)}"
+    if file_info(path).regular { return path }
+    if !make_folder(folder) { return "" }
+    e.call("catalog", [obj().ks("url", src).ki("max", 4194304).ks("file", path)], job("extras.preview").ks("src", src).ks("path", path))
+    ""
+}
+pub fn Eng.get_gif(mut e: Eng, src: str, request: i64) needs { All } {
+    if !e.h.is_open() || !catalog_url(src) { e.attachment_ready(request, "", "Invalid GIF link."); return }
+    let path = "${chop(e.recording_path(), 4)}.gif"
+    e.call("catalog", [obj().ks("url", src).ki("max", 16777216).ks("file", path)], job("extras.gif").ki("request", request).ks("path", path))
+}
+priv fn Eng.attachment_ready(mut e: Eng, request: i64, path: str, why: str) needs { All } { e.chat("attachmentReady", [num(request), txt(path), txt(why)]) }
+pub fn Eng.prepare_sticker(mut e: Eng, sticker: V, request: i64) needs { All } {
+    let src = sticker.s("src")
+    let m = e.h.find(sticker.s("room"), sticker.s("id"))
+    let file = m.content.get("file")
+    let j = job("extras.sticker").ki("request", request)
+    if !e.s.connected || src.is_empty() || src.starts_with("file:") && (m.kind() != "sticker" || src != media_url(m.content)) {
+        e.resume(j, txt(""), "")
+        return
+    }
+    let got = e.fetch(src, file.object(), true, j.clone())
+    if got.is_empty() && !e.s.transfers.contains(src) { e.resume(j, txt(""), "") }
+}
+
+// Media that may be seen a limited number of times. It is kept in memory
+// only, and opening it is reported before it is shown.
+
+pub fn Eng.limit_update(mut e: Eng, room: str, event: str, remaining: i64) needs { All } {
+    if event.is_empty() || !e.h.limit_views(room, event, remaining) { return }
+    e.later(job("extras.limit").ks("room", room).ks("event", event))
+}
+/// Windows has no files without a name, so there it is one that goes with the view.
+priv fn limited_file(token: str) -> str needs { All } { "${runtime_folder()}/view-$token" }
+pub fn Eng.drop_limited(mut e: Eng) needs { All } {
+    if e.s.limited_fd >= 0 { let _ = Sys.close(e.s.limited_fd) }
+    if std.os.target() is .Windows && !e.s.limited.s("token").is_empty() { let _ = delete_file(limited_file(e.s.limited.s("token"))) }
+    e.s.limited_fd = -1
+    e.s.limited = obj()
+}
+priv fn Eng.limited_ended(mut e: Eng, why: str) needs { All } {
+    let token = e.s.limited.s("token")
+    e.drop_limited()
+    e.chat("limitedClosed", [txt(token), txt(why)])
+}
+priv fn Eng.limited_changed(mut e: Eng, room: str, event: str) needs { All } {
+    let v = e.s.limited.clone()
+    if v.s("room") == room && v.s("event") == event && !v.b("viewed") && !v.b("requesting") {
+        e.limited_ended("This attachment has changed. Check its remaining views.")
+    }
+    e.dirty(room, true)
+    e.history_changed(room, event)
+}
+pub fn Eng.open_limited(mut e: Eng, room: str, event: str) -> str needs { All } {
+    if !e.s.limited.is_empty() { e.error("Close the current photo or video first."); return "" }
+    if !e.s.connected || !e.known(room) { e.error("Reconnect to open this attachment."); return "" }
+    let m = e.h.find(room, event)
+    let limit = e.h.limit(room, event)
+    let count = limit.i("remaining")
+    if m.sender == e.h.me || m.redacted || m.kind() != "limited" || count < 1 { e.error("This attachment is no longer available."); return "" }
+    let info = e.room(room)
+    if info.b("blocked") || info.b("request") { e.error("Accept the chat before opening this attachment."); return "" }
+    let account = e.account(info.s("account"))
+    let bridge = account.s("bridge")
+    let remote = login_id(account)
+    if bridge.is_empty() || remote.is_empty() { e.error("Reconnect the original chat account to view this attachment."); return "" }
+    let src = media_url(m.content)
+    let file = m.content.get("file")
+    let place = after(src, "://")
+    if !pack_media(src) || before(place, "/").is_empty() || place.contains("@") || after(place, "/").is_empty() || place.contains("..")
+            || !file.is_empty() && !sealed(file, src) {
+        e.error("This attachment can’t be opened.")
+        return ""
+    }
+    let rule = m.content.get("com.beeper.view_limited")
+    if rule.s("type") == "count" { rule.seti("count", count) }
+    let name = cstr("bleeper-view")
+    let token = uuid()
+    let fd: i32 = -1
+    if std.os.target() is .Windows { let at = cstr(limited_file(token)); fd = Sys.open(at.view_of(), 2 + 64, 0o600) } else { fd = Sys.memfd(name.view_of(), 1) }
+    if fd < 0 { e.error("Couldn’t open a private media buffer."); return "" }
+    let path = if std.os.target() is .Windows { limited_file(token) } else { "/proc/${Sys.getpid()}/fd/$fd" }
+    e.s.limited_fd = fd
+    e.s.limited = obj().ks("room", room).ks("event", event).ks("token", token).ks("bridge", bridge).ks("remote", remote).kv("limit", move rule)
+        .ki("remaining", count).ki("duration", limit.i("duration"))
+    e.call("downloadFileWithParams",
+        [txt(src), txt(if file.is_empty() { "" } else { file.raw() }), txt(path), txt("{\"com.beeper.interactive_download_request\":\"true\"}")],
+        job("extras.loaded").ks("token", token).ks("path", path))
+    token
+}
+/// Called once the media could be read, so that a failure uses no view.
+pub fn Eng.present_limited(mut e: Eng, token: str) needs { All } {
+    let v = e.s.limited.clone()
+    if v.is_empty() || v.s("token") != token || !v.b("ready") || v.b("requesting") || v.b("viewed") { return }
+    let room = v.s("room")
+    let event = v.s("event")
+    if e.h.limit(room, event).i("remaining") != v.i("remaining") || !e.s.connected || e.h.find(room, event).redacted {
+        e.limited_ended("This attachment is no longer available.")
+        return
+    }
+    e.s.limited.setb("requesting", true)
+    e.call("viewLimitedMedia", [v.get("bridge"), v.get("remote"), v.get("event"), txt(v.get("limit").raw())], job("extras.viewed").kv("view", v))
+}
+pub fn Eng.close_limited(mut e: Eng, token: str) needs { All } {
+    if e.s.limited.is_empty() || e.s.limited.s("token") != token { return }
+    if e.s.limited.b("requesting") && !e.s.limited.b("viewed") { e.s.limited.setb("closed", true) } else { e.drop_limited() }
+}
+priv fn Eng.limited_viewed(mut e: Eng, v: V, why: str) needs { All } {
+    let token = v.s("token")
+    let mine = e.s.limited.s("token") == token
+    let showing = mine && !e.s.limited.b("closed")
+    if mine && !showing { e.drop_limited() }
+    if !why.is_empty() { if showing { e.limited_ended("The chat network couldn’t open this attachment.") }; return }
+    if showing { e.s.limited.setb("viewed", true) }
+    let room = v.s("room")
+    let event = v.s("event")
+    let saved = e.h.db.begin()
+    if saved { e.h.limit_views(room, event, v.i("remaining") - 1); saved = e.h.commit() }
+    if !saved { if showing { e.limited_ended("Couldn’t save the view. Try again.") }; return }
+    e.limited_changed(room, event)
+    if !showing { return }
+    let ms = v.i("duration")
+    e.chat("limitedViewed", [txt(token), num(ms)])
+    if ms > 0 { e.after(ms, job("extras.expire").ks("token", token)) }
+}
+
+pub fn Eng.extras_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "fonts" => { let _ = e.run(font_search(), job("extras.fontsFound"), "", 20000) }
+        "fontsFound" => if v.i("code") == 0 { fonts_keep(script_fonts(v.s("out"))) }
+        "emoji" => {
+            if !why.is_empty() { e.error(why); return }
+            e.parse_account("m.image_pack", j.get("pack"))
+            e.notice(if j.b("removed") { "Removed :${j.s("name")}:" } else { "Added emoji :${j.s("name")}:" })
+        }
+        "upload" => {
+            let src = v.str()
+            if !why.is_empty() || src.is_empty() { e.error(or(why, "The upload couldn’t start.")); return }
+            e.call("completeFileUpload", [txt(src), txt(mime_of(j.s("path"))), j.get("name"), j.get("path")],
+                j.clone().ks("do", "extras.uploaded").ks("src", src))
+        }
+        "uploaded" => if !why.is_empty() || v.has("key") {
+            e.error(or(why, "This image can’t be used as an emoji."))
+        } else {
+            e.save_emoji(j.s("name"), j.s("src"))
+        }
+        "contact" => {
+            let people = if file_info(v.str()).size > 1048576 { [] } else { contacts_in(read_text(v.str(), 1048576)) }
+            if people.is_empty() {
+                e.error(or(why, "This contact file is empty or can’t be read."))
+            } else {
+                e.chat("contactOpened", [j.get("room"), j.get("event"), list_of(move people)])
+            }
+        }
+        "gifs" => e.gifs_found(j, v, why)
+        "preview" => if why.is_empty() && v.i("status") == 200 {
+            e.chat("mediaReady", [j.get("src"), j.get("path")])
+        } else {
+            e.chat("mediaError", [j.get("src"), txt("Couldn’t load this preview.")])
+        }
+        "gif" => {
+            let path = j.s("path")
+            if !why.is_empty() || v.i("status") != 200 || !contains_bytes(read_start(path, 4).view_of(), "GIF8") {
+                delete_file(path)
+                e.attachment_ready(j.i("request"), "", "This GIF couldn’t be downloaded. Try a different one.")
+                return
+            }
+            let (w, h) = image_size(path)
+            if w < 1 || w * h > 16777216 {
+                delete_file(path)
+                e.attachment_ready(j.i("request"), "", "This GIF is too large to display.")
+            } else {
+                e.attachment_ready(j.i("request"), path, "")
+            }
+        }
+        "sticker" => {
+            let path = v.str()
+            let ok = !path.is_empty() && mime_of(path).starts_with("image/")
+            e.attachment_ready(j.i("request"), if ok { path } else { "" }, if ok { "" } else { "Sticker unavailable. Check your connection or message keys." })
+        }
+        "limit" => e.limited_changed(j.s("room"), j.s("event"))
+        "loaded" => {
+            if e.s.limited.s("token") != j.s("token") { return }
+            if !why.is_empty() || read_start(j.s("path"), 1).is_empty() { e.limited_ended("The attachment couldn’t be loaded. No view was used."); return }
+            e.s.limited.setb("ready", true)
+            e.chat("limitedLoaded", [j.get("token"), txt(file_url(j.s("path")))])
+        }
+        "viewed" => e.limited_viewed(j.get("view"), why)
+        "expire" => if e.s.limited.s("token") == j.s("token") { e.limited_ended("") }
+        _ => {}
+    }
+}
+
+test "contact cards are read and written" {
+    let c = contacts_in("BEGIN:VCARD\r\nFN:Ann\\, B\r\nitem1.TEL;TYPE=CELL:tel:+49\r\nEMAIL:a@b\r\n .c\r\nEND:VCARD\r\n")
+    assert c.len() == 1 && c[0].s("name") == "Ann, B" && c[0].list("details")[0].s("value") == "+49" && c[0].list("details")[1].s("value") == "a@b.c"
+    assert card_text(card_escape("a;b\\c\nd")) == "a;b\\c\nd"
+    assert message_emoji("<b>x</b><img data-mx-emoticon src=\"mxc://a/b\" title=\":cat:\">").items()[0].s("name") == ":cat:"
+    assert catalog_url("https://static.klipy.com/a.gif") && !catalog_url("https://klipy.com.evil.org/a.gif") && emoji_name("a_b") && !emoji_name("a b")
+}

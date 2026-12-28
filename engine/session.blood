@@ -1,0 +1,443 @@
+namespace engine
+
+// The session with Beeper's client library: signing in, staying connected,
+// and verifying this device.
+
+pub struct Gate {
+    profile: str = ""
+    initialized: bool = false
+    ready: bool = false
+    checking: bool = false
+    entering: bool = false
+    verified: bool = false
+    leaving: bool = false
+    failures: i64 = 0
+    reconnecting: bool = false
+    txn: str = ""
+    image: str = ""
+    recovery: str = ""
+    restoring: bool = false
+    waiting: bool = false
+    backup: bool = false
+    backed_up: bool = false
+    /// The window has its chats. Until then the library waits.
+    shown: bool = false
+    /// Who this computer was signed in as, until those chats are open.
+    last: V = nil()
+    /// Counts sign-ins, so answers meant for an earlier one are dropped.
+    turn: i64 = 0
+}
+priv fn Eng.profile_folder(e: Eng) -> str needs { All } { "${data_home()}/sdk/${e.gate.profile}" }
+priv fn Eng.forget_profile(mut e: Eng) needs { All } { e.conf.drop("sdkDevice"); e.conf.drop("sdkUser"); e.save_conf() }
+priv fn Eng.saved_profile(e: Eng) -> str { e.conf.s("sdkDevice") }
+priv fn Eng.step(e: Eng, name: str) -> V { job("session.$name").ki("turn", e.gate.turn) }
+/// Whether a session with the library is open or being opened.
+priv fn Eng.hosted(e: Eng) -> bool { !e.gate.profile.is_empty() }
+
+pub fn Eng.close_sdk(mut e: Eng, erase: bool) needs { All } {
+    for name in ["session.online", "session.reconnect", "session.verify"] { e.cancel(name) }
+    let folder = e.profile_folder()
+    let profile = e.gate.profile.clone()
+    e.gate = Gate { turn: e.gate.turn + 1 }
+    e.sdk_close()
+    if erase && is_uuid(low(profile)) {
+        let gone: Option<()> = try std.sys.Fs.remove_tree(folder)
+        let _ = gone
+        if e.saved_profile() == profile { e.forget_profile() }
+    }
+}
+priv fn Eng.end_sdk(mut e: Eng, why: str) needs { All } {
+    if e.gate.leaving { return }
+    e.gate.leaving = true
+    let j = e.step("ended").ks("why", why)
+    e.after(0, j, "", true)
+}
+/// The library's process stopped, or it lost its session.
+pub fn Eng.connection_lost(mut e: Eng) needs { All } {
+    if e.gate.leaving || !e.hosted() || e.gate.reconnecting { return }
+    e.cancel("session.online")
+    e.gate.checking = false
+    e.gate.ready = false
+    if !e.gate.initialized { e.error("Couldn’t open the Beeper client. Try signing in again."); return }
+    e.interrupted()
+    e.push("offline")
+    if !e.gate.txn.is_empty() || e.gate.waiting || e.gate.restoring {
+        e.clear_verification()
+        e.gate.waiting = false
+        e.gate.restoring = false
+        e.push("recoveryFailed", "Verification was interrupted. Try again once you’re online.")
+    }
+    if e.gate.failures == 0 { e.error("Connection interrupted. Reconnecting…") }
+    let ms: i64 = 900
+    for _k in 0..min(e.gate.failures, 5) { ms *= 2 }
+    e.gate.failures += 1
+    e.gate.reconnecting = true
+    let j = e.step("reconnect")
+    e.after(ms, j, "session.reconnect", true)
+}
+priv fn Eng.reconnect(mut e: Eng) needs { All } {
+    e.cancel("session.reconnect")
+    e.gate.reconnecting = false
+    if e.gate.leaving || !e.hosted() || !e.gate.initialized { return }
+    e.sdk_close()
+    let folder = e.profile_folder()
+    let j = e.step("reopened")
+    e.sdk_open(folder, j)
+}
+priv fn Eng.check_later(mut e: Eng, ms: i64) needs { All } { let j = e.step("check"); e.after(ms, j, "session.online", true) }
+priv fn Eng.check_session(mut e: Eng) needs { All } {
+    e.cancel("session.online")
+    if !e.hosted() || !e.gate.initialized || e.gate.leaving || e.gate.checking || e.sdk_paused() { return }
+    e.gate.checking = true
+    let j = e.step("checked")
+    e.call("checkSession", [], j)
+}
+pub fn Eng.storage_changed(mut e: Eng, paused: bool) needs { All } {
+    if e.gate.leaving { return }
+    if paused {
+        e.cancel("session.online")
+        e.set_online(false)
+        e.push("offline")
+        e.error("Sync paused. Bleeper will retry saving your messages. Check available disk space.")
+    } else { e.check_later(1250) }
+}
+priv fn Eng.sdk_state(mut e: Eng, state: V) needs { All } {
+    if !e.hosted() || e.gate.leaving { return }
+    if state.b("crashed") { e.connection_lost(); return }
+    let user = state.s("user_id")
+    let device = state.s("device_id")
+    if user.is_empty() || device.is_empty() {
+        if e.gate.initialized && !e.gate.reconnecting { e.connection_lost() }
+        return
+    }
+    if e.gate.initialized && (user != e.h.me || device != e.s.device) { e.end_sdk("expired"); return }
+    if !e.gate.initialized {
+        e.gate.initialized = true
+        e.conf.sets("sdkDevice", e.gate.profile)
+        e.conf.set("sdkUser", obj().ks("profile", e.gate.profile).ks("user", user).ks("device", device))
+        e.save_conf()
+        if !e.initialize(user, device) {
+            e.gate.leaving = true
+            let j = e.step("abandoned")
+            e.after(0, j, "", true)
+            return
+        }
+        e.push("sdkConnected", user)
+        e.check_later(1250)
+    }
+    e.api_state(state)
+    e.gate.verified = state.b("verified")
+    e.gate.backup = state.b("key_backup")
+    e.gate.backed_up = state.b("key_backup_exists") || e.gate.backup
+    // An emoji or QR exchange can finish well before the other device sends
+    // the backup secret. Wait for the library to report a usable backup.
+    if e.gate.waiting && e.gate.backup { e.restore_history(0) }
+    if !e.gate.verified && !e.gate.backup && state.b("cross_signing") && state.b("initialized") && !e.gate.entering && !e.gate.waiting && !e.gate.restoring
+            && e.gate.txn.is_empty() {
+        e.gate.entering = true
+        e.push("locked")
+    }
+    if state.b("subscription_required") && !e.gate.ready { e.error("This account needs a subscription. Check your Beeper plan.") }
+}
+priv fn Eng.clear_verification(mut e: Eng) { e.cancel("session.verify"); e.gate.txn = ""; e.gate.image = "" }
+priv fn Eng.verify_until(mut e: Eng) needs { All } { let j = e.step("verifyExpired"); e.after(120000, j, "session.verify", true) }
+priv fn Eng.await_backup(mut e: Eng) needs { All } {
+    if !e.hosted() || e.gate.waiting || e.gate.restoring { return }
+    e.push("verified")
+    e.gate.waiting = true
+    if e.gate.backup { e.restore_history(0); return }
+    e.verify_until()
+    // A new account may not have a key backup yet. Allow time to discover an
+    // existing one before checking the local keys.
+    let j = e.step("backupCheck")
+    e.after(5000, j, "", true)
+}
+priv fn Eng.restore_history(mut e: Eng, attempt: i64) needs { All } {
+    if !e.hosted() || e.gate.leaving || attempt == 0 && e.gate.restoring { return }
+    e.cancel("session.verify")
+    e.gate.waiting = false
+    e.gate.restoring = true
+    let j = e.step("synced").ki("attempt", attempt)
+    if e.gate.backed_up { e.call("syncKeyBackupOnce", [], j) } else { e.resume(j, nil(), "") }
+}
+priv fn Eng.restore_again(mut e: Eng, attempt: i64) needs { All } {
+    if attempt < 3 {
+        let j = e.step("restoreAgain").ki("attempt", attempt + 1)
+        e.after(if attempt == 0 { 650 } else if attempt == 1 { 1300 } else { 2600 }, j, "", true)
+    } else {
+        e.gate.restoring = false
+        e.push("recoveryFailed", "Device verified. Reconnect and retry downloading your message keys.")
+    }
+}
+priv fn Eng.replied(e: Eng) -> V { e.step("replied").ks("txn", e.gate.txn) }
+pub fn Eng.sdk_event(mut e: Eng, kind: str, value: V) needs { All } {
+    if !e.hosted() || e.gate.leaving { return }
+    let id = value.s("txn_id")
+    let mine = !e.gate.txn.is_empty() && (value.str() == e.gate.txn || id == e.gate.txn)
+    match kind {
+        "OnMatrixState" => e.sdk_state(value)
+        "RecoveryCodeGenerated" => {
+            if value.s("user_id") != e.h.me { return }
+            e.gate.recovery = value.s("recovery_code")
+            if !e.gate.recovery.is_empty() { e.push("newRecovery") }
+        }
+        "VerificationRequested" => {
+            if value.s("from") != e.h.me || id.is_empty() || !e.gate.txn.is_empty() { return }
+            e.gate.txn = id
+            e.verify_until()
+            e.push("incomingVerify", value.s("from_device"))
+        }
+        "VerificationReady" => {
+            if id.is_empty() || id != e.gate.txn { return }
+            e.verify_until()
+            let none: Vec<u8> = []
+            let code = std.enc.base64_decode_vec(value.s("qr_data"), .Standard) catch { _ => none }
+            if code.len() > 6 && utf8(code.view_of()[0..6]) == "MATRIX" { e.gate.image = qr_source(code.view_of()) }
+            if !e.gate.image.is_empty() { e.push("verificationQR", if value.b("supports_sas") { "sas" } else { "" }) }
+            else if value.bor("supports_sas", true) { let j = e.replied(); let t = e.gate.txn.clone(); e.call("startSAS", [txt(t)], j) }
+            else { e.clear_verification(); e.push("verificationEnded", "This device doesn’t offer emoji comparison. Use your recovery key.") }
+        }
+        "QRCodeScanned" => if mine && !e.gate.image.is_empty() { e.push("qrScanned") }
+        "ShowSAS" => {
+            if id.is_empty() || id != e.gate.txn { return }
+            let icons = value.s("emojis")
+            for x in value.list("emojis") { icons.push(if x.kind == 'o' { x.s("emoji") } else { x.str() }) }
+            let numbers = value.s("decimals")
+            if numbers.is_empty() { numbers = std.text.join([if x.kind == 's' { x.str() } else { "${x.int()}" } for x in value.list("decimals")], "-") }
+            e.push("compare", icons, numbers)
+        }
+        "VerificationCancelled" => if !e.gate.txn.is_empty() && id == e.gate.txn {
+            e.clear_verification()
+            e.push("verificationEnded", "Verification was cancelled.")
+        }
+        "VerificationDone" => if mine { e.clear_verification(); e.await_backup() }
+        _ => {
+            if kind == "Synced" {
+                if e.sdk_paused() || e.gate.reconnecting { return }
+                e.gate.failures = 0
+                e.gate.ready = true
+                e.check_later(125000)
+            }
+            e.chat_event(kind, value)
+        }
+    }
+}
+/// What the interface draws a QR code from.
+pub fn qr_source(data: [u8]) -> str { if data.len() == 0 || data.len() > 3000 { "" } else { "qr:${std.enc.base64_str(data, .Standard)}" } }
+
+priv fn Eng.start_sdk(mut e: Eng, saved: str, method: str = "", args: V = V { kind: 'a' }) needs { All } {
+    if e.hosted() { return }
+    if !saved.is_empty() && !is_uuid(low(saved)) { e.error("Invalid Bleeper device profile."); return }
+    e.gate = Gate { turn: e.gate.turn + 1, profile: if saved.is_empty() { uuid() } else { saved.clone() }, shown: e.ui.fd >= 0 }
+    let folder = e.profile_folder()
+    let j = e.step("opened").kb("saved", !saved.is_empty()).ks("method", method).kv("args", args.clone())
+    e.sdk_open(folder, j)
+}
+/// Starts the library before the window is there to ask for it.
+pub fn Eng.start_early(mut e: Eng) needs { All } {
+    let saved = e.saved_profile()
+    if saved.is_empty() { return }
+    e.start_sdk(saved)
+    let last = e.conf.get("sdkUser")
+    if !e.node.live() || last.s("profile") != saved || last.s("user").is_empty() || last.s("device").is_empty() { return }
+    e.gate.last = last
+}
+/// Commands of the interface's session logic.
+pub fn Eng.operate(mut e: Eng, op: str, a: str, b: str) needs { All } {
+    match op {
+        "view" => { e.desk.inbox = parse(a).s("page") == "inbox"; e.deliver_link(false); return }
+        "destination" => { e.open_destination(parse(a)); return }
+        "restore" => {
+            let saved = e.saved_profile()
+            if saved.is_empty() { e.push("signedOut"); return }
+            if !e.hosted() { e.start_sdk(saved) }
+            if e.gate.last.kind != 'o' { e.gate.shown = true; return }
+            // The window sets up its graphics while this opens the chats, once
+            // the few questions it asks before that are answered.
+            e.push("sdkConnected", e.gate.last.s("user"))
+            let j = e.step("early")
+            e.after(8, j, "", true)
+            return
+        }
+        "email" => { e.leave_early(); e.start_sdk("", "loginWithEmail", list_of([txt(a), txt("beeper.com"), yes(true)])); return }
+        "cancelEmail" => { e.leave_early(); return }
+        _ => {}
+    }
+    if !e.hosted() { return }
+    let txn = e.gate.txn.clone()
+    match op {
+        "code" => { let j = e.step("code"); e.call("loginStepResponse", [txt(a)], j) }
+        "register" => { let j = e.step("registered"); e.call("loginStepRegister", [txt(a), txt(b)], j) }
+        "logout" => { let j = e.step("loggedOut"); e.call("logout", [], j) }
+        "verify" => {
+            if !txn.is_empty() { let j = e.replied(); e.call("acceptVerification", [txt(txn)], j); e.push("verifyWaiting", a); return }
+            let j = e.step("started")
+            let me = e.me()
+            e.call("startVerification", [txt(me)], j)
+        }
+        "confirm" => if !txn.is_empty() { let j = e.replied(); e.call("confirmSAS", [txt(txn)], j) }
+        "sas" => if !txn.is_empty() { e.gate.image = ""; let j = e.replied(); e.call("startSAS", [txt(txn)], j) }
+        "confirmQR" => if !txn.is_empty() && !e.gate.image.is_empty() { let j = e.replied(); e.call("confirmQRCodeScanned", [txt(txn)], j) }
+        "cancelVerify" => if !txn.is_empty() {
+            e.call("cancelVerification", [txt(txn), txt(if a == "mismatch" { "m.mismatched_sas" } else { "m.user" }), txt("Verification cancelled")], quiet())
+            e.clear_verification()
+        }
+        "savedRecovery" => { let j = e.step("backedUp"); e.call("markRecoveryCodeBackedUp", [], j) }
+        "unlock" => { let j = e.step("unlocked"); e.call("verifyWithRecoveryCode", [txt(a)], j) }
+        "sync" => {
+            if e.gate.reconnecting { e.reconnect(); return }
+            if e.sdk_paused() { e.sdk_retry(); return }
+            e.call("resetNetworkConnections", [])
+            e.check_session()
+        }
+        _ => e.command(op, a, b)
+    }
+}
+/// Drops a sign-in that has not finished.
+priv fn Eng.leave_early(mut e: Eng) needs { All } {
+    if e.hosted() && !e.gate.initialized { let fresh = e.saved_profile() != e.gate.profile; e.close_sdk(fresh) }
+}
+
+pub fn Eng.session_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    if j.i("turn") != e.gate.turn { return }
+    match after(j.s("do"), ".") {
+        "ended" => {
+            // Only a completed sign-out may erase local keys and history.
+            // Expiration can also be reported while the library restarts.
+            let reason = j.s("why")
+            let logout = reason == "signedOut"
+            e.api_end()
+            e.shut(logout, !logout)
+            if !logout && e.saved_profile() == e.gate.profile { e.forget_profile() }
+            e.close_sdk(logout)
+            e.push(reason)
+        }
+        "early" => {
+            let last = std.mem.replace(mut e.gate.last, nil())
+            if e.initialize(last.s("user"), last.s("device")) { e.gate.initialized = true }
+            e.gate.shown = true
+        }
+        "abandoned" => e.close_sdk(false)
+        "reconnect" => e.reconnect()
+        "reopened" => {
+            if e.gate.leaving { return }
+            if !why.is_empty() { e.connection_lost(); return }
+            if v.s("user_id") != e.h.me || v.s("device_id") != e.s.device { e.end_sdk("expired"); return }
+            e.sdk_state(v)
+            if !e.gate.reconnecting && !e.gate.ready { e.check_later(1250) }
+        }
+        "check" => e.check_session()
+        "checked" => {
+            if e.gate.leaving { return }
+            e.gate.checking = false
+            if e.waits("session.online") || e.sdk_paused() || e.gate.reconnecting { return }
+            if why.is_empty() && v.bool() { e.gate.failures = 0; e.gate.ready = true; e.set_online(true); e.push("online"); e.check_later(125000) }
+            else { e.set_online(false); e.push("offline"); e.check_later(20000) }
+        }
+        "opened" => {
+            if e.gate.leaving { return }
+            if !why.is_empty() { if e.gate.initialized { e.connection_lost() }; e.error(why); return }
+            if j.b("saved") && e.gate.initialized && !v.s("user_id").is_empty() && !v.s("device_id").is_empty() { e.check_later(1250) }
+            if j.b("saved") { if v.s("user_id").is_empty() || v.s("device_id").is_empty() { e.end_sdk("expired") } else { e.sdk_state(v) }; return }
+            let method = j.s("method")
+            let next = e.step("begun").ks("method", method)
+            e.call(method, j.list("args"), next)
+        }
+        "begun" => {
+            if e.gate.initialized || e.gate.leaving { return }
+            if !why.is_empty() { e.error(why); let next = e.step("refused"); e.after(0, next, "", true) }
+            else if v.str() == "response" { e.push("codeSent") }
+            else { e.error("Beeper did not request an email code. Try again.") }
+        }
+        "refused" => if !e.gate.initialized { e.close_sdk(true) }
+        "code" => if !e.gate.initialized { if !why.is_empty() { e.push("invalidCode") } else if v.str() == "register" { e.push("register") } }
+        "registered" => if !why.is_empty() { e.error(why) }
+        "loggedOut" => if why.is_empty() { e.end_sdk("signedOut") } else { e.error("Sign out failed. Reconnect and try again.") }
+        "started" => {
+            if !why.is_empty() || v.str().is_empty() { e.push("verificationEnded", "No verification request could be sent. Check your other device."); return }
+            e.gate.txn = v.str()
+            e.verify_until()
+            e.push("verifyWaiting", "your other Beeper device")
+        }
+        "replied" => if !why.is_empty() && j.s("txn") == e.gate.txn { e.clear_verification(); e.push("verificationEnded", why) }
+        "verifyExpired" => {
+            if e.gate.waiting {
+                e.gate.waiting = false
+                e.push("recoveryFailed", "Your message keys haven’t arrived. Keep both devices online or use your recovery code.")
+                return
+            }
+            let txn = e.gate.txn.clone()
+            if !txn.is_empty() { e.call("cancelVerification", [txt(txn), txt("m.timeout"), txt("Verification expired")], quiet()) }
+            e.clear_verification()
+            e.push("recoveryFailed", "Verification timed out. Try again or use your recovery code.")
+        }
+        "backupCheck" => if e.gate.waiting && e.gate.verified && !e.gate.backed_up { e.restore_history(0) }
+        "restoreAgain" => e.restore_history(j.i("attempt"))
+        "synced" => {
+            if e.gate.leaving { return }
+            if !why.is_empty() { e.restore_again(j.i("attempt")); return }
+            let next = e.step("decrypted").ki("attempt", j.i("attempt"))
+            e.call("pumpDecryptionOnce", [], next)
+        }
+        "decrypted" => {
+            if e.gate.leaving { return }
+            if !why.is_empty() { e.restore_again(j.i("attempt")); return }
+            e.gate.restoring = false
+            e.push("restored")
+        }
+        "backedUp" => if why.is_empty() { e.gate.recovery = ""; e.push("restored") } else { e.error(why) }
+        "unlocked" => if why.is_empty() {
+            e.await_backup()
+        } else {
+            e.push("invalidRecovery", "Couldn’t restore your messages. Check your Beeper recovery key.")
+        }
+        _ => {}
+    }
+}
+
+// Links from other programs and from messages.
+
+pub fn Eng.deliver_link(mut e: Eng, late: bool) needs { All } {
+    if !e.desk.inbox || e.desk.link.is_empty() { return }
+    if !late && e.s.all.len() == 0 && !e.s.connected {
+        if !e.waits("link") { e.after(8000, job("link"), "link", true) }
+        return
+    }
+    e.cancel("link")
+    let link = std.mem.replace(mut e.desk.link, "")
+    e.push("link", link)
+}
+pub fn Eng.launched(mut e: Eng, link: str) needs { All } {
+    if !link.is_empty() { e.desk.link = link.clone() }
+    e.show()
+    e.deliver_link(false)
+}
+pub fn Eng.open_link(mut e: Eng, link: str) needs { All } {
+    let url = link.trim()
+    let scheme = low(before(url, ":"))
+    if url.contains(":") && among(["bleeper", "beeper"], scheme) || low(url).starts_with("https://matrix.to/#/") { e.push("link", link); return }
+    if url.contains(":") && among(["https", "http", "mailto", "geo", "tel"], scheme) { e.open_outside(url); return }
+    // An address without a scheme, such as "example.org/page" or "example.org:8080".
+    let host = before(before(url, "/"), ":")
+    if host.contains(".") && !url.contains(" ") && !url.starts_with(".") && !url.starts_with("/") { e.open_outside("http://$url") }
+}
+priv fn Eng.open_destination(mut e: Eng, target_: V) needs { All } {
+    if !e.h.is_open() { return }
+    let item = target_.clone()
+    let id = item.s("room")
+    let event = item.s("event")
+    if !id.is_empty() && e.known(id) {
+        item.sets("room", or(e.parent_chat(id), id))
+        if !event.is_empty() && !e.h.has(id, event) && is_int(event) {
+            let n = to_int(event)
+            if e.h.db.row("SELECT id FROM events WHERE room=? AND hidden=0 AND (ord=? OR stamp=?) LIMIT 1", [txt(id), num(n), num(n)]) is .Some(r) {
+                item.set("event", r[0].clone())
+            }
+        }
+    }
+    if item.s("action") == "compose" && !item.s("network").is_empty() && item.s("account").is_empty() {
+        let net = network_id(item.s("network"))
+        for a in e.s.accounts.vals { if a.s("network") == net || a.s("bridge") == net { item.set("account", a.get("id")); break } }
+    }
+    e.chat("applicationLink", [move item])
+}

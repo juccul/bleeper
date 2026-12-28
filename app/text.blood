@@ -1,0 +1,376 @@
+namespace bleeper
+
+/// A stretch of text in one style.
+pub struct Span {
+    text: str
+    face: u8 = REGULAR
+    color: ui.Color
+    link: str = ""
+    under: bool = false
+    strike: bool = false
+    back: ui.Color = CLEAR
+    /// Drawn instead of text, for custom emoji.
+    image: str = ""
+    /// An arrow closing a link. It takes space but is no part of the text.
+    arrow: bool = false
+}
+/// What one line shows of one span.
+pub struct Run {
+    text: str
+    at: u64
+    x: f32
+    w: f32
+    span: u64
+    face: u8
+    emoji: bool = false
+    /// The x of every character start, when the layout was asked for carets.
+    stops: Vec<(u64, f32)> = []
+}
+pub struct Row { runs: Vec<Run> = [], w: f32 = 0.0, at: u64 = 0, end: u64 = 0 }
+pub struct Block { rows: Vec<Row> = [], w: f32 = 0.0, size: f32 = 13.0, line: f32 = 16.0, cut: bool = false, settled: bool = false }
+pub fn Block.h(b: Block) -> f32 { b.rows.len().to_f32() * b.line }
+
+priv struct Piece { text: str, at: u64, emoji: bool, face: u8 }
+
+priv fn joins(c: u32) -> bool {
+    c == 0x200d || c == 0xfe0f || c == 0x20e3 || c >= 0x1f3fb && c <= 0x1f3ff || c >= 0xe0020 && c <= 0xe007f
+}
+priv fn pictograph(c: u32) -> bool {
+    if c < 0x231a { return false }
+    if c >= 0x1f000 { return c <= 0x1faff && !(c >= 0x1f100 && c <= 0x1f18d) && !(c >= 0x1f200 && c < 0x1f201) || c == 0x1f18e }
+    if c > 0x2b55 { return false }
+    c == 0x231a || c == 0x231b || c >= 0x23e9 && c <= 0x23ec || c == 0x23f0 || c == 0x23f3 || c == 0x25fd || c == 0x25fe
+        || c == 0x2614 || c == 0x2615 || c >= 0x2648 && c <= 0x2653 || c == 0x267f || c == 0x2693 || c == 0x26a1 || c == 0x26aa
+        || c == 0x26ab || c == 0x26bd || c == 0x26be || c == 0x26c4 || c == 0x26c5 || c == 0x26ce || c == 0x26d4 || c == 0x26ea
+        || c == 0x26f2 || c == 0x26f3 || c == 0x26f5 || c == 0x26fa || c == 0x26fd || c == 0x2705 || c == 0x270a || c == 0x270b
+        || c == 0x2728 || c == 0x274c || c == 0x274e || c >= 0x2753 && c <= 0x2755 || c == 0x2757 || c >= 0x2795 && c <= 0x2797
+        || c == 0x27b0 || c == 0x27bf || c == 0x2b1b || c == 0x2b1c || c == 0x2b50 || c == 0x2b55
+}
+/// The byte just past the emoji that starts at `at`, or `at` when none does.
+priv fn emoji_end(s: str, at: u64) -> u64 {
+    let first = std.text.decode_char(s, at)
+    let next = at + first.len
+    let c = first.c
+    if c >= 0x1f1e6 && c <= 0x1f1ff {
+        if next < s.len() {
+            let b = std.text.decode_char(s, next)
+            if b.c >= 0x1f1e6 && b.c <= 0x1f1ff { return next + b.len }
+        }
+        return next
+    }
+    let follows: u32 = if next < s.len() { std.text.decode_char(s, next).c } else { 0 }
+    let keycap = (c >= '0' && c <= '9' || c == '#' || c == '*') && follows == 0xfe0f
+    if !(pictograph(c) || c >= 0xa9 && follows == 0xfe0f || keycap) { return at }
+    let end = next
+    while end < s.len() {
+        let d = std.text.decode_char(s, end)
+        if d.c == 0x200d && end + d.len < s.len() {
+            end += d.len
+            end += std.text.decode_char(s, end).len
+        } else if joins(d.c) { end += d.len } else { break }
+    }
+    end
+}
+priv fn has_emoji(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < 128 && !(at + 1 < s.len() && s.byte(at + 1) >= 128) { at += 1; continue }
+        if emoji_end(s, at) > at { return true }
+        at += std.text.decode_char(s, at).len
+    }
+    false
+}
+/// Only emoji and spaces, and how many: such messages are drawn large.
+priv fn emoji_count(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) == ' ' || s.byte(at) == '\n' { at += 1; continue }
+        let end = emoji_end(s, at)
+        if end == at { return 0 }
+        n += 1
+        at = end
+    }
+    n
+}
+
+pub struct Script { from: u32, to: u32, face: u8 }
+priv fn face_of(scripts: Vec<Script>, c: u32, face: u8) -> u8 {
+    if c < 0x530 || face == ICONS { return face }
+    for s in scripts { if c >= s.from && c <= s.to { return s.face } }
+    face
+}
+
+/// Splits text into words, emoji and script changes. A word keeps its spaces.
+priv fn pieces(s: str, face: u8, scripts: Vec<Script>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let current = face
+    let spaced = false
+    while at < s.len() {
+        let b = s.byte(at)
+        if b == '\n' {
+            if at > from { out.push(Piece { text: s[from..at].clone(), at: from, emoji: false, face: current }) }
+            out.push(Piece { text: "\n", at, emoji: false, face })
+            at += 1
+            from = at
+            spaced = false
+            continue
+        }
+        let end = if b < 128 && !(at + 1 < s.len() && s.byte(at + 1) >= 128) { at } else { emoji_end(s, at) }
+        if end > at {
+            if at > from { out.push(Piece { text: s[from..at].clone(), at: from, emoji: false, face: current }) }
+            out.push(Piece { text: s[at..end].clone(), at, emoji: true, face })
+            at = end
+            from = at
+            spaced = false
+            continue
+        }
+        let d = std.text.decode_char(s, at)
+        let mine = if b == ' ' { current } else { face_of(scripts, d.c, face) }
+        // Chinese and Japanese may break between any two characters.
+        let loose = d.c >= 0x2e80 && d.c < 0xa4d0 || d.c >= 0xff00 && d.c < 0xfff0
+        if at > from && (mine != current || spaced && b != ' ' || loose) {
+            out.push(Piece { text: s[from..at].clone(), at: from, emoji: false, face: current })
+            from = at
+        }
+        current = mine
+        spaced = b == ' ' || b == '-' && at > from
+        at += d.len
+    }
+    if at > from { out.push(Piece { text: s[from..at].clone(), at: from, emoji: false, face: current }) }
+    out
+}
+
+priv fn font(size: f32, face: u8) -> ui.Font { ui.Font { size_pt: size, face, explicit_face: true } }
+
+/// Breaks spans into lines no wider than `width`; `most` limits the lines, and
+/// the last one then ends in an ellipsis.
+priv fn lay<Msg>(mut v: ui.View<Msg>, scripts: Vec<Script>, spans: Vec<Span>, size: f32, width: f32, most: u64 = 0, carets: bool = false) -> Block {
+    let block = Block { size, line: std.f32.ceil(size * 1.21) }
+    let row = Row {}
+    let x: f32 = 0.0
+    let base: u64 = 0
+    let full = false
+    for k in 0..spans.len() {
+        let span = spans[k]
+        if !span.image.is_empty() {
+            let w = std.f32.round(size * 1.45)
+            if x + w > width && x > 0.0 { row.end = base; block.rows.push(std.mem.replace(mut row, Row {})); x = 0.0; row.at = base }
+            row.runs.push(Run { text: "", at: base, x, w, span: k, face: span.face, emoji: true })
+            x += w
+            row.w = x
+            continue
+        }
+        if span.arrow {
+            let w = v.measure_text("↗", font(size, REGULAR))
+            if x + w > width + 0.5 && x > 0.0 { row.end = base; block.rows.push(std.mem.replace(mut row, Row {})); x = 0.0; row.at = base }
+            row.runs.push(Run { text: "↗", at: base, x, w, span: k, face: REGULAR })
+            x += w
+            row.w = x
+            continue
+        }
+        let list = pieces(span.text, span.face, scripts)
+        for piece in list {
+            if full { break }
+            if piece.text == "\n" {
+                row.end = base + piece.at
+                block.rows.push(std.mem.replace(mut row, Row {}))
+                x = 0.0
+                row.at = base + piece.at + 1
+                if most > 0 && block.rows.len() >= most { full = true; block.cut = true }
+                continue
+            }
+            let f = font(size, piece.face)
+            let w = if piece.emoji { std.f32.round(size * 1.3) } else { v.measure_text(piece.text, f) }
+            // In an editor the caret must also fit after the spaces at the end of a word.
+            let solid = if carets || piece.emoji || !piece.text.ends_with(" ") { w } else { v.measure_text(piece.text.trim(), f) }
+            if x > 0.0 && x + solid > width + 0.5 {
+                // In a single-line label, use the remaining space for the
+                // start of this word. ellipsis() will trim the final run.
+                if most == 1 && !piece.emoji && !carets {
+                    put_run(mut v, mut row, piece.text, base + piece.at, x, w, k, piece.face, false, f, false)
+                }
+                row.end = base + piece.at
+                block.rows.push(std.mem.replace(mut row, Row {}))
+                x = 0.0
+                row.at = base + piece.at
+                if most > 0 && block.rows.len() >= most { full = true; block.cut = true; break }
+            }
+            // Walk a long word once. Measuring each remaining suffix made long URLs
+            // quadratic, and ignoring words with a trailing space hid entire lines.
+            let start: u64 = 0
+            let at = base + piece.at
+            if !piece.emoji && x + solid > width + 0.5 {
+                while start < piece.text.len() {
+                    let fit = fitting(mut v, piece.text, f, width - x, start)
+                    if fit <= start || fit >= piece.text.len() { break }
+                    if !carets && piece.text.byte(fit) == ' ' { break }
+                    let head = piece.text[start..fit].clone()
+                    let hw = v.measure_text(head, f)
+                    put_run(mut v, mut row, head, at + start, x, hw, k, piece.face, false, f, carets)
+                    row.w = x + hw
+                    row.end = at + fit
+                    block.rows.push(std.mem.replace(mut row, Row {}))
+                    x = 0.0
+                    start = fit
+                    row.at = at + start
+                    if most > 0 && block.rows.len() >= most { full = true; block.cut = true; break }
+                }
+            }
+            if full { break }
+            let text = piece.text[start..piece.text.len()].clone()
+            let wide = if start == 0 { w } else { v.measure_text(text, f) }
+            put_run(mut v, mut row, text, at + start, x, wide, k, piece.face, piece.emoji, f, carets)
+            row.w = x + (if start == 0 { solid } else if carets || !text.ends_with(" ") { wide } else { v.measure_text(text.trim(), f) })
+            x += wide
+        }
+        base += span.text.len()
+    }
+    if !full { row.end = base; block.rows.push(move row) }
+    if block.cut { ellipsis(mut v, mut block, size, width) }
+    for r in block.rows { if r.w > block.w { block.w = r.w } }
+    block
+}
+/// Appends to the line, joining text that continues the same style.
+priv fn put_run<Msg>(mut v: ui.View<Msg>, mut row: Row, text: str, at: u64, x: f32, w: f32, span: u64, face: u8, emoji: bool, f: ui.Font, carets: bool) {
+    let stops: Vec<(u64, f32)> = []
+    if carets {
+        let i: u64 = 0
+        let start: u64 = 0
+        let left = x
+        while i < text.len() {
+            let offset = if i == start { left } else { left + v.measure_text(text[start..i], f) }
+            stops.push((at + i, offset))
+            if emoji { break }
+            if i - start >= 128 { start = i; left = offset }
+            i += std.text.decode_char(text, i).len
+        }
+    }
+    let last = row.runs.len()
+    if last > 0 && !emoji {
+        let prior = row.runs[last - 1].span == span && row.runs[last - 1].face == face && !row.runs[last - 1].emoji
+        if prior {
+            row.runs[last - 1].text.push(text)
+            row.runs[last - 1].w = x + w - row.runs[last - 1].x
+            for s in stops { row.runs[last - 1].stops.push(s) }
+            return
+        }
+    }
+    row.runs.push(Run { text: text.clone(), at, x, w, span, face, emoji, stops: move stops })
+}
+priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, f: ui.Font, width: f32, from: u64 = 0) -> u64 {
+    if from >= text.len() { return text.len() }
+    let lo = from
+    let hi = text.floor_char_boundary(min(text.len(), from + 128))
+    while v.measure_text(text[from..hi], f) <= width {
+        if hi == text.len() { return hi }
+        lo = hi
+        hi = text.floor_char_boundary(min(text.len(), from + (hi - from) * 2))
+    }
+    while lo + 1 < hi {
+        let mid = text.floor_char_boundary((lo + hi) / 2)
+        if mid <= lo { mid = lo + std.text.decode_char(text, lo).len; if mid >= hi { break } }
+        if v.measure_text(text[from..mid], f) <= width { lo = mid } else { hi = mid }
+    }
+    if lo == from { from + std.text.decode_char(text, from).len } else { lo }
+}
+priv fn ellipsis<Msg>(mut v: ui.View<Msg>, mut block: Block, size: f32, width: f32) {
+    let r = block.rows.len() - 1
+    let dots = v.measure_text("…", font(size, REGULAR))
+    while block.rows[r].runs.len() > 0 {
+        let k = block.rows[r].runs.len() - 1
+        let run_x = block.rows[r].runs[k].x
+        if block.rows[r].runs[k].emoji {
+            if run_x + block.rows[r].runs[k].w + dots <= width {
+                let span = block.rows[r].runs[k].span
+                let x = run_x + block.rows[r].runs[k].w
+                block.rows[r].runs.push(Run { text: "…", at: 0, x, w: dots, span, face: REGULAR })
+                block.rows[r].w = x + dots
+                return
+            }
+            let _ = block.rows[r].runs.pop() catch { NotFound { .. } => return }
+            continue
+        }
+        let f = font(size, block.rows[r].runs[k].face)
+        let text = block.rows[r].runs[k].text.trim()
+        if run_x + v.measure_text(text, f) + dots > width {
+            let cut = fitting(mut v, text, f, width - run_x - dots)
+            text = text[0..cut].trim()
+            if run_x + v.measure_text(text, f) + dots > width && k > 0 {
+                let _ = block.rows[r].runs.pop() catch { NotFound { .. } => return }
+                continue
+            }
+        }
+        text.push("…")
+        let w = v.measure_text(text, f)
+        block.rows[r].runs[k].text = text
+        block.rows[r].runs[k].w = w
+        block.rows[r].w = run_x + w
+        return
+    }
+}
+/// The byte offset nearest a point, for a layout made with carets.
+pub fn Block.hit(b: Block, x: f32, y: f32) -> u64 {
+    if b.rows.is_empty() { return 0 }
+    let r = if y <= 0.0 { 0 } else { (y / b.line).to_u64() }
+    let row = b.rows[if r >= b.rows.len() { b.rows.len() - 1 } else { r }]
+    for run in row.runs {
+        for i in 0..run.stops.len() {
+            let here = run.stops[i]
+            let right = if i + 1 < run.stops.len() { run.stops[i + 1].1 } else { run.x + run.w }
+            if x < (here.1 + right) / 2.0 { return here.0 }
+        }
+    }
+    row.end
+}
+/// Where the caret stands for a byte offset: its x and line.
+pub fn Block.caret(b: Block, at: u64) -> (f32, u64) {
+    for r in 0..b.rows.len() {
+        let row = b.rows[r]
+        if at < row.at || at > row.end { continue }
+        if at == row.end && r + 1 < b.rows.len() && b.rows[r + 1].at == at { continue }
+        for run in row.runs { for s in run.stops { if s.0 >= at { return (s.1, r) } } }
+        let x: f32 = 0.0
+        for run in row.runs { x = run.x + run.w }
+        return (x, r)
+    }
+    (0.0, if b.rows.is_empty() { 0 } else { b.rows.len() - 1 })
+}
+
+test "emoji and words split" {
+    let p = pieces("hi 👍🏽 to 👨‍👩‍👧 all\n1️⃣", REGULAR, [])
+    let kinds = ""
+    for x in p { kinds.push(if x.emoji { "e" } else if x.text == "\n" { "n" } else { "t" }) }
+    assert kinds == "tettettne"
+    assert emoji_count("😀 😀") == 2
+    assert emoji_count("a😀") == 0
+    assert !has_emoji("100% © plain")
+}
+test "text wraps, breaks long words and ends in an ellipsis" {
+    let v = ui.View.empty<u64>(400.0, 400.0)
+    let span = Span { text: "one two three four five sixsevenseveneightnineteneleven", color: WHITE }
+    let b = lay(mut v, [], [span], 13.0, 60.0)
+    assert b.rows.len() > 4
+    for r in b.rows { assert r.w <= 61.0 }
+    let short = lay(mut v, [], [Span { text: "one two three four five six seven", color: WHITE }], 13.0, 60.0, 1)
+    assert short.rows.len() == 1 && short.cut
+    assert short.rows[0].runs[0].text.ends_with("…")
+    let text = "https://example.test/áéíóúabcdefghijklmnoabcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789   after"
+    for carets in [true, false] {
+        let wrapped = lay(mut v, [], [Span { text: text.clone(), color: WHITE }], 13.0, 60.0, 0, carets)
+        let joined = ""
+        for row in wrapped.rows {
+            assert row.w <= 61.0
+            for run in row.runs { joined.push(run.text) }
+        }
+        assert joined == text
+        if carets {
+            let (x, row) = wrapped.caret(text.len())
+            assert row + 1 == wrapped.rows.len() && x <= 61.0
+            assert wrapped.hit(x, row.to_f32() * wrapped.line) == text.len()
+        }
+    }
+}

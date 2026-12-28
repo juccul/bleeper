@@ -1,0 +1,481 @@
+namespace bleeper
+
+// The application owns navigation and the outgoing Matrix event semantics.
+// Both transports use the same validated message content.
+@derive(std.Json)
+priv struct Compose {
+    body: str = ""
+    reply: str = ""
+    edit: str = ""
+    thread: str = ""
+    broadcast: bool = false
+    quoted: bool = false
+    html: str = ""
+    mentions: Vec<str> = []
+    format: str = ""
+    link: str = ""
+    title: str = ""
+    description: str = ""
+    linkType: str = ""
+}
+
+priv fn mentioned(ids: Vec<str>) -> str {
+    let targets: Vec<str> = []
+    let all = ids.contains("@room")
+    for id in ids {
+        if id.starts_with("@") && id.contains(":") && !targets.contains(id) { targets.push(id.clone()) }
+    }
+    let users = std.json.encode(targets)
+    let room = if all { ",\"room\":true" } else { "" }
+    "{\"user_ids\":$users$room}"
+}
+
+priv fn content_for(draft: Compose) -> str {
+    let kind = if draft.format == "emote" { "m.emote" } else { "m.text" }
+    let body = std.json.encode(draft.body)
+    let content = "{\"msgtype\":\"$kind\",\"body\":$body"
+    if !draft.title.is_empty() && (draft.link.starts_with("https://") || draft.link.starts_with("http://")) && draft.body.contains(draft.link) {
+        let link = std.json.encode(draft.link)
+        let title = std.json.encode(draft.title)
+        let summary = std.json.encode(draft.description)
+        let link_type = std.json.encode(draft.linkType)
+        content.push(",\"com.beeper.linkpreviews\":[{\"matched_url\":$link,\"og:url\":$link,\"og:title\":$title,\"og:type\":$link_type,\"og:description\":$summary}]")
+    }
+    if !draft.html.is_empty() {
+        let html = std.json.encode(draft.html)
+        content.push(",\"format\":\"org.matrix.custom.html\",\"formatted_body\":$html")
+    }
+    if !draft.mentions.is_empty() {
+        let targets = mentioned(draft.mentions)
+        content.push(",\"m.mentions\":$targets")
+    }
+    if !draft.edit.is_empty() {
+        content.push("}")
+        let target = std.json.encode(draft.edit)
+        let text = draft.body
+        let fallback = std.json.encode("* $text")
+        return "{\"msgtype\":\"$kind\",\"body\":$fallback,\"m.new_content\":$content,\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":$target}}"
+    }
+    if !draft.thread.is_empty() {
+        let root = std.json.encode(draft.thread)
+        let reply = if draft.reply.is_empty() { root.clone() } else { std.json.encode(draft.reply) }
+        let fallback = if draft.quoted && !draft.reply.is_empty() { "false" } else { "true" }
+        content.push(",\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":$root,\"is_falling_back\":$fallback,\"m.in_reply_to\":{\"event_id\":$reply}}")
+        if draft.broadcast { content.push(",\"com.beeper.broadcast_outside_thread\":true") }
+    } else if !draft.reply.is_empty() {
+        let target = std.json.encode(draft.reply)
+        content.push(",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":$target}}")
+    }
+    content.push("}")
+    content
+}
+
+priv fn reaction(target: str, emoji: str) -> str {
+    let id = std.json.encode(target)
+    let key = std.json.encode(emoji)
+    "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":$id,\"key\":$key}}"
+}
+
+@derive(std.Json)
+priv struct Poll {
+    question: str
+    answers: Vec<str>
+    multiple: bool = false
+    hidden: bool = false
+    thread: str = ""
+    broadcast: bool = false
+}
+
+priv fn poll_content(poll: Poll) -> Option<str> {
+    if poll.question.trim().is_empty() || poll.answers.len() < 2 || poll.answers.len() > 20 { return .None }
+    let options = ""
+    let plain = poll.question.trim()
+    let question = std.json.encode(plain)
+    for i in 0..poll.answers.len() {
+        let answer = poll.answers[i].trim()
+        if answer.is_empty() { return .None }
+        if i > 0 { options.push(",") }
+        let text = std.json.encode(answer)
+        options.push("{\"id\":\"opt$i\",\"org.matrix.msc1767.text\":$text}")
+        let n = i + 1
+        plain.push("\n$n. $answer")
+    }
+    let body = std.json.encode(plain)
+    let max = if poll.multiple { poll.answers.len() } else { 1 }
+    let kind = if poll.hidden { "undisclosed" } else { "disclosed" }
+    let relation = ""
+    if !poll.thread.is_empty() {
+        let root = std.json.encode(poll.thread)
+        relation.push("\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":$root,\"is_falling_back\":true,\"m.in_reply_to\":{\"event_id\":$root}},")
+        if poll.broadcast { relation.push("\"com.beeper.broadcast_outside_thread\":true,") }
+    }
+    .Some("{$relation\"org.matrix.msc1767.text\":$body,\"org.matrix.msc3381.poll.start\":{\"kind\":\"org.matrix.msc3381.poll.$kind\",\"max_selections\":$max,\"question\":{\"org.matrix.msc1767.text\":$question},\"answers\":[$options]}}")
+}
+
+priv fn remember(mut stack: Vec<str>, id: str) {
+    if id.is_empty() { return }
+    if stack.len() >= 120 { stack = stack.slice(1, stack.len()) }
+    stack.push(id.clone())
+}
+
+priv fn navigate(mut app: App, action: str, id: str) -> bool {
+    if action == "select" {
+        if app.view.selected == id { return false }
+        remember(mut app.back, app.view.selected)
+        app.forward.clear()
+        app.view.selected = id.clone()
+    } else if action == "previous" {
+        let .Ok(room) = try app.back.pop() else { return false }
+        remember(mut app.forward, app.view.selected)
+        app.view.selected = room
+    } else if action == "next" {
+        let .Ok(room) = try app.forward.pop() else { return false }
+        remember(mut app.back, app.view.selected)
+        app.view.selected = room
+    } else { return false }
+    true
+}
+
+@derive(std.Json)
+priv struct Blast {
+    rooms: Vec<str>
+    body: str = ""
+    labels: Vec<str> = []
+    file: str = ""
+}
+
+// Validate the whole selection before a private record or any message is sent.
+priv fn blast_command(blast: Blast) -> Option<str> {
+    if blast.body.len() > 60000 || (blast.body.trim().is_empty() && blast.file.is_empty()) { return .None }
+    let rooms: Vec<str> = []
+    for id in blast.rooms {
+        if !id.starts_with("!") || !id.contains(":") { return .None }
+        if !rooms.contains(id) { rooms.push(id.clone()) }
+    }
+    if rooms.is_empty() { return .None }
+    let labels: Vec<str> = []
+    for id in blast.labels {
+        if id.starts_with("!") && !labels.contains(id) { labels.push(id.clone()) }
+    }
+    let targets = std.json.encode(rooms)
+    let selected = std.json.encode(labels)
+    let file = std.json.encode(blast.file)
+    let content = content_for(Compose { body: blast.body.clone() })
+    .Some("{\"rooms\":$targets,\"labels\":$selected,\"file\":$file,\"content\":$content}")
+}
+
+@derive(std.Json)
+priv struct ScheduledMessage {
+    due: i64
+    owner: str = ""
+    root: str = ""
+    body: str = ""
+    draftText: str = ""
+    ifQuiet: bool = false
+    reply: str = ""
+    thread: str = ""
+    broadcast: bool = false
+    attachments: Vec<str> = []
+    mentions: Vec<str> = []
+    undo: bool = false
+    archive: bool = false
+    content: str = ""
+    compose: Compose = Compose {}
+}
+
+priv fn schedule_command(input: ScheduledMessage) -> Option<str> {
+    let item = input.clone()
+    // A message held for undo keeps its exact formatting and link preview.
+    // Only this function supplies the event content.
+    item.content = ""
+    if item.undo && item.attachments.is_empty() {
+        if item.compose.body.trim().is_empty() || !item.compose.edit.is_empty() { return .None }
+        item.content = content_for(item.compose)
+        item.body = item.compose.body.clone()
+    }
+    item.compose = Compose {}
+    if item.due <= 0 || item.body.len() > 60000 ||
+       (item.body.trim().is_empty() && item.attachments.is_empty()) { return .None }
+    let ids: Vec<str> = []
+    for id in item.attachments {
+        if id.is_empty() || ids.contains(id) { return .None }
+        ids.push(id.clone())
+    }
+    .Some(std.json.encode(item))
+}
+
+priv fn coordinate(value: str, limit: i64) -> bool {
+    let digits = if value.starts_with("-") { value.replace("-", "") } else { value.clone() }
+    let parts = digits.split(".")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 3 || parts[1].len() != 6 { return false }
+    let whole = 0i64
+    let fraction = 0i64
+    for i in 0..parts[0].len() {
+        let c = parts[0].byte(i)
+        if c < 48 || c > 57 { return false }
+        whole = whole * 10 + c.to_i64() - 48
+    }
+    for i in 0..6 {
+        let c = parts[1].byte(i)
+        if c < 48 || c > 57 { return false }
+        fraction = fraction * 10 + c.to_i64() - 48
+    }
+    whole < limit || (whole == limit && fraction == 0)
+}
+
+@derive(std.Json)
+priv struct Place {
+    latitude: str
+    longitude: str
+    reply: str = ""
+    thread: str = ""
+    broadcast: bool = false
+}
+
+priv fn relation_for(reply: str, thread: str, broadcast: bool) -> str {
+    if !thread.is_empty() {
+        let root = std.json.encode(thread)
+        let target = if reply.is_empty() { root.clone() } else { std.json.encode(reply) }
+        let outside = if broadcast { ",\"com.beeper.broadcast_outside_thread\":true" } else { "" }
+        return ",\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":$root,\"is_falling_back\":true,\"m.in_reply_to\":{\"event_id\":$target}}$outside"
+    }
+    if reply.is_empty() { return "" }
+    let target = std.json.encode(reply)
+    ",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":$target}}"
+}
+
+priv fn place_content(place: Place) -> Option<str> {
+    if !coordinate(place.latitude, 90) || !coordinate(place.longitude, 180) { return .None }
+    let uri = "geo:${place.latitude},${place.longitude}"
+    let geo = std.json.encode(uri)
+    let body = std.json.encode("Location was shared at $uri")
+    let relation = relation_for(place.reply, place.thread, place.broadcast)
+    .Some("{\"msgtype\":\"m.location\",\"body\":$body,\"geo_uri\":$geo,\"org.matrix.msc3488.location\":{\"uri\":$geo}$relation}")
+}
+
+priv fn nudge_content(name: str) -> str {
+    let sender = if name.trim().is_empty() { "Someone" } else { name.trim() }
+    let body = std.json.encode("$sender sent you a nudge")
+    "{\"msgtype\":\"m.notice\",\"body\":$body,\"com.beeper.nudge\":true}"
+}
+
+// Auto-archive applies after a read or a reply, with the delay Beeper syncs.
+@derive(std.Json)
+priv struct ArchiveRule {
+    kind: str = ""
+    delay_ms: i64 = 0
+}
+
+priv fn archive_rule(rule: ArchiveRule) -> Option<str> {
+    if rule.kind.is_empty() { return .Some("{\"version\":1,\"rules\":[]}") }
+    if (rule.kind != "after_read" && rule.kind != "after_reply") || rule.delay_ms < 0 || rule.delay_ms > 7776000000 { return .None }
+    let trigger = std.json.encode(rule)
+    .Some("{\"version\":1,\"rules\":[{\"id\":\"global-default\",\"enabled\":true,\"scope\":{\"kind\":\"global\"},\"trigger\":$trigger,\"action\":{\"kind\":\"archive\"}}]}")
+}
+
+@derive(std.Json)
+priv struct LanguageTask {
+    action: str
+    event: str = ""
+    key: str = ""
+    file: str = ""
+    question: str = ""
+    language: str = ""
+    instruction: str = ""
+}
+
+priv fn language_request(input: LanguageTask) -> Option<str> {
+    let task = input.clone()
+    if task.key.is_empty() || task.key.len() > 200 { return .None }
+    if task.action == "dictate" {
+        if task.file.is_empty() { return .None }
+    } else {
+        task.file = ""
+    }
+    if task.action == "translate" || task.action == "removeTranslation" || task.action == "transcribe" {
+        if task.event.is_empty() { return .None }
+    }
+    if task.action == "ask" && task.question.trim().is_empty() { return .None }
+    task.instruction = match task.action {
+        "translate" => { "Translate the text into the requested language. Keep names, links and formatting intact. Return only the translation." }
+        "summarize" => { "Summarize this chat briefly. Include any open questions, commitments and dates. Use only facts in the transcript." }
+        "reply" => {
+            "Draft a concise, natural reply as the user (You). Give one option with no introduction, quotes or name prefix. Do not invent personal facts or commitments."
+        }
+        "ask" => { "Answer the user's question about this conversation succinctly. Be clear about uncertainty and distinguish quotes from facts." }
+        "dictate" | "transcribe" | "removeTranslation" => { "" }
+        _ => { return .None }
+    }
+    .Some(std.json.encode(task))
+}
+
+@derive(std.Json)
+priv struct Reminder {
+    event: str
+    due: i64 = 0
+    ref: str = ""
+    archive: bool = false
+}
+
+// Only the relation and time belong in the private reminders room.
+// Rescheduling appends an event. Clearing redacts that specific version.
+priv fn reminder_event(room: str, item: Reminder) -> Option<str> {
+    if room.is_empty() || item.event.is_empty() || item.event.starts_with("~") || item.due < 0 { return .None }
+    let source = std.json.encode(room)
+    let id = std.json.encode(item.event)
+    let relation = "\"com.beeper.relates_to\":{\"rel_type\":\"com.beeper.message_reminder\",\"room_id\":$source,\"event_id\":$id}"
+    if item.due == 0 {
+        if item.ref.is_empty() { return .None }
+        let target = std.json.encode(item.ref)
+        return .Some("{\"type\":\"m.room.redaction\",\"content\":{$relation,\"redacts\":$target}}")
+    }
+    let due = item.due
+    let archive = std.json.encode(item.archive)
+    .Some("{\"type\":\"com.beeper.message_reminder\",\"content\":{$relation,\"remind_at_ms\":$due},\"archive\":$archive}")
+}
+
+priv fn workspace(mut app: App, event: Event) {
+    let action = event.kind
+    if action == "select" || action == "previous" || action == "next" {
+        if navigate(mut app, action, event.a) { command(mut app, "select", app.view.selected) }
+        if !event.b.is_empty() && !app.view.selected.is_empty() {
+            command(mut app, "jump", app.view.selected, event.b)
+        }
+        return
+    }
+    if action == "filter" || action == "space" {
+        if action == "space" {
+            app.view.space = event.a.clone()
+            app.view.filter = ""
+        } else {
+            app.view.filter = if app.view.filter == event.a { "" } else { event.a.clone() }
+        }
+        command(mut app, "filter", app.view.space, app.view.filter)
+        return
+    }
+    let room = event.a
+    if action == "send" || action == "react" || action == "poll" || action == "file" || action == "forward" || action == "vote" || action == "endPoll"
+            || action == "location" || action == "nudge" {
+        if !app.view.online {
+            app.view.notice = "You’re offline. Your draft is still here."
+            return
+        }
+        if room.is_empty() { return }
+    }
+    match action {
+        "language" => {
+            let .Ok(task) = try std.json.decode<LanguageTask>(event.b) else { return }
+            if language_request(task) is .Some(request) { command(mut app, "language", room, request) }
+        }
+        "send" => {
+            let .Ok(compose) = try std.json.decode<Compose>(event.b) else { return }
+            if compose.body.trim().is_empty() && (compose.format != "caption" || compose.edit.is_empty()) { return }
+            if compose.body.len() > 1048576 {
+                app.view.notice = "That message is too long. Split it into shorter messages."
+                return
+            }
+            command(mut app, "send", room, content_for(compose))
+        }
+        "blast" => {
+            let .Ok(blast) = try std.json.decode<Blast>(event.b) else { return }
+            if !app.view.online { app.view.notice = "Reconnect before sending a Blast."; return }
+            let .Some(request) = blast_command(blast) else {
+                app.view.notice = "Check your message and recipients before sending."
+                return
+            }
+            command(mut app, "blast", "", request)
+        }
+        "react" => {
+            if !event.b.is_empty() && !event.c.is_empty() { command(mut app, "react", room, reaction(event.b, event.c)) }
+        }
+        "poll" => {
+            let .Ok(poll) = try std.json.decode<Poll>(event.b) else { return }
+            let .Some(content) = poll_content(poll) else {
+                app.view.notice = "Enter a question and at least two answers."
+                return
+            }
+            command(mut app, "poll", room, content)
+        }
+        "location" => {
+            let .Ok(place) = try std.json.decode<Place>(event.b) else { return }
+            if place_content(place) is .Some(content) { command(mut app, "location", room, content) }
+            else { app.view.notice = "Choose a valid location." }
+        }
+        "nudge" => { command(mut app, "nudge", room, nudge_content(event.b)) }
+        "autoArchive" => {
+            let .Ok(rule) = try std.json.decode<ArchiveRule>(event.b) else { return }
+            if archive_rule(rule) is .Some(content) { command(mut app, "archiveRule", "", content) }
+        }
+        "file" => { command(mut app, "file", room, event.b) }
+        "forward" => { command(mut app, "forward", room, event.b) }
+        "vote" => { command(mut app, "vote", room, event.b) }
+        "endPoll" => { command(mut app, "endPoll", room, event.b) }
+        "retryMessage" => { command(mut app, "retryMessage", room, event.b) }
+        "retryParts" => { command(mut app, "retryParts", room, event.b) }
+        "delete" => { command(mut app, "delete", room, event.b) }
+        "accountAuth" => {
+            if account_command(event.b) is .Some(data) { command(mut app, "accountAuth","",data) }
+            else { command(mut app, "accountInvalid","",event.a) }
+        }
+        "stickerPack" => {
+            if sticker_command(event.b) is .Some(data) { command(mut app, "stickerPack", "", data) }
+            else { command(mut app, "stickerInvalid", "", event.a) }
+        }
+        "notebook" => {
+            if notebook_command(event.b) is .Some(data) { command(mut app, "notebook","",data) }
+        }
+        "editNote" => {
+            let .Ok(edit) = try std.json.decode<NoteChange>(event.b) else { return }
+            if note_change(room,edit) is .Some(data) { command(mut app, "editNote",room,data) }
+        }
+        "photo" => {
+            if !app.view.online { app.view.notice = "Reconnect before changing chat photos."; return }
+            let .Ok(edit) = try std.json.decode<ChatPhoto>(event.b) else { return }
+            if photo_command(room,edit) is .Some(data) { command(mut app, "photo",room,data) }
+        }
+        "access" => {
+            if !app.view.online { app.view.notice = "Reconnect before changing chat access."; return }
+            let .Ok(change) = try std.json.decode<ChatAccess>(event.b) else { return }
+            if access_command(room,change) is .Some(data) { command(mut app, "access",room,data) }
+        }
+        "organize" => { command(mut app, "organize", room, event.b) }
+        "newChat" => { command(mut app, "newChat", "", event.b) }
+        "bookmark" => { command(mut app, "bookmark", room, event.b) }
+        "messageReminder" => {
+            let .Ok(item) = try std.json.decode<Reminder>(event.b) else { return }
+            if reminder_event(room, item) is .Some(data) { command(mut app, "messageReminder", room, data) }
+        }
+        "removeForMe" => {
+            if !event.b.is_empty() && !event.b.starts_with("~") { command(mut app, "removeForMe", room, event.b) }
+        }
+        "readThrough" => {
+            if event.b.starts_with("$$") && event.b.len() > 1 { command(mut app, "readThrough", room, event.b) }
+        }
+        "schedule" => {
+            let .Ok(item) = try std.json.decode<ScheduledMessage>(event.b) else { return }
+            let .Some(payload) = schedule_command(item) else {
+                app.view.notice = "Choose a future time and check the message and attachments."
+                return
+            }
+            command(mut app, "schedule", room, payload)
+        }
+        "mergeChats" => {
+            let .Ok(edit) = try std.json.decode<MergeEdit>(event.b) else { return }
+            if merge_command(room,edit) is .Some(data) { command(mut app, "mergeChats",room,data) }
+            else { app.view.notice = "Choose two different direct chats and a default account." }
+        }
+        "movePin" => {
+            let .Ok(edit) = try std.json.decode<PinMove>(event.b) else { return }
+            if move_pin(room,edit) is .Some(data) { command(mut app, "movePin",room,data) }
+        }
+        "label" => {
+            let .Ok(edit) = try std.json.decode<LabelEdit>(event.b) else { return }
+            if label_command(edit) is .Some(data) {
+                command(mut app, "label", room, data)
+            } else {
+                app.view.notice = "Check the label name, days and times."
+            }
+        }
+        _ => {}
+    }
+}

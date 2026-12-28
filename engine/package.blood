@@ -1,0 +1,21 @@
+Package {
+    name: "engine"
+    version: "0.4.0"
+    entry: "engine.main"
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "image" }
+        Dep { name: "md" }
+        Dep { name: "lean", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["socket", "connect", "bind", "listen", "accept4", "recv", "send", "read", "write", "close", "poll", "socketpair", "memchr",
+        "posix_spawnp", "posix_spawn_file_actions_*", "waitpid", "kill", "getuid", "chmod", "mallopt", "malloc_trim", "unlink", "umask", "shutdown", "getpid",
+        "realpath", "rmdir", "mkdir", "memfd_create", "flock", "open", "rename", "cairo_*", "pango_*", "g_object_unref", "rsvg_handle_*", "memcpy", "QRcode_*",
+        "enchant_*", "strncpy", "gst_*", "g_value_*", "g_object_get_property", "g_object_set_property", "g_list_free", "g_free", "g_error_free", "bl_*"],
+        linux: Link { libs: ["cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "rsvg-2", "qrencode", "enchant-2", "gstreamer-1.0", "gstapp-1.0",
+            "glib-2.0"] },
+        windows: Link { c_sources: ["win/desk.c"],
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-DCOBJMACROS", "-D_CRT_SECURE_NO_WARNINGS"],
+            libs: ["cairo", "pangocairo-1.0", "pango-1.0", "gobject-2.0", "rsvg-2", "qrencode", "gstreamer-1.0", "gstapp-1.0", "glib-2.0", "user32", "gdi32", "shell32",
+                "ole32", "oleaut32", "uuid", "advapi32", "comdlg32", "windowscodecs", "runtimeobject"] } }
+}

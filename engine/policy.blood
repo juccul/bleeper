@@ -1,0 +1,371 @@
+namespace engine
+
+// What a chat allows. A network's abilities describe the chat, power levels
+// describe this account in it, and a change needs both.
+
+const EXPIRY: str = "com.beeper.disappearing_timer"
+priv fn levels(names: [str]) -> V { let o = obj(); for n in names { o.seti(n, 2) }; o }
+priv fn matrix_features() -> V {
+    let f = levels(["poll", "poll_end", "poll_hidden_votes", "poll_duplicate_options", "thread", "delete", "edit", "reaction", "reply", "location_message"])
+    f.seti("poll_max_options", 20)
+    f.setb("read_receipts", true); f.setb("typing_notifications", true); f.setb("custom_emoji_reactions", true)
+    f.set("message_request", obj().ki("accept_with_button", 2))
+    f.set("disappearing_timer", obj().kv("types", texts(["after_send"])).kb("omit_empty_timer", true))
+    let state = obj()
+    for k in [EXPIRY, "m.room.name", "m.room.topic", "m.room.avatar"] { state.set(k, obj().ki("level", 2)) }
+    f.set("state", move state)
+    f.set("member_actions", levels(["invite", "kick", "ban", "leave", "revoke_invite"]))
+    f.set("formatting", levels(["bold", "italic", "strikethrough", "inline_code", "code_block", "blockquote", "inline_link", "unordered_list", "ordered_list",
+        "headers", "horizontal_line", "user_link", "at_room_mention"]))
+    let files = obj()
+    for k in ["m.image", "m.video", "m.audio", "m.file", "org.matrix.msc3245.voice", "fi.mau.gif", "m.sticker"] {
+        let file = obj().kv("mime_types", obj().ki("*/*", 2)).ki("caption", 2)
+        if k == "m.file" { file.seti("max_size", 100000000); file.seti("max_caption_length", 40000) }
+        files.set(k, move file)
+    }
+    f.set("file", move files)
+    f
+}
+priv fn support(v: V, fallback: i64 = 0) -> i64 {
+    match v.kind { 'o' => v.ior("level", fallback), 'b' => if v.n == 1 { 2 } else { 0 }, 'i' | 'f' => v.int(), _ => fallback }
+}
+priv fn renamed(source: V, keys: [(str, str)]) -> V {
+    let out = obj()
+    for (from, to) in keys { if source.has(from) { out.set(to, source.get(from)) } }
+    out
+}
+
+pub struct Policy {
+    features: V
+    powers: V
+    me: str
+    creator: str
+    writable: bool = false
+    limited: bool = false
+    matrix: bool = false
+    locked: bool = false
+    notebook: bool = false
+    /// Threads work here even where the network doesn't say so.
+    threaded: bool = false
+    level: i64 = 0
+}
+pub fn Policy.of(m: V, move features: V, id: str, me: str) -> Policy {
+    let p = Policy { features: move features, powers: m.get("powers"), me: me.clone(), creator: m.s("creator") }
+    p.matrix = network_id(m.s("network")) == "beeper" && !id.ends_with(".localhost")
+    p.notebook = m.b("notebook")
+    p.limited = !p.features.is_empty()
+    if !p.limited { p.features = if p.matrix { matrix_features() } else { obj() } }
+    p.threaded = network_id(m.s("network")) == "slack" && !p.features.has("thread") || p.features.i("threads") > 0 || p.features.i("m.thread") > 0
+    p.level = p.power(me)
+    p.locked = m.b("notebook") && !m.b("encrypted") || m.b("blocked") || m.b("invited") || m.b("request") || m.b("space") || m.is_empty()
+    let kind = if m.b("encrypted") { "m.room.encrypted" } else { "m.room.message" }
+    p.writable = !p.locked && !m.b("readOnly") && p.level >= p.powers.get("events").ior(kind, p.powers.i("events_default"))
+    p
+}
+pub fn Policy.power(p: Policy, person: str) -> i64 {
+    // Rooms predating an explicit power-level event give the creator 100.
+    if p.powers.is_empty() && !person.is_empty() && person == p.creator { return 100 }
+    p.powers.get("users").ior(person, p.powers.i("users_default"))
+}
+pub fn Policy.allows(p: Policy, what: str) -> bool { what == "thread" && p.threaded || support(p.features.get(what), if p.limited { 0 } else { 2 }) > 0 }
+pub fn Policy.state(p: Policy, kind: str) -> bool {
+    if p.locked { return false }
+    let state = p.features.get("state")
+    if kind != "m.room.pinned_events" && kind != "m.room.power_levels" && (p.limited || state.has(kind)) && support(state.get(kind)) <= 0 { return false }
+    if kind == EXPIRY && !p.features.is("disappearing_timer", 'o') { return false }
+    if !p.matrix && kind != "m.room.power_levels" && state.has(kind) { return support(state.get(kind)) > 0 }
+    p.level >= p.powers.get("events").ior(kind, p.powers.ior("state_default", 50))
+}
+pub fn Policy.member(p: Policy, action: str, person: str = "") -> bool {
+    if p.notebook { return false }
+    let op = if action == "unban" { "ban" } else { action }
+    let can = support(p.features.get2("member_actions", op), if p.limited { 0 } else { 2 }) > 0
+    if op == "leave" { return can }
+    if p.locked || !person.is_empty() && person == p.me || !can { return false }
+    if op == "invite" { return p.level >= p.powers.i("invite") }
+    p.level >= p.powers.ior(if op == "revoke_invite" { "kick" } else { op }, 50) && (person.is_empty() || p.level > p.power(person))
+}
+pub fn Policy.can_mention_room(p: Policy) -> bool {
+    p.writable && !p.notebook && support(p.features.get2("formatting", "at_room_mention")) > 0 && p.level >= p.powers.get("notifications").ior("room", 50)
+}
+pub fn Policy.admin_level(p: Policy) -> i64 { if p.matrix { 100 } else { 50 } }
+pub fn Policy.can_set_admin(p: Policy, person: str, admin: bool) -> bool {
+    if person.is_empty() || person == p.me || !p.state("m.room.power_levels") || p.power(person) >= p.level { return false }
+    if admin { return p.admin_level() <= p.level && p.power(person) < p.admin_level() }
+    p.powers.i("users_default") < p.admin_level() && p.power(person) >= p.admin_level()
+}
+pub fn Policy.with_role(p: Policy, person: str, admin: bool) -> V {
+    let out = p.powers.object()
+    let users = if out.is("users", 'o') { out.get("users") } else { obj() }
+    // Keep the implicit creator when installing the first power event.
+    if p.powers.is_empty() && !p.creator.is_empty() { users.seti(p.creator, 100) }
+    if admin { users.seti(person, p.admin_level()) } else { let _ = users.drop(person) }
+    out.set("users", move users)
+    out
+}
+pub fn Policy.access(p: Policy) -> V {
+    let out = obj().ki("adminLevel", p.admin_level()).ki("level", p.level).kb("writable", p.writable).kb("timer", p.state(EXPIRY))
+        .kb("roomPower", p.state("m.room.power_levels"))
+        .kb("name", p.state("m.room.name")).kb("topic", p.state("m.room.topic")).kb("avatar", p.state("m.room.avatar"))
+            .kb("pin", p.state("m.room.pinned_events"))
+        .kb("hasTimer", p.features.is("disappearing_timer", 'o')).kb("mentionRoom", p.can_mention_room())
+    for k in ["kick", "invite", "ban", "leave", "revoke_invite"] { out.setb(k, p.member(k)) }
+    for k in ["reply", "thread", "reaction", "edit", "delete", "location_message", "poll", "poll_end", "read_receipts", "typing_notifications"] {
+        out.setb(k, p.allows(k))
+    }
+    out
+}
+/// The state content for a timer, or why it can't be set.
+pub fn Policy.expiry(p: Policy, ms: i64, mut out: V) -> str {
+    if !p.state(EXPIRY) { return "You can’t change disappearing messages in this chat." }
+    if ms < 0 || ms > 315360000000 { return "Choose a valid disappearing message timer." }
+    out = obj()
+    if ms == 0 { return "" }
+    let rules = p.features.get("disappearing_timer")
+    if rules.is("timers", 'a') {
+        let found = false
+        for t in rules.list("timers") { if t.int() == ms { found = true } }
+        if !found { return "This chat doesn’t support that duration." }
+    }
+    let types = rules.strs("types")
+    let kind = if types.is_empty() { "after_send" } else { types[0].clone() }
+    if !among(["after_send", "after_read", "after_read_by_recipient"], kind) { return "This chat uses an unsupported timer type." }
+    out = obj().ki("timer", ms).ks("type", kind)
+    ""
+}
+pub fn Policy.timed(p: Policy, action: str, m: Msg) -> str needs { All } {
+    let edit = action == "edit"
+    if !p.allows(action) {
+        return if edit { "This chat doesn’t support editing messages." } else { "This chat doesn’t support deleting messages for everyone." }
+    }
+    let seconds = p.features.i("${action}_max_age")
+    if seconds > 0 && m.time > 0 && (now() - m.time) / 1000 >= seconds {
+        return if edit { "The time limit for editing this message has passed." } else { "The time limit for deleting this message has passed." }
+    }
+    ""
+}
+/// Why a message can't be sent, or nothing.
+pub fn Policy.validate(p: Policy, kind: str, content: V) -> str {
+    if kind == "m.room.redaction" { return "" }
+    if !p.writable { return "You can’t send messages in this chat." }
+    let rel = relation(content)
+    if rel == "m.thread" && !p.allows("thread") { return "This chat doesn’t support threads." }
+    if rel != "m.thread" && !reply_to(content).is_empty() && !p.allows("reply") { return "This chat doesn’t support replies." }
+    if kind == "m.reaction" {
+        if !p.allows("reaction") { return "This chat doesn’t support reactions." }
+        let choices = p.features.strs("allowed_reactions")
+        if !choices.is_empty() {
+            let key = content.s2("m.relates_to", "key").replace("\u{fe0f}", "")
+            for c in choices { if c.replace("\u{fe0f}", "") == key { return "" } }
+            return "Choose a reaction supported by this chat."
+        }
+    }
+    if kind.ends_with(".poll.start") {
+        if !p.allows("poll") { return "This chat doesn’t support polls." }
+        let limit = p.features.i("poll_max_options")
+        let question = content.get(kind)
+        if limit > 0 && question.list("answers").len().to_i64() > limit { return "Polls in this chat can have up to $limit options." }
+        if question.s("kind").ends_with("undisclosed") && !p.allows("poll_hidden_votes") { return "This chat doesn’t support hidden votes." }
+    }
+    if kind.ends_with(".poll.end") && !p.allows("poll_end") { return "You can’t close polls in this chat." }
+    let actual = if rel == "m.replace" { content.get("m.new_content") } else { content.clone() }
+    if actual.s("msgtype") == "m.location" && !p.allows("location_message") { return "This chat doesn’t support sharing locations." }
+    if actual.b2("m.mentions", "room") && !p.can_mention_room() { return "You can’t notify everyone in this chat." }
+    let max = p.features.i("max_text_length")
+    if max > 0 && !actual.has("filename") && media_url(actual).is_empty() && chars_in(message_body(actual)).to_i64() > max {
+        return "This chat allows up to $max characters per message."
+    }
+    ""
+}
+pub fn Policy.attachment(p: Policy, kind: str, content: V) -> str {
+    let why = p.validate(kind, content)
+    if !why.is_empty() { return why }
+    let files = p.features.get("file")
+    if files.is_empty() && !p.limited { return "" }
+    let info = content.get("info")
+    let mime = info.s("mimetype")
+    let what = content.s("msgtype")
+    if kind == "m.sticker" { what = kind.clone() }
+    else if content.has("org.matrix.msc3245.voice") { what = "org.matrix.msc3245.voice" }
+    else if mime == "image/gif" && files.has("fi.mau.gif") { what = "fi.mau.gif" }
+    let rules = files.get(what)
+    if rules.is_empty() { return "This attachment type isn’t supported in this chat." }
+    let types = rules.get("mime_types")
+    if !types.is_empty() && support(types.get(mime), support(types.get("${before(mime, "/")}/*"), support(types.get("*/*")))) <= 0 {
+        return "This chat doesn’t support files in that format."
+    }
+    let max = rules.i("max_size")
+    if max > 0 && info.i("size") > max { return "This file is larger than the chat’s ${three_digits(max.to_f64() / 1000000.0)} MB limit." }
+    if rules.i("max_duration") > 0 && info.i("duration") > rules.i("max_duration") * 1000 { return "This recording is too long for this chat." }
+    if rules.i("max_width") > 0 && info.i("w") > rules.i("max_width") || rules.i("max_height") > 0 && info.i("h") > rules.i("max_height") {
+        return "This image is too large for this chat."
+    }
+    if content.s("body") != content.s("filename") && !content.s("body").is_empty() {
+        if support(rules.get("caption"), if p.limited { 0 } else { 2 }) <= 0 { return "This chat doesn’t support captions on this type of file." }
+        let limit = rules.i("max_caption_length")
+        if limit > 0 && chars_in(message_body(content)).to_i64() > limit { return "Shorten this caption to $limit characters." }
+    }
+    ""
+}
+/// A number with three significant digits and no trailing zeros.
+pub fn three_digits(x: f64) -> str {
+    let s = std.text.fmt_f64_fixed(x, if x >= 100.0 { 0 } else if x >= 10.0 { 1 } else { 2 })
+    if s.contains(".") { while s.ends_with("0") { s = chop(s, 1) }; if s.ends_with(".") { s = chop(s, 1) } }
+    s
+}
+pub fn Policy.for_api(p: Policy) -> V {
+    let f = p.features
+    let out = renamed(f, [("formatting", "formatting"), ("max_text_length", "maxTextLength"), ("location_message", "locationMessage"), ("poll", "poll"),
+        ("thread", "thread"), ("reply", "reply"),
+        ("edit", "edit"), ("edit_max_count", "editMaxCount"), ("edit_max_age", "editMaxAge"), ("delete", "delete"), ("delete_max_age",
+            "deleteMaxAge"), ("delete_for_me", "deleteForMe"),
+        ("reaction", "reaction"), ("reaction_count", "reactionCount"), ("allowed_reactions", "allowedReactions"), ("custom_emoji_reactions",
+            "customEmojiReactions"),
+        ("read_receipts", "readReceipts"), ("typing_notifications", "typingNotifications"), ("archive", "archive"), ("mark_as_unread",
+            "markAsUnread"), ("delete_chat", "deleteChat"),
+        ("delete_chat_for_everyone", "deleteChatForEveryone")])
+    if f.has("disappearing_timer") {
+        let timer = f.get("disappearing_timer")
+        let data = renamed(timer, [("timers", "timers"), ("omit_empty_timer", "omitEmptyTimer")])
+        let types = arr()
+        for t in timer.strs("types") {
+            match t {
+                "after_read" => types.add(txt("afterRead"))
+                "after_send" => types.add(txt("afterSend"))
+                "after_read_by_recipient" => types.add(txt("afterReadByRecipient"))
+                _ => {}
+            }
+        }
+        if !types.is_empty() { data.set("types", move types) }
+        out.set("disappearingTimer", move data)
+    }
+    if f.has("file") {
+        let files = f.get("file")
+        let mapped = obj()
+        for k in files.keys {
+            mapped.set(k, renamed(files.get(k),
+                [("mime_types", "mimeTypes"), ("caption", "caption"), ("max_caption_length", "maxCaptionLength"), ("max_size", "maxSize"),
+                    ("max_width", "maxWidth"), ("max_height", "maxHeight"), ("max_duration", "maxDuration"), ("view_limited_types", "viewLimitedTypes")]))
+        }
+        out.set("attachments", move mapped)
+    }
+    if f.has("message_request") {
+        out.set("messageRequest", renamed(f.get("message_request"), [("accept_with_message", "acceptWithMessage"), ("accept_with_button", "acceptWithButton")]))
+    }
+    if f.has("member_actions") {
+        out.set("participantActions", renamed(f.get("member_actions"),
+            [("invite", "invite"), ("ban", "ban"), ("kick", "kick"), ("leave", "leave"), ("revoke_invite", "revokeInvite")]))
+    }
+    if f.has("state") {
+        out.set("state", renamed(f.get("state"),
+            [(EXPIRY, "disappearingTimer"), ("m.room.avatar", "avatar"), ("m.room.name", "title"), ("m.room.topic", "description")]))
+    }
+    out
+}
+pub fn Eng.policy(e: Eng, id: str) -> Policy {
+    let m = e.meta(id)
+    let p = Policy.of(m, e.features(m), id, e.h.me)
+    if e.s.threads_by.contains(id) { p.threaded = true }
+    p
+}
+
+// Joining, leaving, blocking and roles.
+
+pub fn Eng.access_for(e: Eng, id: str, m: V, p: Policy) -> V {
+    let out = p.access()
+    let f = p.features
+    let peer = m.s("peer")
+    let direct = !m.b("group") && !m.b("note") && !m.b("notebook") && !m.b("space")
+    let ignored = direct && !peer.is_empty() && e.s.globals.get("ignored").has(peer)
+    let blocked = m.b("blocked")
+    let invited = m.b("invited")
+    let request = invited || m.b("request")
+    let ignore = (p.matrix || ignored) && !peer.is_empty() && peer != e.h.me
+    let native = !p.matrix && f.b("block_user") && e.feature("block-users")
+    let can_delete = f.b("delete_chat") || m.b("notebook")
+    let can_leave = !m.b("space") && !m.b("notebook") && p.member("leave")
+    out.setb("busy", e.s.changing_access.contains(id))
+    out.setb("ignore", ignore)
+    out.setb("block", direct && !blocked && (native || ignore))
+    out.setb("report", native && !ignore && f.b("report_spam"))
+    out.setb("unblock", direct && blocked && (ignored || native && !f.b("no_unblock")))
+    out.setb("accept", request && !blocked && (invited || p.matrix || f.get("message_request").i("accept_with_button") == 2))
+    out.setb("reject", request && (invited || if p.matrix { can_leave } else { can_delete }))
+    out.setb("declineDeletes", !invited && !p.matrix)
+    out.setb("deleteChat", can_delete && !request)
+    out.setb("deleteEveryone", !request && m.i("members") > 1 && f.b("delete_chat_for_everyone"))
+    out.setb("leave", !request && can_leave)
+    out
+}
+pub fn Eng.change_access(mut e: Eng, id: str, change: V) needs { All } {
+    let op = change.s("op")
+    let who = change.s("target")
+    if !e.s.connected || !e.known(id) || e.s.changing_access.contains(id) { return }
+    if op != "accept" && !change.b("confirmed") { return }
+    let m = e.meta(id)
+    let p = e.policy(id)
+    let access = e.access_for(id, m, p)
+    let peer = m.s("peer")
+    let report = change.b("report")
+    let blocked = op == "block"
+    let ignore = access.b("ignore") && (blocked || op == "unblock")
+    let role = op == "admin" || op == "regular"
+    let fine = !(report && (!blocked || !access.b("report")))
+    if fine && !who.is_empty() {
+        let membership = e.h.member(id, who).s("membership")
+        if role { fine = membership == "join" && m.b("group") && p.can_set_admin(who, op == "admin") }
+        else {
+            let need = match op { "unban" => "ban", "withdraw" => "invite", _ => "join" }
+            fine = among(["kick", "withdraw", "ban", "unban"], op) && membership == need && p.member(if op == "withdraw" { "revoke_invite" } else { op }, who)
+        }
+    } else if fine { fine = access.b(op) }
+    if !fine { e.error("This action is no longer available in this chat."); return }
+    let ignored = e.s.globals.get("ignored")
+    if ignored.kind != 'o' { ignored = obj() }
+    if ignore {
+        if e.s.changing_ignored { e.error("Wait for the previous block change to finish."); return }
+        e.s.changing_ignored = true
+        if blocked { ignored.set(peer, obj()) } else { let _ = ignored.drop(peer) }
+    }
+    e.s.changing_access.insert(id.clone(), true)
+    e.dirty(id)
+    let done = job("policy.access").ks("id", id).ks("op", op).kb("ignore", ignore).kv("ignored", ignored.clone())
+    if role { e.set_state(id, "m.room.power_levels", "", p.with_role(who, op == "admin"), done) }
+    else if !who.is_empty() { e.set_state(id, "m.room.member", who, obj().ks("membership", if op == "ban" { "ban" } else { "leave" }), done) }
+    else if ignore { e.account_data("", "m.ignored_user_list", obj().kv("ignored_users", ignored), done) }
+    else if blocked || op == "unblock" { e.call("blockUser", [txt(id), yes(blocked), yes(report)], done) }
+    else if op == "deleteChat" || op == "deleteEveryone" || op == "reject" && access.b("declineDeletes") {
+        e.call("deleteRoom", [txt(id), yes(op == "deleteEveryone")], done)
+    }
+    else if op == "accept" && !m.b("invited") { e.call("acceptMessageRequest", [txt(id)], done) }
+    else if op == "accept" { e.call("joinRoomByID", [txt(id)], done) }
+    else if op == "reject" || op == "leave" { e.call("leaveRoom", [txt(id)], done) }
+    else { e.resume(done, nil(), "Unknown chat action.") }
+}
+pub fn Eng.policy_job(mut e: Eng, j: V, _v: V, why: str) needs { All } {
+    let id = j.s("id")
+    let op = j.s("op")
+    e.s.changing_access.remove(id)
+    if j.b("ignore") { e.s.changing_ignored = false }
+    if e.known(id) { e.dirty(id) }
+    if !why.is_empty() { e.error(why); return }
+    if j.b("ignore") { e.parse_account("m.ignored_user_list", obj().kv("ignored_users", j.get("ignored"))) }
+    else if e.known(id) {
+        let m = e.meta(id)
+        if op == "accept" { m.setb("invited", false); m.setb("request", false) }
+        if op == "block" || op == "unblock" { m.setb("networkBlocked", op == "block") }
+        e.set_room(id, m)
+    }
+    e.chat("actionDone", [txt(op), txt(id)])
+}
+test "powers and features decide what is allowed" {
+    let m = obj().ks("network", "beeper").kv("powers", obj().kv("users", obj().ki("@a:x", 100).ki("@b:x", 50)))
+    let p = Policy.of(m, nil(), "!r:beeper.com", "@a:x")
+    assert p.writable && p.state("m.room.name") && p.member("kick", "@b:x") && p.can_set_admin("@b:x", true)
+    let q = Policy.of(m, nil(), "!r:beeper.com", "@b:x")
+    assert q.state("m.room.topic") && !q.member("kick", "@a:x")
+    assert three_digits(100.0) == "100" && three_digits(1.5) == "1.5"
+    let w = Policy.of(obj().ks("network", "whatsapp"), obj().ki("reply", 2), "!r:beeper.com", "@b:x")
+    assert !w.allows("thread") && Policy.of(obj().ks("network", "slack"), obj().ki("reply", 2), "!r:beeper.com", "@b:x").allows("thread")
+    assert w.allows("reply") && !w.allows("poll") && w.writable
+}

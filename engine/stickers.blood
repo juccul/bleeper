@@ -1,0 +1,341 @@
+namespace engine
+
+// Sticker packs: the account's own, those of its spaces and chats, and the
+// ones seen in messages.
+
+const PACK_REFS: str = "m.image_pack.rooms"
+const BRIDGED_PACK: str = "fi.mau.bridged_pack"
+const BRIDGED_STICKER: str = "fi.mau.bridged_sticker"
+
+priv struct Part {
+    room: str = "", type_: str = "", key: str = "", event: str = "", owner: str = ""
+    data: V = V {}
+    global: bool = false
+    personal: bool = false
+}
+priv fn Part.combined(p: Part) -> str {
+    let group = p.data.s("fi.mau.combined_pack_key")
+    if group.is_empty() { "" } else { texts([p.room.clone(), p.type_.clone(), group]).raw() }
+}
+priv fn supports(usage: V) -> bool { usage.kind != 'a' || usage.is_empty() || usage.holds("sticker") }
+priv fn pack_media(s: str) -> bool { s.starts_with("mxc://") || s.starts_with("localmxc://") }
+/// Whether a link can lead to a pack on a public website.
+priv fn pack_link(s: str) -> bool {
+    let host = host_of(s)
+    s.len() <= 4096 && host.contains(".") && !host.ends_with(".local") && !host.ends_with(".localhost") && !host.ends_with(".")
+        && !is_int(after_last(host, ".")) && !s.contains(" ")
+}
+priv fn pack_details(header: V) -> V {
+    let source = header.get(BRIDGED_PACK)
+    let url = source.s("url")
+    let avatar = header.s("avatar_url")
+    obj().ks("name", header.s("display_name")).ks("about", header.s("attribution")).ks("url", if pack_link(url) { url } else { "" })
+        .ks("network", network_id(source.s("network")))
+        .ks("avatar", if pack_media(avatar) { avatar } else { "" })
+}
+pub fn sorted_keys(v: V) -> Vec<str> { let k = v.keys.clone(); k.sort_by() { a, b => std.text.cmp(a, b) }; k }
+priv fn pack_images(parts: Vec<Part>) -> Vec<V> {
+    let out: Vec<V> = []
+    let used: Map<str, u64> = Map.new()
+    for p in parts {
+        let pack = p.data.get("pack")
+        let symbols = p.data.get("images")
+        for k in sorted_keys(symbols) {
+            let v = symbols.get(k)
+            if !supports(if v.has("usage") { v.get("usage") } else { pack.get("usage") }) { continue }
+            let url = v.s("url")
+            if !pack_media(url) { continue }
+            if used.get_cloned(url) is .Some(i) { let words = "${out[i].s("keywords")} $k"; out[i].sets("keywords", words); continue }
+            let info = v.get("info")
+            let member = obj().ks("name", or(v.s("body"), k)).ks("src", url).ks("keywords", k).ks("mime", info.s("mimetype"))
+            if !p.room.is_empty() { member.set("source", obj().ks("room_id", p.room).ks("state_key", p.key).ks("shortcode", k)) }
+            if info.is(BRIDGED_STICKER, 'o') { member.set("bridged", info.get(BRIDGED_STICKER)) }
+            used.insert(url.clone(), out.len())
+            out.push(move member)
+        }
+    }
+    out
+}
+priv fn without_part(name: str) -> str {
+    let s = name.trim()
+    let l = low(s)
+    for end in ["(part 1)", "(part  1)"] { if l.ends_with(end) { return chop(s, end.len()).trim() } }
+    name.clone()
+}
+priv fn pack_of(parts: Vec<Part>) -> V {
+    let p = parts[0].clone()
+    let pack = pack_details(p.data.get("pack"))
+    let contents = pack_images(parts)
+    if contents.is_empty() { return obj() }
+    let refs = arr()
+    let global = true
+    for x in parts {
+        if !x.room.is_empty() { refs.add(obj().ks("room", x.room).ks("type", x.type_).ks("state", x.key).ks("event", x.event)) }
+        global = global && x.global
+    }
+    let name = pack.s("name")
+    if parts.len() > 1 { name = without_part(name) }
+    if pack.s("avatar").is_empty() { pack.sets("avatar", contents[0].s("src")) }
+    pack.sets("name", or(name, or(p.key, if p.room.is_empty() { "My Stickers" } else { "Sticker pack" })))
+    pack.ks("key", texts([p.room, p.type_, p.key]).raw()).ks("owner", p.owner).kb("global", global).kv("items", list_of(move contents)).kv("parts", move refs)
+        .kb("uninstall", p.personal && p.data.get("pack").is(BRIDGED_PACK, 'o'))
+}
+/// Whether all the parts of a divided pack are here.
+priv fn whole(group: Vec<Part>) -> bool {
+    if group.len() < 2 { return false }
+    let primary = false
+    let seen: Map<str, bool> = Map.new()
+    for p in group {
+        let at = p.data.ior("fi.mau.combined_pack_index", -1)
+        if at < 0 || at >= group.len().to_i64() || seen.contains("$at") { return false }
+        seen.insert("$at", true)
+        if p.key == p.data.s("fi.mau.combined_pack_key") && p.data.i("fi.mau.combined_pack_count") == group.len().to_i64() { primary = true }
+    }
+    primary
+}
+
+pub fn Eng.packs_updated(mut e: Eng) needs { All } { if e.h.is_open() && !e.waits("packs.changed") { e.after(0, job("packs.changed"), "packs.changed") } }
+pub fn Eng.store_pack(mut e: Eng, room: str, event: V) needs { All } {
+    let data = event.get("content")
+    let key = event.s("state_key")
+    let kind = event.s("type")
+    let n = if data.get("images").is_empty() { e.h.db.run("DELETE FROM image_packs WHERE room=? AND key=? AND type=?",
+            [txt(room), txt(key), txt(kind)]) } else {
+        e.h.db.run("INSERT INTO image_packs VALUES(?,?,?,?,?,?) ON CONFLICT(room,key,type) DO UPDATE SET event=excluded.event,sender=excluded.sender,data=excluded.data WHERE event IS NOT excluded.event OR data IS NOT excluded.data",
+            [txt(room), txt(kind), txt(key), txt(event.s("event_id")), txt(event.s("sender")), txt(data.raw())])
+    }
+    if n > 0 { e.packs_updated() }
+}
+pub fn Eng.redact_pack(mut e: Eng, room: str, event: V) needs { All } {
+    let id = or(event.s("redacts"), event.s2("content", "redacts"))
+    if !id.is_empty() && e.h.db.run("DELETE FROM image_packs WHERE room=? AND event=?", [txt(room), txt(id)]) > 0 { e.packs_updated() }
+}
+/// The rooms whose packs a chat can use: itself and the spaces around it.
+priv fn Eng.around(e: Eng, room: str) -> Vec<str> {
+    let seen: Vec<str> = one(room)
+    let todo: Vec<str> = one(room)
+    for _step in 0..5 {
+        let next: Vec<str> = []
+        if todo.is_empty() { break }
+        for id in e.s.rooms.keys() {
+            if !e.mb(id, "space") || e.mb(id, "invited") || among(seen, id) { continue }
+            let kids = e.mv(id, "children")
+            for c in todo { if kids.holds(c) { seen.push(id.clone()); next.push(id.clone()); break } }
+        }
+        todo = move next
+    }
+    seen
+}
+pub fn Eng.sticker_packs(mut e: Eng, room: str) -> V needs { All } {
+    let result = arr()
+    if !e.h.is_open() { return result }
+    let refs = e.s.globals.get2(PACK_REFS, "rooms")
+    let owner = if room.is_empty() { obj() } else { e.account(e.room(room).s("account")) }
+    let visible: Vec<str> = if room.is_empty() { [] } else { e.around(room) }
+    let me = e.h.me.clone()
+    if !room.is_empty() {
+        let seen: Map<str, bool> = Map.new()
+        let recent = arr()
+        for r in e.h.db.rows("SELECT room,id,content FROM events INDEXED BY sticker_recents WHERE hidden=0 AND kind='sticker' AND redacted=0 AND sender=? AND coalesce(status,'') NOT IN ('failed','sending') ORDER BY stamp DESC LIMIT 200", [txt(me)]) {
+            if recent.len() >= 80 { break }
+            let m = parse(r[2].str())
+            let src = media_url(m)
+            if src.is_empty() || seen.contains(src) || m.has("com.beeper.view_limited") { continue }
+            seen.insert(src.clone(), true)
+            recent.add(obj().ks("src", src).ks("name", m.s("body")).kv("room", r[0].clone()).kv("id", r[1].clone())
+                .kv("bridged", m.get2("info", BRIDGED_STICKER)))
+        }
+        if !recent.is_empty() { result.add(obj().ks("key", "recent").ks("name", "Recently Used").kv("items", move recent)) }
+    }
+    for kind in ["m.image_pack", "im.ponies.user_emotes"] {
+        let data = e.s.globals.get(kind)
+        if data.is_empty() { continue }
+        let pack = pack_of([Part { type_: kind.clone(), data: move data, global: true }])
+        if !pack.is_empty() { result.add(move pack) }
+    }
+    let parts: Vec<Part> = []
+    let groups: Map<str, Vec<Part>> = Map.new()
+    let last = ("", "")
+    for r in e.h.db.rows("SELECT room,type,key,event,data FROM image_packs ORDER BY room,key,CASE type WHEN 'm.room.image_pack' THEN 0 WHEN 'm.image_pack' THEN 1 ELSE 2 END") {
+        let id = r[0].str()
+        let state = r[2].str()
+        if last.0 == id && last.1 == state { continue }
+        last = (id.clone(), state.clone())
+        if !e.known(id) || e.mb(id, "invited") { continue }
+        let bridge = e.mv(id, "bridge")
+        let user = bridge.s2("channel", "fi.mau.receiver")
+        let personal = e.mb(id, "space") && bridge.s("com.beeper.room_type.v2") == "personal_filtering_space"
+        let global = refs.get(id).has(state)
+        let own = personal && !owner.is_empty() && !user.is_empty() && user == login_id(owner) && owner.s("network") == e.ms(id, "network")
+        if !global && !(if room.is_empty() { personal } else { among(visible, id) || own }) { continue }
+        let part = Part { room: id, type_: r[1].str(), key: state, event: r[3].str(), owner: user, data: parse(r[4].str()), global, personal }
+        let group = part.combined()
+        if !group.is_empty() { let g = groups.remove(group) ?? []; g.push(part.clone()); groups.insert(group, move g) }
+        parts.push(move part)
+    }
+    let done: Vec<str> = []
+    for part in parts {
+        let key = part.combined()
+        if !key.is_empty() && among(done, key) { continue }
+        let merged = groups.get_cloned(key) ?? []
+        if whole(merged) {
+            done.push(key.clone())
+            merged.sort_by() { a, b => a.data.i("fi.mau.combined_pack_index").cmp(b.data.i("fi.mau.combined_pack_index")) }
+        } else { merged = [part.clone()] }
+        let pack = pack_of(merged)
+        if !pack.is_empty() { result.add(move pack) }
+    }
+    result
+}
+pub fn Eng.received_packs(mut e: Eng) -> V needs { All } {
+    let result = arr()
+    if !e.h.is_open() { return result }
+    let seen: Vec<str> = []
+    let me = e.h.me.clone()
+    for r in e.h.db.rows("SELECT room,id,content FROM events WHERE hidden=0 AND redacted=0 AND kind='sticker' AND sender<>? AND content LIKE '%\"pack_url\"%' ORDER BY stamp DESC", [txt(me)]) {
+        if result.len() >= 250 { break }
+        let room = r[0].str()
+        let content = parse(r[2].str())
+        let pack = content.get2("info", BRIDGED_STICKER)
+        let url = pack.s("pack_url")
+        let network = network_id(pack.s("network"))
+        if !pack_link(url) || among(seen, url) || !pack_media(media_url(content)) || content.has("com.beeper.view_limited") || network.is_empty()
+                || network != e.ms(room, "network") || e.mb(room, "hidden") {
+            continue
+        }
+        seen.push(url.clone())
+        let name = if url.contains("#") { "" } else { unpercent(after_last(before(skip_start(url, 8), "?"), "/")) }
+        if name == host_of(url) { name = "" }
+        result.add(obj().ks("url", url).ks("network", network).ks("name", or(name, "${network_name(network)} sticker pack")).ks("room", room)
+            .kv("id", r[1].clone()).ks("src", media_url(content)).ks("account", e.room(room).s("account")))
+    }
+    result
+}
+
+priv fn Eng.pack_reply(mut e: Eng, tag: str, move value: V, why: str = "") needs { All } { e.chat("packResult", [txt(tag), move value, txt(why)]) }
+/// Removes the parts of a pack one after another.
+priv fn Eng.remove_parts(mut e: Eng, parts: Vec<V>, tag: str) needs { All } {
+    if parts.is_empty() { e.pack_changed(tag, ""); return }
+    let p = parts[0].clone()
+    let room = p.s("room")
+    let kind = p.s("type")
+    let key = p.s("state")
+    if !e.h.db.any("SELECT 1 FROM image_packs WHERE room=? AND key=? AND type=? AND event IS ?", [txt(room), txt(key), txt(kind), p.get("event")]) {
+        e.pack_changed(tag, "This pack changed. Review it before uninstalling.")
+        return
+    }
+    let j = job("packs.removed").ks("tag", tag).kv("parts", list_of(parts.clone()))
+    if !room.ends_with(".localhost") {
+        let event = obj().ks("type", kind).ks("room_id", room).ks("state_key", key).kv("content", obj())
+        e.call("putStateEventToMatrixDirectly", [txt(event.raw())], j)
+    } else { e.set_state(room, kind, key, obj(), j) }
+}
+priv fn Eng.pack_changed(mut e: Eng, tag: str, why: str) needs { All } { e.s.changing_pack = false; e.packs_updated(); e.pack_reply(tag, obj(), why) }
+pub fn Eng.sticker_command(mut e: Eng, request: V) needs { All } {
+    let tag = request.s("request")
+    let op = request.s("op")
+    if !e.s.connected { e.pack_reply(tag, obj(), "Reconnect before managing your sticker packs."); return }
+    if op == "visibility" || op == "uninstall" {
+        if e.s.changing_pack { e.pack_reply(tag, obj(), "Another sticker pack is being updated."); return }
+        let pack = obj()
+        for p in e.sticker_packs("").items() { if p.s("key") == request.s("key") { pack = p.clone(); break } }
+        let parts = pack.list("parts")
+        let remove = op == "uninstall"
+        if parts.is_empty() || remove && (!request.b("confirmed") || !pack.b("uninstall")) {
+            e.pack_reply(tag, obj(), "This sticker pack is no longer available.")
+            return
+        }
+        let enable = !remove && request.b("enabled")
+        let previous = e.s.globals.get(PACK_REFS)
+        if previous.kind != 'o' { previous = obj() }
+        let rooms = previous.get("rooms")
+        if rooms.kind != 'o' { rooms = obj() }
+        let old = rooms.clone()
+        for p in parts {
+            let room = p.s("room")
+            let state = p.s("state")
+            let keys = rooms.get(room)
+            if keys.kind != 'o' { keys = obj() }
+            if enable { if !keys.has(state) { keys.set(state, obj()) } } else { let _ = keys.drop(state) }
+            if keys.is_empty() { let _ = rooms.drop(room) } else { rooms.set(room, move keys) }
+        }
+        e.s.changing_pack = true
+        let data = previous.clone()
+        let same = rooms.same(old)
+        data.set("rooms", move rooms)
+        let j = job("packs.saved").ks("tag", tag).kv("previous", move previous).kv("data", data.clone())
+            .kv("parts", if remove { list_of(move parts) } else { arr() })
+        if same { e.resume(j, nil(), "") } else { e.account_data("", PACK_REFS, data, j) }
+        return
+    }
+    let account = e.account(request.s("account"))
+    if account.s("state") != "CONNECTED" || !account.b2("capabilities", "image_pack_import") {
+        e.pack_reply(tag, obj(), "Connect an account that supports sticker packs.")
+        return
+    }
+    let bridge = account.s("bridge")
+    let remote = login_id(account)
+    if op == "list" { e.call("listImagePacks", [txt(bridge), txt(remote)], job("packs.list").ks("tag", tag)); return }
+    let url = request.s("url")
+    if !pack_link(url) { e.pack_reply(tag, obj(), "Enter a supported HTTPS sticker pack link."); return }
+    if op == "preview" { e.call("previewImagePack", [txt(bridge), txt(remote), txt(url)], job("packs.preview").ks("tag", tag).ks("url", url)) }
+    else if op == "import" && request.b("confirmed") {
+        if e.s.changing_pack { e.pack_reply(tag, obj(), "Another sticker pack is being updated."); return }
+        e.s.changing_pack = true
+        e.call("importImagePack", [txt(bridge), txt(remote), txt(url)], job("packs.imported").ks("tag", tag))
+    } else { e.pack_reply(tag, obj(), "Unknown sticker pack action.") }
+}
+pub fn Eng.packs_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let tag = j.s("tag")
+    match after(j.s("do"), ".") {
+        "changed" => e.chat("packsChanged")
+        "saved" => {
+            if !why.is_empty() { e.pack_changed(tag, why); return }
+            let now_ = e.s.globals.get(PACK_REFS)
+            let old = j.get("previous")
+            if now_.same(old) || now_.is_empty() && old.is_empty() { e.parse_account(PACK_REFS, j.get("data")) }
+            e.remove_parts(j.list("parts"), tag)
+        }
+        "removed" => {
+            if !why.is_empty() { e.pack_changed(tag, why); return }
+            let parts = j.list("parts")
+            let p = parts.remove(0) ?? nil()
+            e.h.db.run("DELETE FROM image_packs WHERE room=? AND key=? AND type=? AND event IS ?",
+                [p.get("room"), p.get("state"), p.get("type"), p.get("event")])
+            e.packs_updated()
+            e.remove_parts(parts, tag)
+        }
+        "list" => {
+            let available = arr()
+            for x in v.items() {
+                let p = if x.is("pack", 'o') { x.get("pack") } else { x.clone() }
+                if !supports(p.get("usage")) { continue }
+                let r = pack_details(p)
+                if !r.s("url").is_empty() { available.add(move r) }
+            }
+            e.pack_reply(tag, obj().kv("available", move available), why)
+        }
+        "preview" => {
+            let p = pack_of([Part { data: v.clone() }])
+            if !why.is_empty() || p.is_empty() { e.pack_reply(tag, obj(), or(why, "No stickers were found at this link.")); return }
+            if p.s("url").is_empty() { p.sets("url", j.s("url")) }
+            e.pack_reply(tag, obj().kv("preview", move p))
+        }
+        "imported" => { e.s.changing_pack = false; if why.is_empty() { e.packs_updated() }; e.pack_reply(tag, obj(), why) }
+        _ => {}
+    }
+}
+
+priv fn part_for_test(at: i64, key: str) -> Part {
+    Part { room: "!a", type_: "m.image_pack", key: key.clone(),
+        data: parse("{\"fi.mau.combined_pack_key\":\"x\",\"fi.mau.combined_pack_count\":2,\"fi.mau.combined_pack_index\":$at,\"pack\":{\"display_name\":\"Cats (part 1)\"},\"images\":{\"$key\":{\"url\":\"mxc://a/$key\"}}}") }
+}
+test "divided sticker packs come together" {
+    let both: Vec<Part> = [part_for_test(0, "x"), part_for_test(1, "y")]
+    let twice: Vec<Part> = [part_for_test(0, "x"), part_for_test(0, "y")]
+    let alone: Vec<Part> = [part_for_test(0, "x")]
+    assert whole(both) && !whole(twice) && !whole(alone) 
+    let pack = pack_of(both)
+    assert pack.s("name") == "Cats" && pack.get("items").len() == 2 && pack.s("avatar") == "mxc://a/x"
+    assert pack_link("https://signal.art/addstickers/#a") && !pack_link("https://10.0.0.1/x") && !pack_link("http://signal.art/")
+}

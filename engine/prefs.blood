@@ -1,0 +1,557 @@
+namespace engine
+
+// Settings, the account page, and what the desktop announces.
+
+const DEFAULTS: str = "{\"interface\":\"system\",\"tray\":true,\"appIcon\":\"\",\"quitOnClose\":false,\"minimized\":false,\"sidebar\":true,\"sidebarWidth\":262,\"theme\":\"System\",\"themeColor\":\"\",\"accent\":\"#0c4dff\",\"wallpaper\":\"\",\"textSize\":13,\"regularPins\":false,\"unreadCount\":true,\"previews\":true,\"compact\":false,\"networkIcons\":true,\"colorNetworks\":true,\"hoverAction\":\"Archive\",\"doubleChat\":\"Open in New Window\",\"timestamps\":true,\"showDeleted\":true,\"animate\":true,\"balance\":false,\"embeds\":true,\"quickReactions\":true,\"quickEmoji\":\"❤️\",\"selectedReactions\":false,\"reactions\":[\"👍\",\"❤️\",\"😂\",\"😮\",\"😢\",\"🙏\"],\"recentEmoji\":[],\"skin\":0,\"composerFirst\":\"Emoji Picker\",\"composerSecond\":\"Record Audio\",\"emojiHover\":true,\"stickerPacks\":true,\"markdown\":true,\"formatting\":true,\"disableLinkPreview\":false,\"spellcheck\":true,\"handCursor\":false,\"badge\":\"Unread Chats\",\"receiptIcons\":true,\"clock\":\"12-hour\",\"archiveRead\":true,\"afterArchive\":\"Select next chat\",\"afterRead\":\"Select next chat\",\"doubleMessage\":\"Reply\",\"copyTimestamps\":false,\"autoEmoji\":true,\"sendGIF\":false,\"autoVoice\":true,\"microphone\":\"\",\"emoticons\":true,\"copyCodes\":false,\"arrowUp\":\"Move focus to the message list\",\"alwaysAsk\":false,\"typing\":true,\"receipts\":true,\"incognito\":false,\"incognitoTyping\":false,\"syncDrafts\":true,\"notifications\":true,\"groups\":true,\"requests\":true,\"focused\":true,\"reactionAlerts\":true,\"typingAlerts\":false,\"notificationDelay\":0,\"repeat\":0,\"sound\":\"Default\",\"requestSound\":\"Default\",\"soundEffects\":\"Never\",\"volume\":50,\"notificationDetail\":\"Name and message\",\"pausedUntil\":0,\"autoMedia\":true,\"retention\":0,\"autoDownloadMB\":50,\"zoom\":100,\"hotkeys\":{},\"speech\":false,\"autoTranscribe\":false,\"voiceLanguage\":\"auto\",\"syncTranscripts\":true,\"textAI\":false,\"writingModel\":\"gpt-4.1-mini\",\"language\":\"English\",\"replySuggestions\":false,\"mentionAI\":false,\"mentionInstructions\":\"\",\"feedback\":true,\"timeSuggestions\":[\"In an hour\",\"In two hours\",\"This evening\",\"Tomorrow\",\"This weekend\",\"Next week\"],\"nudges\":true,\"undoSend\":0,\"undoClick\":false,\"prefetch\":true,\"mutedAccounts\":[],\"groupSound\":\"\",\"animateAvatars\":true,\"incognitoIcon\":true,\"shareLocation\":true,\"remindDefault\":\"\",\"sendDefault\":\"\",\"quickReplies\":[],\"globalShortcuts\":false,\"gifAutoplay\":true,\"archiveOnRemind\":false,\"quickMode\":\"Frequent\",\"showEvents\":false,\"showHidden\":false,\"remindWhen\":\"no_reply\",\"sendWhen\":\"always\",\"mentionsAway\":false,\"askZone\":true,\"lastZone\":\"\",\"languages\":[],\"digitChats\":\"Ctrl\",\"digitSpaces\":\"Ctrl+Alt\",\"remindersBy\":\"due\",\"remindersOrder\":\"least\"}"
+priv fn default_prefs() -> V needs { All } {
+    let p = parse(DEFAULTS)
+    let folder = "${home()}/Downloads"
+    if std.os.target() is .Windows { p.sets("downloadFolder", win_folder(0)); return p }
+    for line in read_text("${config_home()}/user-dirs.dirs", 65536).split("\n") {
+        if line.starts_with("XDG_DOWNLOAD_DIR=\"") {
+            let at = before(after(line, "\""), "\"").replace("$$HOME", home())
+            if at.starts_with("/") && at.len() > 1 { folder = move at }
+        }
+    }
+    p.sets("downloadFolder", if folder.ends_with("/") { chop(folder, 1) } else { folder })
+    p
+}
+priv fn settings_file() -> str needs { All } { "${config_home()}/Bleeper/settings.json" }
+
+/// The text of a byte array in a settings file of the earlier, Qt version.
+priv fn old_bytes(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("\"") && s.ends_with("\"") && s.len() > 1 { s = s[1..s.len() - 1].clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        i += 1
+        if c != '\\' || i >= s.len() { out.push_byte(c); continue }
+        let e = s.byte(i)
+        i += 1
+        match e {
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            '0' => out.push_byte(0)
+            'x' => {
+                let n: i64 = 0
+                while i < s.len() { let d = nibble(s.byte(i)); if d > 15 { break }; n = (n * 16 + d.to_i64()) & 255; i += 1 }
+                out.push_byte(n.to_u8())
+            }
+            _ => out.push_byte(e)
+        }
+    }
+    let t = out.to_str() ?? ""
+    if t.starts_with("@ByteArray(") && t.ends_with(")") { t[11..t.len() - 1].clone() } else { t }
+}
+priv fn old_settings(text: str) -> V {
+    let out = obj()
+    let general = true
+    for line in text.split("\n") {
+        if line.starts_with("[") { general = line.trim() == "[General]"; continue }
+        if !general { continue }
+        let value = after(line, "=")
+        match before(line, "=") {
+            "preferences" => { let p = parse(old_bytes(value)); if p.kind == 'o' { out.set("preferences", move p) } }
+            "sdkDevice" => out.sets("sdkDevice", old_bytes(value))
+            _ => {}
+        }
+    }
+    out
+}
+pub fn Eng.load_prefs(mut e: Eng) needs { All } {
+    e.conf = parse(read_text(settings_file()))
+    if e.conf.kind != 'o' { e.conf = old_settings(read_text("${config_home()}/Bleeper/Bleeper.conf")) }
+    e.prefs = default_prefs()
+    let saved = e.conf.get("preferences")
+    for k in saved.keys { e.prefs.set(k, saved.get(k)) }
+    if e.prefs.s("soundEffects") == "When app is in focus" { e.prefs.sets("soundEffects", "Sent") }
+    e.h.show_hidden = e.on("showHidden")
+    e.load_tongue()
+}
+/// Reads the words of the chosen language. English needs none.
+priv fn Eng.load_tongue(mut e: Eng) needs { All } {
+    let want = e.prefs.s("interface")
+    if want == "system" {
+        want = ""
+        for name in ["LC_ALL", "LC_MESSAGES", "LANG"] { if want.is_empty() { want = std.sys.Env.var(name) ?? "" } }
+    }
+    let name = lean.tongue_of(want)
+    if name == e.tongue.name { return }
+    e.table = if name.is_empty() { "" } else { lean.column(read_text(asset("words.txt")), name) }
+    e.tongue = lean.tongue(e.table)
+    e.desk.stale = true
+    if !e.desk.shown.is_empty() { e.menu_changed() }
+    e.touch("chat.words")
+}
+/// An interface text in the chosen language.
+pub fn Eng.t(e: Eng, text: str) -> str { e.tongue.say(text) }
+pub fn Eng.save_prefs(mut e: Eng) needs { All } {
+    e.conf.set("preferences", e.prefs.clone())
+    e.save_conf()
+}
+pub fn Eng.save_conf(mut e: Eng) needs { All } {
+    let text = e.conf.raw()
+    if !make_folder("${config_home()}/Bleeper") || !write_private(settings_file(), std.bytes.of_str(text).view_of()) { e.error("Couldn’t save your settings.") }
+}
+pub fn Eng.preference(mut e: Eng, key: str, value: V) needs { All } {
+    if key.is_empty() || key.len() > 120 || e.prefs.get(key).same(value) { return }
+    let paid = if key == "incognito" && value.bool() && !e.may("stealth-mode") { "Incognito Mode needs Beeper Plus." }
+        else if key == "appIcon" && !value.str().is_empty() && !e.may("custom-app-icon") { "Custom app icons need Beeper Plus." } else { "" }
+    if !paid.is_empty() { e.error(paid); return }
+    if key == "appIcon" && !value.str().is_empty() {
+        let (w, h) = image_size(value.str())
+        if w < 1 || w > 4096 || h > 4096 { e.error("Select a readable image up to 4096 pixels across."); return }
+    }
+    e.prefs.set(key, value.clone())
+    e.save_prefs()
+    match key {
+        "globalShortcuts" => e.bind_shortcuts(value.bool())
+        "regularPins" => e.refilter()
+        "interface" => e.load_tongue()
+        "theme" => e.read_scheme()
+        "retention" => e.s.next_cleanup = 0
+        "tray" | "appIcon" | "badge" => e.desk.stale = true
+        "incognito" => e.update_viewing()
+        "showDeleted" | "showEvents" | "showHidden" => { e.h.show_hidden = e.on("showHidden"); e.redraw_messages() }
+        "mentionsAway" => for id in e.s.label_of.keys() { e.dirty(id) }
+        _ => {}
+    }
+    if key == "typing" || key == "incognito" || key == "incognitoTyping" {
+        for id in e.s.typed_at.keys() { if !e.on("typing") || !e.on("incognitoTyping") && (e.on("incognito") || e.mb(id, "incognito")) { e.typing(id, false) } }
+    }
+    e.touch_all(["chat.prefs", "chat.autostart"])
+}
+priv fn Eng.refilter(mut e: Eng) needs { All } { let s = e.s.space.clone(); let n = e.s.needle.clone(); let m = e.s.mode.clone(); e.filter(s, n, m) }
+priv fn Eng.redraw_messages(mut e: Eng) needs { All } {
+    if !e.h.is_open() { return }
+    e.update_messages()
+    for f in e.s.feeds.clone() { e.feed_refresh(f.key, true) }
+}
+priv fn Eng.links_changed(mut e: Eng, state: str) { e.s.links.sets("state", state); e.touch("chat.linkPage") }
+pub fn Eng.settings_action(mut e: Eng, op: str, args: V) needs { All } {
+    match op {
+        "folder" => {
+            let at = if args.b("media") { e.media_folder() } else { e.prefs.s("downloadFolder") }
+            if file_info(at).folder { e.open_outside(at) }
+            return
+        }
+        "reset" => {
+            e.prefs = default_prefs()
+            e.load_tongue()
+            e.save_prefs()
+            e.bind_shortcuts(false)
+            e.refilter()
+            e.redraw_messages()
+            e.desk.stale = true
+            e.touch_all(["chat.prefs", "chat.autostart"])
+            return
+        }
+        "testNotification" => { e.notify("", "Bleeper", e.t("Desktop notifications are working.")); return }
+        _ => {}
+    }
+    if !e.h.is_open() { return }
+    match op {
+        "devices" => e.refresh_devices()
+        "moveHours" => {
+            let zone = local_zone()
+            for l in e.s.labels.clone().items() {
+                let hours = l.get("hours").clone()
+                if hours.list("schedules").is_empty() || hours.b("is_paused") || hours.s("timezone_id") == zone { continue }
+                if args.b("pause") { hours.setb("is_paused", true) } else { hours.sets("timezone_id", zone) }
+                e.label_action("edit", "", l.clone().kv("hours", move hours))
+            }
+        }
+        "recovery" => e.call("getRecoveryCode", [], job("prefs.recovery"))
+        "profile" => { e.load_profile(); e.call("beeperProfile", [txt("profile")], job("prefs.profile")) }
+        "links" => { e.links_changed("loading"); e.call("beeperLinks", [txt("read")], job("prefs.links")) }
+        "publishLinks" | "unpublishLinks" => {
+            if e.s.links.s("state") != "ready" { return }
+            e.links_changed("saving")
+            e.call("beeperLinks", [txt(if op == "publishLinks" { "publish" } else { "unpublish" }), args.clone()],
+                job("prefs.published").ks("op", op).kv("args", args.clone()))
+        }
+        "changeEmail" | "analytics" => {
+            let key = if op == "changeEmail" { "email" } else { "analyticsDisabled" }
+            let mail = e.s.person.s("email")
+            if op == "changeEmail" && (mail.is_empty() || low(args.s("current")) != low(mail)) { e.error("Current email does not match."); return }
+            e.call("beeperProfile", [txt(key), args.get("value")], job("prefs.changed").ks("key", key).kv("value", args.get("value")))
+        }
+        "readAll" => {
+            let rooms: Vec<str> = []
+            let all = e.s.pinned.ids.clone()
+            for id in e.s.inbox.ids { all.push(id.clone()) }
+            for id in all { if e.s.all.rows.get_view(id) is .Some(r) { if r.i("unread") > 0 || r.b("marked") { rooms.push(id.clone()) } } }
+            for id in rooms { e.read_room(id, true) }
+        }
+        "saveProfile" => {
+            let name = left(args.s("name").trim(), 255)
+            let file = args.s("avatar")
+            if !e.s.connected || name.is_empty() { e.error("Check your connection and enter a display name."); return }
+            let j = job("prefs.pictured").ks("name", name)
+            if file.is_empty() { e.resume(j, nil(), ""); return }
+            let (w, _) = image_size(file)
+            if w < 1 || file_info(file).size > 20971520 { e.error("Select an image smaller than 20 MB."); return }
+            e.call("setAvatar", [txt(mime_of(file)), txt(file)], j)
+        }
+        "deviceName" => {
+            let id = args.s("id")
+            let name = left(args.s("name").trim(), 255)
+            let known = false
+            for d in e.s.sessions.vals { if d.s("id") == id { known = true } }
+            if !name.is_empty() && known { e.call("updateDevice", [txt(id), txt(op), txt(name)], job("prefs.renamed")) }
+        }
+        _ => {}
+    }
+}
+pub fn Eng.account_command(mut e: Eng, request: V) needs { All } {
+    let key = request.s("request")
+    let op = request.s("op")
+    if key.is_empty() { return }
+    if op == "cancel" { e.call("accountAction", [request.clone()], quiet()); return }
+    if op == "deviceLogout" {
+        let others: Vec<str> = [d.s("id") for d in e.s.sessions.vals if !d.b("current")]
+        let seen: Vec<str> = []
+        for id in request.strs("devices") {
+            if id.is_empty() || id == e.s.device || !among(others, id) || among(seen, id) {
+                e.chat("accountResult", [txt(key), obj(), txt("The device list has changed. Review it and try again.")])
+                e.refresh_devices()
+                return
+            }
+            seen.push(id.clone())
+        }
+        if seen.is_empty() { return }
+    }
+    e.call("accountAction", [request.clone()], job("prefs.account").ks("key", key))
+}
+pub fn Eng.prefs_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "recovery" => if !why.is_empty() || v.str().is_empty() {
+            e.error("Verify this device before viewing your recovery code.")
+        } else {
+            e.chat("recoveryAvailable", [v.clone()])
+        }
+        "profile" => {
+            if !why.is_empty() || v.kind != 'o' { return }
+            for k in v.keys { e.s.person.set(k, v.get(k)) }
+            e.s.merges_dirty = true
+            e.repaint()
+            e.save_person()
+        }
+        "links" => {
+            e.s.links = if why.is_empty() && v.kind == 'o' { v.clone() } else { obj() }
+            e.links_changed(if why.is_empty() { "ready" } else { "error" })
+        }
+        "published" => {
+            let on = j.s("op") == "publishLinks"
+            let args = j.get("args")
+            if why.is_empty() {
+                e.s.links.setb("published", on)
+                e.s.links.set("links", if on { args.get("links") } else { arr() })
+                if on { e.s.links.set("theme", args.get("theme")) }
+            }
+            e.links_changed("ready")
+            if why.is_empty() { let me = e.me(); e.chat("actionDone", [j.get("op"), txt(me)]) } else { e.error(why) }
+        }
+        "changed" => {
+            if !why.is_empty() { e.error(why); return }
+            let key = j.s("key")
+            e.s.person.set(key, j.get("value"))
+            e.save_person()
+            let me = e.me()
+            e.chat("actionDone", [txt(key), txt(me)])
+            e.notice(if key == "email" { "Email update requested. Check your inbox for confirmation." } else { "Analytics preference updated." })
+        }
+        "pictured" => {
+            let name = j.s("name")
+            let next = job("prefs.named").ks("name", name)
+            if !why.is_empty() || name == e.s.person.s("name") { e.resume(next, nil(), why) } else { e.call("setDisplayName", [txt(name)], next) }
+        }
+        "named" => {
+            if !why.is_empty() { e.error(why); return }
+            e.s.person.sets("name", j.s("name"))
+            e.save_person()
+            let me = e.me()
+            e.chat("actionDone", [txt("profile"), txt(me)])
+            e.notice("Profile updated.")
+            e.load_profile()
+        }
+        "renamed" => if why.is_empty() { e.refresh_devices() } else { e.error(why) }
+        "account" => {
+            if why.is_empty() && v.s("stage") == "done" && v.s("op") == "deviceLogout" { e.refresh_devices() }
+            e.chat("accountResult", [j.get("key"), v.object(), txt(why)])
+        }
+        _ => {}
+    }
+}
+/// Emoji by name and group. Each entry of the list is text, name, group,
+/// more words, and its skin tones.
+pub fn Eng.emojis(mut e: Eng, query: str, group: i64, skin: i64, limit: i64) -> V needs { All } {
+    if e.emoji.kind == 'z' { e.emoji = parse(read_text(asset("emoji.json"))) }
+    let terms = [t.clone() for t in low(simplified(query)).split(" ") if !t.is_empty()]
+    let out = arr()
+    for x in e.emoji.vals {
+        if x.vals.len() < 5 || group >= 0 && x.vals[2].n != group { continue }
+        let fits = true
+        for t in terms { if !x.vals[1].t.contains(t) && !x.vals[3].t.contains(t) && !x.vals[0].t.contains(t) { fits = false; break } }
+        if !fits { continue }
+        let tones = x.vals[4].vals.len().to_i64()
+        out.add(obj().ks("text", if skin > 0 && skin <= tones { x.vals[4].vals[(skin - 1).to_u64()].t.clone() } else { x.vals[0].t.clone() })
+            .ks("name", x.vals[1].t).ki("group", x.vals[2].n))
+        if limit > 0 && out.len().to_i64() >= limit { break }
+    }
+    out
+}
+
+// Notifications.
+
+const NOTES: str = "org.freedesktop.Notifications"
+const NOTES_PATH: str = "/org/freedesktop/Notifications"
+pub fn Eng.notify(mut e: Eng, id: str, title: str, text: str) needs { All } { e.show_note(id, title, text, "") }
+pub fn Eng.show_note(mut e: Eng, id: str, title: str, text: str, event: str) needs { All } {
+    if !id.is_empty() && e.prefs.i("pausedUntil") > now() { return }
+    let chat = if id.is_empty() { obj() } else { e.room(id) }
+    let account = if chat.s("network") == "beeper" { e.h.me.clone() } else { chat.s("account") }
+    let sound = or(chat.s("customSound"),
+        if chat.b("request") { e.prefs.s("requestSound") } else { or(e.prefs.get("accountSounds").s(account),
+                or(if chat.b("group") { e.prefs.s("groupSound") } else { "" }, e.prefs.s("sound"))) })
+    let hints = options([("desktop-entry", "s", txt(desktop_name())), ("category", "s", txt("im.received")), ("transient", "b", yes(false))])
+    if sound == "None" { hints.set("suppress-sound", variant("b", yes(true))) }
+    else if rooted(sound) && file_info(sound).regular {
+        hints.set("suppress-sound", variant("b", yes(true)))
+        e.chat("notificationSound", [txt(file_url(sound))])
+    }
+    else { hints.set("sound-name", variant("s", txt("message-new-instant"))) }
+    let detail = e.prefs.s("notificationDetail")
+    let heading = if !id.is_empty() && detail == "Private" { "Bleeper" } else { left(title, 160) }
+    let body = if !id.is_empty() && detail != "Name and message" { e.t("New message") } else { left(text, 320) }
+    let root = if event.is_empty() { "" } else { let c = e.h.find(id, event).content.clone(); if relation(c) == "m.thread" { target(c) } else { "" } }
+    let channel = if root.is_empty() { id.clone() } else { "$id\n$root" }
+    let actions: Vec<str> = ["default", e.t("Open")]
+    if !id.is_empty() { for a in ["read", e.t("Mark Read"), "archive", e.t("Archive")] { actions.push(a.clone()) } }
+    if std.os.target() is .Windows { e.win_note(channel, event, heading, body, actions, hints.has("suppress-sound")); return }
+    let old: i64 = 0
+    if !id.is_empty() { for k in e.desk.notes.keys() { if (e.desk.notes.get_cloned(k) ?? "") == channel { old = to_int(k) } } }
+    let args: Vec<V> = [txt("Bleeper"), num(old), txt(desktop_name()), txt(heading), txt(escape_html(body)), texts(actions), move hints, num(-1)]
+    e.bus_call(NOTES, NOTES_PATH, NOTES, "Notify", "susssasa{sv}i", args,
+        job("notes.shown").ks("channel", channel).ks("event", event).ks("text", "$heading · $body").ks("me", e.h.me))
+}
+pub fn Eng.note_action(mut e: Eng, key: str, action: str) needs { All } {
+    let Some(channel) = e.desk.notes.get_cloned(key) else { return }
+    let id = before(channel, "\n")
+    let root = after(channel, "\n")
+    let event = e.desk.note_events.get_cloned(key) ?? ""
+    match action {
+        "default" | "open" => if root.is_empty() { e.activate(id, event) } else { e.activate("", ""); e.show_thread(id, root, event) }
+        "read" => if root.is_empty() { e.read_room(id, true) } else { e.read_thread(id, root, true) }
+        "archive" => e.room_action("archive", id, obj().kb("value", true))
+        _ => {}
+    }
+}
+pub fn Eng.activate(mut e: Eng, id: str, event: str) needs { All } { e.show(); if !id.is_empty() { e.push("select", id, event) } }
+/// Whether a notification about this message waits or is shown.
+pub fn Eng.noted(e: Eng, key: str, event: str) -> bool {
+    if (e.s.last_notice.get_cloned(key) ?? "") == event { return true }
+    for k in e.desk.notes.keys() { if (e.desk.notes.get_cloned(k) ?? "") == key && (e.desk.note_events.get_cloned(k) ?? "") == event { return true } }
+    false
+}
+pub fn Eng.dismiss(mut e: Eng, key: str) needs { All } {
+    e.s.last_notice.remove(key)
+    e.cancel("note:$key")
+    for k in e.desk.notes.keys() { if (e.desk.notes.get_cloned(k) ?? "") == key { e.close_note(k) } }
+}
+priv fn Eng.close_note(mut e: Eng, k: str) needs { All } {
+    e.desk.notes.remove(k)
+    e.desk.note_events.remove(k)
+    if std.os.target() is .Windows { e.desk.texts.remove(k); e.tell(["close", k.clone()]); return }
+    e.bus_call(NOTES, NOTES_PATH, NOTES, "CloseNotification", "u", [num(to_int(k))], quiet())
+}
+pub fn Eng.dismiss_all(mut e: Eng) needs { All } { e.s.last_notice.clear(); for k in e.desk.notes.keys() { e.close_note(k) } }
+
+priv fn wordish(s: str, i: u64) -> bool { let c = s.byte(i); alnum(c) || c == '_' || c >= 128 }
+/// The one sign-in code in a message, or nothing.
+pub fn code_in(body: str) -> str {
+    if body.len() >= 1024 { return "" }
+    let text = low(body)
+    let about = false
+    for phrase in ["otp", "2fa", "one-time", "one time", "security code", "login code", "sign in code", "sign-in code", "signin code", "verification code",
+            "passcode", "confirmation code", "código de verificación", "código de seguridad", "código de acceso", "code de connexion", "code de vérification",
+            "bestätigungscode"] {
+        if spot(text, phrase) is .Some(i) {
+            let end = i + phrase.len()
+            if (i == 0 || !wordish(text, i - 1)) && (end == text.len() || !wordish(text, end)) { about = true; break }
+        }
+    }
+    if !about { return "" }
+    let found: Vec<str> = []
+    let i: u64 = 0
+    while i < body.len() {
+        if !wordish(body, i) { i += 1; continue }
+        let end = i
+        let digits = true
+        while end < body.len() && wordish(body, end) { let c = body.byte(end); if c < '0' || c > '9' { digits = false }; end += 1 }
+        if digits && end - i == 3 && end + 4 <= body.len() && (body.byte(end) == ' ' || body.byte(end) == '-')
+                && (end + 4 == body.len() || !wordish(body, end + 4)) && is_int(body[end + 1..end + 4].clone()) && wordish(body, end + 1) {
+            found.push("${body[i..end]}${body[end + 1..end + 4]}")
+            i = end + 4
+            continue
+        }
+        if digits && end - i >= 4 && end - i <= 8 { found.push(body[i..end].clone()) }
+        i = end
+    }
+    if found.len() == 1 { found[0].clone() } else { "" }
+}
+const PUT_CODE: str = "if [ -n \"$$WAYLAND_DISPLAY\" ]; then wl-copy --sensitive --type text/plain || wl-copy --type text/plain; else xclip -selection clipboard; fi >/dev/null 2>&1"
+const DROP_CODE: str = "read -r c; if [ -n \"$$WAYLAND_DISPLAY\" ]; then [ \"$$(wl-paste -n 2>/dev/null)\" = \"$$c\" ] && wl-copy --clear; else [ \"$$(xclip -selection clipboard -o 2>/dev/null)\" = \"$$c\" ] && printf '' | xclip -selection clipboard; fi >/dev/null 2>&1"
+pub fn Eng.notify_incoming(mut e: Eng, id: str, m: Msg) needs { All } {
+    if !e.h.is_open() || !e.known(id) || m.sender == e.h.me || e.s.globals.get("ignored").has(m.sender) { return }
+    let info = e.room(id)
+    let kind = m.kind()
+    let src = media_url(m.content)
+    let odd = info.b("request") || info.b("blocked")
+    if kind == "voice" && e.on("autoTranscribe") && e.on("speech") && !odd && !info.b("invited") && !src.starts_with("file:")
+            && !e.h.display(m, false).has("transcript") {
+        e.language_action(id, obj().ks("action", "transcribe").ks("event", m.id).kb("automatic", true))
+    }
+    if e.on("prefetch") && e.on("autoMedia") && e.s.connected && !odd && among(["image", "voice", "sticker"], kind)
+            && m.content.get("info").i("size") < min(e.prefs.i("autoDownloadMB"), 20) * 1048576 {
+        let file = m.content.get("file")
+        let _ = e.fetch(src, file.object(), true)
+    }
+    if e.on("prefetch") && e.on("autoMedia") && !odd && !info.b("muted") && !info.b("excluded")
+            && (kind == "video" || m.content.has("com.beeper.unresolved_media")) {
+        e.ready_media(id, m)
+    }
+    let fast = kind == "call"
+    if fast && now() - m.time > 30000 { return }
+    if kind == "text" && !odd && !low(m.content.s("formatted_body")).contains("data-mx-spoiler") {
+        let code = code_in(message_body(m.content))
+        if !code.is_empty() {
+            fast = true
+            if e.on("copyCodes") && now() - m.time < 60000 {
+                if std.os.target() is .Windows {
+                    let text = cstr(code)
+                    if Sys.copy_text(text.view_of(), 1) != 0 { e.later(job("notes.copied").ks("code", code)) }
+                } else { let _ = e.run(["timeout", "5", "sh", "-c", PUT_CODE], job("notes.copied").ks("code", code), code, 6000) }
+            }
+        }
+    }
+    let root = if relation(m.content) == "m.thread" { target(m.content) } else { "" }
+    let named = mentions_user(m.content, e.h.me)
+    if !root.is_empty() && !named && !e.thread_info(id, root).b("following") { return }
+    let account = if info.s("network") == "beeper" { e.h.me.clone() } else { info.s("account") }
+    if e.prefs.lists("mutedAccounts", account) && !named { return }
+    if !e.on("notifications") || e.prefs.i("pausedUntil") > now() || info.b("labelMuted") && !e.breaks_away(id, info, m) || info.b("muted") && !named
+        || info.b("blocked") || info.i("snooze") > now()
+        || info.b("group") && !e.on("groups") || info.b("request") && !e.on("requests") { return }
+    if e.focused && (!e.on("focused") || root.is_empty() && e.s.at_end && among(e.sources(e.s.selected), id)) {
+        if among(["Received", "Always"], e.prefs.s("soundEffects")) && kind != "reaction" && now() - m.time < 30000 { e.sound_effect("message-new-instant") }
+        return
+    }
+    let reaction = ""
+    if kind == "reaction" {
+        if !e.on("reactionAlerts") { return }
+        let original = e.h.find(id, target(m.content))
+        if original.sender != e.h.me { return }
+        reaction = e.t("Reacted ${m.content.s2("m.relates_to", "key")} to “${left(e.h.display(original, false).s("preview"), 96)}”")
+    }
+    let delay = if fast { 0 } else { max(if kind == "locked" { 1600 } else { 130 }, clamp(e.prefs.i("notificationDelay"), 0, 3600) * 1000) }
+    let key = if root.is_empty() { id.clone() } else { "$id\n$root" }
+    e.s.last_notice.insert(key.clone(), m.id.clone())
+    // Bursts become one notification.
+    e.after(delay, job("notes.alert").ks("id", id).ks("key", key).ks("root", root).kb("named", named).ks("event", m.id).ks("reaction", reaction), "note:$key")
+}
+/// Mentions and replies may come through while Active Hours mute a label.
+priv fn Eng.breaks_away(mut e: Eng, id: str, info: V, m: Msg) -> bool needs { All } {
+    if !info.b("awayMuted") || !e.on("mentionsAway") { return false }
+    if mentions_user(m.content, e.h.me) { return true }
+    let answered = reply_to(m.content)
+    !answered.is_empty() && e.h.find(id, answered).sender == e.h.me
+}
+/// Asks once after the computer moved to another time zone.
+pub fn Eng.check_zone(mut e: Eng) needs { All } {
+    if !e.h.is_open() { return }
+    let zone = local_zone()
+    let last = e.prefs.s("lastZone")
+    if zone == last { return }
+    let from: Vec<str> = []
+    for l in e.s.labels.items() {
+        let hours = l.get("hours")
+        let at = hours.s("timezone_id")
+        if !hours.list("schedules").is_empty() && !hours.b("is_paused") && at != zone && !among(from, at) { from.push(at) }
+    }
+    e.preference("lastZone", txt(zone))
+    if last.is_empty() || !e.on("askZone") || from.is_empty() { return }
+    e.chat("zoneMoved", [txt(if from.len() == 1 { from[0] } else { "" }), txt(zone)])
+}
+pub fn Eng.thread_info(e: Eng, id: str, root: str) -> V { match e.s.threads_by.get_view(id) { .Some(t) => t.get_cloned(root) ?? obj(), .None => obj() } }
+priv fn Eng.alert(mut e: Eng, j: V) needs { All } {
+    let id = j.s("id")
+    let key = j.s("key")
+    let root = j.s("root")
+    let event = j.s("event")
+    let named = j.b("named")
+    if !root.is_empty() { let t = e.thread_info(id, root); if t.i("unread") == 0 || !t.b("following") && !named { return } }
+    if (e.s.last_notice.get_cloned(key) ?? "") != event || !e.known(id) || e.ms(id, "read") == event
+        || e.room(id).b("labelMuted") && !e.breaks_away(id, e.room(id), e.h.find(id, event)) || e.mb(id, "muted") && !named || e.mi(id, "snooze") > now()
+        || e.mb(id, "blocked") || !e.on("notifications")
+        || root.is_empty() && e.s.at_end && e.focused && among(e.sources(e.s.selected), id) { return }
+    let m = e.h.find(id, event)
+    if m.id.is_empty() || m.redacted { return }
+    let item = e.h.display(m, false)
+    let body = or(j.s("reaction"), e.tongue.preview(item.s("kind"), item.s("preview")))
+    let info = e.room(id)
+    if item.s("kind") == "call" {
+        body = e.t("Incoming ${low(item.s("preview"))} on ${info.s("service")}. Answer it in the ${info.s("service")} app.")
+    } else if info.b("group") {
+        body = "${item.s("name")}: $body"
+    }
+    if root.is_empty() { e.notify(id, info.s("title"), body) } else { e.show_note(id, e.t("Thread in ${info.s("title")}"), body, event) }
+}
+pub fn Eng.notes_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "alert" => {
+            e.alert(j)
+            let repeat = clamp(e.prefs.i("repeat"), 0, 86400)
+            if repeat > 0 { e.after(repeat * 1000, j.clone().ks("do", "notes.repeat")) }
+        }
+        "repeat" => e.alert(j)
+        "shown" => {
+            if !why.is_empty() { e.notice(j.s("text")); return }
+            let key = "${(if v.vals.is_empty() { nil() } else { v.vals[0].clone() }).int()}"
+            // It belongs to an account that has signed out since.
+            if !j.s("channel").is_empty() && j.s("me") != e.h.me { e.close_note(key); return }
+            e.desk.notes.insert(key.clone(), j.s("channel"))
+            if j.s("event").is_empty() { let _ = e.desk.note_events.remove(key) } else { e.desk.note_events.insert(key, j.s("event")) }
+        }
+        "dismiss" => e.dismiss(j.s("key"))
+        "copied" => if why.is_empty() { e.notice("Sign-in code copied"); e.after(60000, job("notes.uncopy").kv("code", j.get("code")), "", true) }
+        "uncopy" => if std.os.target() is .Windows { let text = cstr(j.s("code")); let _ = Sys.drop_text(text.view_of()) } else { let _ = e.run(["timeout", "5", "sh", "-c", DROP_CODE], quiet(), "${j.s("code")}\n", 6000) }
+        _ => {}
+    }
+}
+/// A message left: the interface clears its field, and a sound may play.
+pub fn Eng.submitted(mut e: Eng, room: str, text: str, root: str) needs { All } {
+    e.chat("submitted", [txt(room), txt(text), txt(root)])
+    if among(["Sent", "Always"], e.prefs.s("soundEffects")) { e.sound_effect("message-sent-instant") }
+}
+priv fn Eng.sound_effect(mut e: Eng, name: str) needs { All } {
+    for theme in ["ocean", "freedesktop", "breeze"] {
+        for base in ["${home()}/.local/share", "/usr/local/share", "/usr/share"] {
+            let p = "$base/sounds/$theme/stereo/$name.oga"
+            if file_info(p).regular { e.chat("notificationSound", [txt(file_url(p))]); return }
+        }
+    }
+}
+
+test "settings of the earlier version are read" {
+    let v = old_settings("[General]\npreferences=\"@ByteArray({\\\"quickEmoji\\\":\\\"\\xe2\\x9d\\xa4\\\",\\\"zoom\\\":110,\\\"a\\\":\\\"x\\\\\\\\n\\\"})\"\nsdkDevice=ab-c\n[Window]\nmainWidth=5\n")
+    assert v.s("sdkDevice") == "ab-c" && v.get("preferences").i("zoom") == 110 && v.s2("preferences", "quickEmoji") == "❤"
+    assert parse(DEFAULTS).b("tray") && parse(DEFAULTS).len() > 100
+}
+test "sign-in codes are found" {
+    assert code_in("Your verification code is 123-456.") == "123456" && code_in("Login code: 48213") == "48213"
+    assert code_in("Meet at 1230") == "" && code_in("Security code 1234 or 5678") == "" && code_in("laptop 1234") == ""
+}

@@ -1,0 +1,719 @@
+namespace bleeper
+
+pub struct Space { id: str, name: str, icon: str = "", emoji: str = "", color: str = "", network: str = "", service: str = "", avatar: str = "",
+    away: bool = false, muted: bool = false }
+priv fn all_spaces(s: State) -> Vec<Space> {
+    let out: Vec<Space> = [
+        Space { id: "inbox", name: "Inbox", icon: "inbox" }, Space { id: "archive", name: "Archive", icon: "archive" }
+        Space { id: "reminders", name: "Reminders", icon: "clock" }, Space { id: "scheduled", name: "Send Later", icon: "scheduled-send" }
+        Space { id: "requests", name: "Requests", icon: "mail" }, Space { id: "low", name: "Low Priority", icon: "list-restart" }
+    ]
+    if s.prop("chat.canNotebook").yes() { out.push(Space { id: "notebooks", name: "Notebooks", icon: "notebook-pen" }) }
+    for e in s.prop("chat.spaces").items() {
+        out.push(Space { id: e.s("id"), name: e.s("name"), icon: e.s("icon"), emoji: e.s("emoji"), network: e.s("network"), service: e.s("service"),
+            avatar: e.s("avatar") })
+    }
+    for e in s.prop("chat.labels").items() {
+        let icon = e.s("icon")
+        out.push(Space { id: "label:${e.s("id")}", name: e.s("name"), emoji: if icon.is_empty() { "🏷️" } else { icon }, color: e.s("color"),
+            away: e.b("away") || e.has("snoozed"), muted: e.b("effectiveMute") })
+    }
+    out.push(Space { id: "bookmarks", name: "Bookmarks", icon: "bookmark" })
+    out
+}
+priv fn shown_spaces(s: State) -> Vec<Space> {
+    let hidden: Vec<str> = if s.pref().get("hiddenSpaces").raw.starts_with("[") { s.pref().strs("hiddenSpaces") } else { ["bookmarks", "notebooks"] }
+    let order = s.pref().strs("spaceOrder")
+    let all = all_spaces(s)
+    let out: Vec<Space> = []
+    for id in order { for e in all { if e.id == id && !hidden.contains(e.id) { out.push(e.clone()) } } }
+    for e in all { if !hidden.contains(e.id) && !order.contains(e.id) { out.push(e.clone()) } }
+    out
+}
+priv fn space_id(s: State) -> str { if s.app.view.space.is_empty() { "inbox" } else { s.app.view.space.clone() } }
+priv fn space_title(s: State) -> str {
+    let id = space_id(s)
+    for e in all_spaces(s) { if e.id == id { return e.name.clone() } }
+    if id.starts_with("account:") { for a in s.prop("chat.accounts").items() { if "account:${a.s("id")}" == id { return a.s("name") } } }
+    "Inbox"
+}
+priv const FILTERS: [(str, str); 9] = [("", "All Chats"), ("unread", "Unread"), ("unanswered", "Unanswered"), ("groups", "Groups"), ("direct", "DMs"),
+    ("mentions", "Mentions"), ("muted", "Muted"), ("drafts", "Drafts"), ("pinned", "Pinned")]
+priv fn filter_title(id: str) -> str { for f in FILTERS { if f.0 == id { return f.1.clone() } }; "" }
+
+priv fn chat_count(s: State) -> u64 { table_len(s, "pins") + table_len(s, "inbox") }
+priv fn table_len(s: State, key: str) -> u64 { match s.tables.get_view(key) { .Some(t) => t.order.len(), .None => 0 } }
+priv fn table_ids(s: State, key: str) -> Vec<str> { match s.tables.get_view(key) { .Some(t) => t.order.clone(), .None => [] } }
+priv fn table_row(s: State, key: str, id: str) -> view J from { s } {
+    match s.tables.get_view(key) { .Some(t) => match t.row(id) { .Some(j) => j, .None => s.none }, .None => s.none }
+}
+/// A chat's current entry, wherever it is listed.
+priv fn room_of(s: State, id: str) -> view J from { s } { table_row(s, "allChats", id) }
+priv fn chat_ids(s: State) -> Vec<str> { let out = table_ids(s, "pins"); for id in table_ids(s, "inbox") { out.push(id.clone()) }; out }
+priv fn rail_w(s: State) -> f32 { if s.pref().b("sidebar") { 58.0 } else { 0.0 } }
+priv fn list_full_w(s: State) -> f32 {
+    let drag = decimal(s.var("dragWidth"))
+    let kept = s.pref().f("sidebarWidth")
+    let want = (if drag > 0.0 { drag } else if kept > 0.0 { kept } else { 262.0 }).to_f32()
+    let most = max(216.0, s.w * 0.5 - rail_w(s))
+    min(min(max(208.0, want), most), 520.0)
+}
+priv fn list_w(s: State) -> f32 { if s.on("hideList") { 0.0 } else { list_full_w(s) } }
+priv fn row_h(s: State) -> f32 {
+    let pr = s.pref()
+    if pr.b("compact") { if pr.b("previews") { 52.0 } else { 42.0 } } else if pr.b("previews") { 68.0 } else { 60.0 }
+}
+
+priv fn home(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let back = v.style(ui.Style { bg: .Some(l.sidebar) })
+    let rail = v.spring("rail-w", rail_w(s), T_SLIDE)
+    let list_open = v.spring("list-open", if s.on("hideList") { 0.0 } else { 1.0 }, T_SLIDE)
+    let list_full = list_full_w(s)
+    let list = list_full * list_open
+    let info_target = panel_w(s, p)
+    let page_now = s.panel(p.win)
+    let info = v.spring("panel-w", info_target, T_SLIDE)
+    let (panel_page, panel_full): (str, f32) = if !page_now.is_empty() && info_target > 0.0 {
+        (page_now.clone(), info_target)
+    } else {
+        s.panel_last.lookup(p.win) ?? ("", 0.0)
+    }
+    let show_info = info > 0.5 && !panel_page.is_empty() && panel_full > 0.0
+    let gap = 8.0 * (1.0 - list_open)
+    let x = rail + list + gap
+    // A wide, user-resized inbox can leave too little room for a third column.
+    let dock = s.w >= 910.0 && s.w - rail_w(s) - list_w(s) - panel_full >= 332.0
+    let right_pad = if show_info && dock { max(4.0, info) } else { 4.0 }
+    let w = max(100.0, s.w - x - right_pad)
+    v.stack("home", ui.Box { h: .Fill, style: back }) { mut v =>
+        layer(mut p, "home", v.scope_id())
+        v.row("main", ui.Box { h: .Fill }) { mut v =>
+            if rail > 0.5 {
+                let rs = v.style(ui.Style { clip_children: true, opacity: ui.clamp01(rail / 24.0) })
+                v.row("railWrap", ui.Box { w: .Fixed(rail), h: .Fill, style: rs }) { mut v => rail_view(s, mut v, mut p) }
+            }
+            if list > 0.5 {
+                let ls = v.style(ui.Style { clip_children: true, opacity: ui.clamp01(list_open * 1.4) })
+                v.row("listWrap", ui.Box { w: .Fixed(list), h: .Fill, style: ls }) { mut v => chat_list(s, mut v, mut p, list_full) }
+            }
+            if gap > 0.2 { v.spacer("gap", .Fixed(gap), .Fill) }
+            v.col("holder", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                let paper = v.style(page_style(l))
+                v.stack("content", ui.Box { h: .Fill, style: paper }) { mut v =>
+                    if s.on("composing") {
+                        let cs = v.style(ui.Style { fade_enter: true, enter_dy: 6.0, transition: .Curve(M_QUICK) })
+                        v.stack("newchat", ui.Box { h: .Fill, style: cs }) { mut v => new_chat(s, mut v, mut p, w, s.h - 8.0) }
+                    } else if !s.app.view.selected.is_empty() {
+                        let cs = v.style(ui.Style { fade_enter: true, transition: .Curve(M_FAST) })
+                        v.stack("chat:${s.app.view.selected}", ui.Box { h: .Fill, style: cs }) { mut v =>
+                            conversation(s, mut v, mut p, Talk { w, h: s.h - 8.0 })
+                        }
+                    } else {
+                        let intro = v.style(ui.Style { fade_enter: true, transition: .Curve(M_QUICK) })
+                        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, style: intro }) { mut v =>
+                            glyph(mut v, "mark", "messages-square", 36.0, l.dim)
+                            say(s, mut v, mut p, "title", "Select a chat to start messaging", 14.0, MEDIUM, l.hint, w - 24.0)
+                        }
+                        if s.on("hideList") {
+                            place(mut v, "show", 12.0, 12.0, 32.0, 32.0) { mut v =>
+                                icon_button(s, mut v, mut p, "b", "panel-left-open", IconLook { hint: "Show chat list" }, set("hideList", ""))
+                            }
+                        }
+                    }
+                }
+            }
+            if show_info && dock {
+                let ps = v.style(ui.Style { clip_children: true, opacity: ui.clamp01(info / max(1.0, panel_full * 0.4)) })
+                v.row("panelWrap", ui.Box { w: .Fixed(info), h: .Fill, style: ps }) { mut v => panel_shown(s, mut v, mut p, panel_page, panel_full) }
+            }
+        }
+        if show_info && !dock {
+            let frac = ui.clamp01(info / max(1.0, panel_full))
+            if frac > 0.02 {
+                let dim = v.style(ui.Style { bg: .Some(hex(0, 0.18 * frac)) })
+                v.stack("drawerDim", ui.Box { h: .Fill, style: dim }) { mut _v => {} }
+                v.on_input() { move e => match e.kind { .Down { button: _, clicks: _ } => .Send(act("panel")), .Wheel { .. } => .Take, _ => .Pass } }
+            }
+            let ds = v.style(ui.Style { clip_children: true, opacity: ui.clamp01(frac * 1.4), ..shadowed(l, 20.0) })
+            place(mut v, "drawer", s.w - info, 0.0, info, s.h) { mut v =>
+                v.row("dw", ui.Box { w: .Fixed(info), h: .Fill, style: ds }) { mut v => panel_shown(s, mut v, mut p, panel_page, panel_full) }
+            }
+        }
+        thread_list(s, mut v, mut p)
+        pop_layers(s, mut v, mut p)
+        palette(s, mut v, mut p)
+        photo_picker(s, mut v, mut p)
+        dialogs(s, mut v, mut p)
+        verification(s, mut v, mut p)
+        approval(s, mut v, mut p)
+        menus(s, mut v, mut p)
+        toasts(s, mut v, mut p)
+    }
+    root_keys(mut v, "home")
+}
+priv fn toasts(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if s.toast.is_empty() || s.toast_win != p.win { return }
+    let dark = p.look.dark
+    let wrap = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true, enter_dy: 12.0, transition: .Curve(M_POP) })
+    let box = v.style(ui.Style { bg: .Some(if dark { hex(0xeeeeef) } else { hex(0x29292d) }), radius: 18.0, overlay: true, blocks_input: false,
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if dark { 0.35 } else { 0.22 }, pad: ui.Insets.xy(17.0, 10.0) })
+    v.col("toast", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 64.0 }, style: wrap }) { mut v =>
+        v.col("t", ui.Box { w: .Hug, style: box }) { mut v =>
+            para(s, mut v, mut p, "x", s.toast, 13.0, REGULAR, if dark { hex(0x222222) } else { WHITE }, min(p.w - 58.0, 560.0))
+        }
+    }
+}
+
+priv fn rail_view(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let edge = v.style(ui.Style { bg: .Some(l.divider) })
+    let here = space_id(s)
+    v.row("rail", ui.Box { w: .Fixed(58.0), h: .Fill }) { mut v =>
+        v.col("c", ui.Box { w: .Fixed(57.0), h: .Fill, pad: ui.Insets { top: 10.0, bottom: 11.0 } }) { mut v =>
+            pane(mut v, p.win.clone(), "spaces", ui.Box { h: .Fill }) { mut v =>
+                let list = shown_spaces(s)
+                list.push(Space { id: "more", name: "More", icon: "ellipsis" })
+                for i in 0..list.len() { space_tile(s, mut v, mut p, list[i], here, i) }
+            }
+            v.col("tools", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+                icon_button(s, mut v, mut p, "media", "images", IconLook { size: 36.0, icon: 21.0, hint: "Media" }, act("album"))
+                icon_button(s, mut v, mut p, "add", "copy-plus", IconLook { size: 36.0, icon: 21.0, hint: "Add an Account" },
+                    act("settings", "Accounts", "add"))
+                let st = v.style(icon_style(p, IconLook { round: 18.0 }))
+                v.stack("me", ui.Box { style: st, pad: ui.Insets.all(4.0), ..fixed(36.0, 36.0) }) { mut v =>
+                    v.on_click(act("settings", "Profile"))
+                    avatar(s, mut v, mut p, "a", Face { url: s.prop("chat.profile").s("avatar"), blank: true, size: 28.0 })
+                    let id = v.scope_id()
+                    hint(s, mut v, mut p, "Settings   Ctrl+,", id, 36.0)
+                }
+                context(mut v, p.roll, "profile", "")
+            }
+        }
+        v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: edge })
+    }
+}
+priv fn space_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, e: Space, here: str, i: u64) {
+    let l = p.look
+    let on = e.id == here
+    let st = v.style(icon_style(p, IconLook { round: 13.0, on }))
+    v.stack_ix(i, fixed(57.0, 44.0)) { mut v =>
+        if on {
+            let pill_color = if !e.color.is_empty() { parse_color(e.color, l.blue) } else { l.blue }
+            let pill = v.style(ui.Style { radius: 1.5, bg: .Some(pill_color), transition: .Curve(M_PILL) })
+            place(mut v, "pill", 2.0, 12.0, 3.0, 20.0) { mut v => v.rect("r", ui.Box { style: pill, ..fixed(3.0, 20.0) }); v.shared("rail-pill") }
+        }
+        v.col("c", ui.Box { h: .Fixed(44.0), align: .Center, justify: .Center }) { mut v =>
+            v.stack("b", ui.Box { style: st, ..fixed(36.0, 36.0) }) { mut v =>
+                if e.id != "more" { v.on_click(act("space", e.id)) }
+                v.col("c", amid()) { mut v =>
+                    if !e.network.is_empty() { network(s, mut v, mut p, "n", e.network, 24.0) }
+                    else if !e.service.is_empty() { avatar(s, mut v, mut p, "a", Face { label: e.name.clone(), url: e.avatar.clone(), size: 26.0 }) }
+                    else if !e.emoji.is_empty() { say(s, mut v, mut p, "e", e.emoji, 19.0, REGULAR, l.ink) }
+                    else { glyph(mut v, "g", e.icon, 21.0, l.ink) }
+                }
+                if !e.color.is_empty() { fill(mut v, "bar", 11.0, 33.0, 14.0, 3.0, ui.Style { bg: .Some(parse_color(e.color, CLEAR)), radius: 2.0 }) }
+                if e.away || e.muted {
+                    place(mut v, "s", 28.0, 24.0, 12.0, 12.0) { mut v => glyph(mut v, "g", if e.away { "clock" } else { "bell-off" }, 12.0, l.hint) }
+                }
+                let count = s.prop("chat.counts").i(e.id)
+                if count > 0 && !on {
+                    let tw = badge_width(s, mut v, count, false)
+                    place(mut v, "n", 41.0 - tw, 0.0, tw, 18.0) { mut v => badge(s, mut v, mut p, "b", count, false, false) }
+                }
+                let id = v.scope_id()
+                hint(s, mut v, mut p, if e.away { "${e.name} · Away" } else if e.muted { "${e.name} · Muted" } else { e.name.clone() }, id, 36.0)
+            }
+            if e.id == "more" { opens(mut v, p.roll, "spaces", "more", true) } else { context(mut v, p.roll, "space", e.id) }
+        }
+    }
+}
+
+priv fn chat_list(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let filter = s.app.view.filter.clone()
+    let here = space_id(s)
+    let composing = s.on("composing")
+    let threads = s.prop("chat.unreadThreads").items().len()
+    let header = CHAT_HEAD + 4.0
+    v.stack("list", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+        v.col("c", ui.Box { h: .Fill }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(header), align: .Center, pad: ui.Insets { left: 10.0, right: 10.0, top: 4.0 } }) { mut v =>
+                let st = v.style(ui.Style { radius: 8.0, hover_bg: .Some(tint(l.sidebar, l.hover)) })
+                v.col("title", ui.Box { h: .Fixed(40.0), style: st, justify: .Center, pad: ui.Insets { left: 6.0 }, gap: 1.0 }) { mut v =>
+                    v.row("t", ui.Box { h: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+                        let ts = v.style(ui.Style { fade_enter: true, transition: .Curve(M_FAST) })
+                        v.row("tn:$here", ui.Box { w: .Hug, h: .Hug, style: ts }) { mut v =>
+                            say(s, mut v, mut p, "n", space_title(s), 16.0, SEMIBOLD, l.ink, w - 143.0)
+                        }
+                        glyph(mut v, "g", "chevrons-up-down", 11.0, l.sub)
+                    }
+                    if !filter.is_empty() { say(s, mut v, mut p, "f", filter_title(filter), 11.0, REGULAR, l.sub, w - 130.0) }
+                }
+                opens(mut v, p.roll, "spaces", "")
+                menu_button(s, mut v, mut p, "filter", if filter.is_empty() { "list-filter" } else { "funnel-x" },
+                    IconLook { size: 30.0, h: 32.0, round: 9.0, icon: 17.0, ink: if filter.is_empty() { l.ink } else { l.blue },
+                        fill: if filter.is_empty() { CLEAR } else { l.paper }, hint: "Filter" }, "filter")
+                icon_button(s, mut v, mut p, "search", "search", IconLook { size: 30.0, h: 32.0, hint: "Search   Ctrl+K" }, act("search"))
+                icon_button(s, mut v, mut p, "new", "square-pen",
+                    IconLook { size: 30.0, h: 32.0, hint: if here == "notebooks" { "New Notebook" } else { "New Chat   Ctrl+N" } },
+                    act(if here == "notebooks" { "newNotebook" } else { "newChat" }))
+            }
+            if threads > 0 && here == "inbox" && filter.is_empty() && !composing {
+                let tw = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: -6.0, transition: .Curve(M_SMOOTH) })
+                v.col("threads", ui.Box { h: .Fixed(45.0), pad: ui.Insets { left: 8.0, right: 12.0, bottom: 5.0 }, style: tw }) { mut v =>
+                    let st = v.style(ui.Style { radius: 9.0, bg: .Some(l.input), hover_bg: .Some(tint(l.input, l.selected)), transition: .Curve(M_QUICK) })
+                    v.row("b", ui.Box { h: .Fill, style: st, align: .Center, gap: 9.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.on_click(act("unreadThreads"))
+                        glyph(mut v, "g", "messages-square", 17.0, l.blue)
+                        say(s, mut v, mut p, "t", "Unread Threads", 13.0, SEMIBOLD, l.ink)
+                        v.space()
+                        badge(s, mut v, mut p, "n", threads.to_i64(), false, false)
+                    }
+                }
+            }
+            let above: f32 = header + (if threads > 0 && here == "inbox" && filter.is_empty() && !composing { 45.0 } else { 0.0 })
+            p.redact = s.on("redacted")
+            if listing_alarms(s) { alarm_rows(s, mut v, mut p, w, max(40.0, p.h - above - update_h(s))) }
+            else { chat_rows(s, mut v, mut p, w, max(40.0, p.h - above - update_h(s) - (if s.on("selecting") { 48.0 } else { 0.0 }))) }
+            p.redact = false
+            update_bar(s, mut v, mut p, w)
+        }
+        if chat_count(s) == 0 && !composing { if s.game.on { game_view(s, mut v, mut p) } else { empty_list(s, mut v, mut p, w) } }
+        if s.on("selecting") { select_bar(s, mut v, mut p, w) }
+        if !s.prop("chat.online").yes() && !s.on("selecting") {
+            let os = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+            v.col("off", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 8.0, bottom: 8.0 + update_h(s) }, style: os }) { mut v =>
+                button(s, mut v, mut p, "o", "Offline", ButtonLook { h: 22.0, size: 11.0, pad: 8.0, fill: l.card }, push("retry"))
+            }
+        }
+        sound_bar(s, mut v, mut p, w)
+        carried(s, mut v, mut p, w)
+        v.row("split", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.rect("grip", ui.Box { w: .Fixed(6.0), h: .Fill })
+            let grip = v.scope_id().child("grip")
+            let dragging = s.on("dragWidth")
+            let rail = rail_w(s)
+            if dragging || v.hover_within(grip) { p.cursor = .ResizeEW }
+            v.on_input() { move e => match e.kind {
+                .Down { button, clicks } => if !(button is .Left) {
+                    .Pass
+                } else if clicks == 2 {
+                    .Send(act("splitTwice"))
+                } else {
+                    .Send(set("dragWidth", "$w"))
+                }
+                .Move => if dragging { .Send(set("dragWidth", "${e.rect.x + e.x - rail + 3.0}")) } else { .Pass }
+                .Up { button: _ } => if dragging { .Send(act("splitDone")) } else { .Pass }
+                .Leave => if dragging { .Send(act("splitDone")) } else { .Pass }
+                .Cancel => .Send(set("dragWidth", ""))
+                _ => .Pass
+            } }
+        }
+    }
+}
+priv fn update_h(s: State) -> f32 { if s.prop("chat.update").s("state").is_empty() || s.on("selecting") { 0.0 } else { 46.0 } }
+/// A new version, under the chats: first a button, then its progress, then the restart.
+priv fn update_bar(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let u = s.prop("chat.update")
+    let state = u.s("state")
+    if update_h(s) == 0.0 { return }
+    let l = p.look
+    let st = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+    v.col("update", ui.Box { h: .Fixed(46.0), align: .Center, justify: .Center, pad: ui.Insets { left: 8.0, right: 12.0, bottom: 2.0 }, style: st }) { mut v =>
+        if state == "ready" {
+            let card = v.style(ui.Style { radius: 12.0, bg: .Some(l.card) })
+            v.row("ready", ui.Box { h: .Fixed(38.0), style: card, align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 5.0 } }) { mut v =>
+                let bw = min(button_w(s, mut v, mut p, "Restart", 0.0), w * 0.5)
+                say(s, mut v, mut p, "t", "Update ready", 13.0, SEMIBOLD, l.ink, w - 53.0 - bw)
+                v.space()
+                button(s, mut v, mut p, "go", "Restart", ButtonLook { kind: .Primary, h: 28.0, w: bw }, act("update", "restart"))
+            }
+        } else if state == "working" {
+            let part = v.spring("part", u.f("part").to_f32() / 100.0, T_SLIDE)
+            let track = v.style(ui.Style { radius: 15.0, bg: .Some(l.card), clip_children: true })
+            v.stack("working", ui.Box { style: track, ..fixed(150.0, 30.0) }) { mut v =>
+                fill(mut v, "bar", 0.0, 0.0, 150.0 * ui.clamp01(part), 30.0, ui.Style { bg: .Some(tint(l.card, l.selected)) })
+                v.col("c", amid()) { mut v => say(s, mut v, mut p, "t", "Updating…", 13.0, MEDIUM, l.ink, 134.0) }
+            }
+        } else {
+            v.stack("offer", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                button(s, mut v, mut p, "go", "Update", ButtonLook { kind: .Primary, glyph: "circle-arrow-down" }, act("update"))
+                let id = v.scope_id()
+                let version = u.s("version")
+                if !version.is_empty() { hint(s, mut v, mut p, "Bleeper $version", id, 30.0) }
+            }
+        }
+    }
+}
+/// What the chat list shows, top to bottom: the chat being composed, rows of
+/// pinned tiles, then chats.
+priv fn chat_lines(mut p: Pen, shape: (u64, u64, u64, f32)) -> ui.VList {
+    let old = std.mem.replace(mut p.inbox, .None)
+    if move old is .Some((previous, list)) { if previous == shape { return list } }
+    let (first, pins, count, height) = shape
+    let tall: Vec<f32> = []
+    if first > 0 { tall.push(height) }
+    for _ in 0..pins { tall.push(82.0) }
+    for _ in 0..count { tall.push(height) }
+    tall.push(10.0)
+    list_of(tall)
+}
+priv fn pin_cols(s: State) -> u64 { max(2, ((list_w(s) - 20.0) / 72.0).to_u64()) }
+/// Scrolls the chat list just far enough to show a chat.
+priv fn show_chat(mut s: State, id: str) {
+    let pins = table_ids(s, "pins")
+    if pins.contains(id) { to_top(mut s, "chats"); return }
+    let cols = pin_cols(s)
+    let at = (if s.on("composing") { 1 } else { 0 }) + (pins.len() + cols - 1) / cols
+    let ids = table_ids(s, "inbox")
+    for i in 0..ids.len() { if ids[i] == id { reveal(mut s, "chats", (at + i).to_i64()); return } }
+}
+priv fn chat_rows(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, h: f32) {
+    if s.tables.get_view("inbox") is .Some(inbox) { inbox_rows(s, mut v, mut p, w, h, inbox.order) }
+    else { inbox_rows(s, mut v, mut p, w, h, []) }
+}
+priv fn inbox_rows(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, h: f32, ids: Vec<str>) {
+    let inner = w - 20.0
+    let pins = table_ids(s, "pins")
+    let cols = pin_cols(s)
+    let first: u64 = if s.on("composing") { 1 } else { 0 }
+    let pin_rows = (pins.len() + cols - 1) / cols
+    let tile = std.f32.floor(inner / cols.to_f32())
+    let shape = (first, pin_rows, ids.len(), row_h(s))
+    let list = chat_lines(mut p, shape)
+    v.col("rows", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0 } }) { mut v =>
+        v.stack("in", fixed(inner + 8.0, h)) { mut v =>
+            p.ids.push(("box:chats", v.scope_id()))
+            list_view(s, mut v, mut p, "chats", inner + 8.0, h, mut list) { mut v, mut p, i =>
+                if i < first { chat_row(s, mut v, mut p, "", json("{\"id\":\"\",\"title\":${q(s.t("New Chat"))},\"group\":true}"), inner) }
+                else if i < first + pin_rows {
+                    let r = i - first
+                    v.row("pins", ui.Box { h: .Fixed(82.0) }) { mut v =>
+                        for k in r * cols..min(pins.len(), (r + 1) * cols) { pin_tile(s, mut v, mut p, room_of(s, pins[k]), tile) }
+                    }
+                }
+                else if i < first + pin_rows + ids.len() {
+                    let id = ids[i - first - pin_rows].clone()
+                    let e = room_of(s, id)
+                    chat_row(s, mut v, mut p, id, e, inner)
+                }
+            }
+        }
+    }
+    p.inbox = .Some((shape, move list))
+    if v.is_probe { return }
+    // Faces a little further down are ready before they scroll in.
+    let top = ((p.places.lookup("chats") ?? Spot {}).off / row_h(s)).to_u64()
+    let end = top + (h / row_h(s)).to_u64()
+    p.prefetching = true
+    for i in (if top > 6 { top - 6 } else { 0 })..min(ids.len(), end + 16) {
+        if i >= top && i < end { continue }
+        let f = face_of_row(room_of(s, ids[i]), if s.pref().b("compact") { 34.0 } else { 46.0 }, p.look.sidebar)
+        let _ = portrait(s, mut p, f.url, f.size)
+    }
+    p.prefetching = false
+    // The pin another pinned chat is held over.
+    p.drop = ""
+    if s.press.moved && s.rects.lookup("chats") is .Some(at) {
+        let x = s.press.px - at.x
+        let y = s.press.py - at.y
+        if x >= 0.0 && x < inner && y >= 0.0 && y < h {
+            let down = y + (p.places.lookup("chats") ?? Spot {}).off - first.to_f32() * row_h(s)
+            let over = ""
+            if s.pref().b("regularPins") {
+                if down >= 0.0 { let k = (down / row_h(s)).to_u64(); if k < ids.len() && room_of(s, ids[k]).b("pinned") { over = ids[k].clone() } }
+            } else if down >= 0.0 {
+                let c = (x / tile).to_u64()
+                let k = (down / 82.0).to_u64() * cols + c
+                if c < cols && k < pins.len() { over = pins[k].clone() }
+            }
+            if over != s.press.id { p.drop = over }
+        }
+    }
+}
+/// The pinned chats that can trade places.
+priv fn movable_pins(s: State) -> Vec<str> {
+    if !s.pref().b("regularPins") { return table_ids(s, "pins") }
+    let out: Vec<str> = []
+    for id in table_ids(s, "inbox") { if !room_of(s, id).b("pinned") { break }; out.push(id.clone()) }
+    out
+}
+/// The chat being carried to another place.
+priv fn carried(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    if !s.press.moved { return }
+    let l = p.look
+    let e = room_of(s, s.press.id)
+    let cw = min(w - 10.0, 180.0)
+    let x = clamp(s.press.px - rail_w(s) - cw / 2.0, 2.0, w - cw - 2.0)
+    place(mut v, "carried", x, max(0.0, s.press.py - 52.0), cw, 44.0) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(l.card), radius: 12.0, ..shadowed(l) })
+        v.row("c", ui.Box { style: st, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0 }, ..fixed(cw, 44.0) }) { mut v =>
+            avatar(s, mut v, mut p, "a", Face { label: e.s("title"), url: e.s("avatar"), group: e.b("group"), member: e.s("peerName"), size: 32.0,
+                back: l.card })
+            say_own(s, mut v, mut p, "t", e.s("title"), 13.0, MEDIUM, l.ink, cw - 58.0)
+        }
+    }
+}
+/// Presses on a chat: open, choose, open apart, its menu, or carry a pin.
+/// In a space's own window a chat opens in another.
+priv fn chat_input(s: State, mut v: ui.View<Msg>, roll: str, id: str, win: str) {
+    if !win.is_empty() {
+        v.on_input() { move e => match e.kind {
+            .Down { button, .. } => if button is .Right { .Send(at_pointer("room", id, e)) } else { .Send(act("detach", id)) }
+            _ => rolled(roll, e.kind)
+        } }
+        return
+    }
+    let held = s.press.id == id
+    let carrying = held && s.press.moved
+    let selecting = s.on("selecting")
+    v.on_input() { move e => {
+        let x = e.rect.x + e.x
+        let y = e.rect.y + e.y
+        match e.kind {
+            .Down { button, clicks } => {
+                if button is .Right { .Send(.At { op: "room", a: id.clone(), x, y, w: 0.0, h: 0.0 }) }
+                else if button is .Left && clicks == 2 && !selecting { .Send(act("chatTwice", id)) }
+                else if button is .Left { .Send(act("chatDown", id, "$x $y ${if e.mods.shift { "2" } else if e.mods.cmd { "1" } else { "0" }}")) }
+                else { .Send(act("detach", id)) }
+            }
+            .Move => if held { .Send(act("chatMove", id, "$x $y")) } else { .Pass }
+            .Up { button } => if held && button is .Left { .Send(act("chatUp", id)) } else { .Pass }
+            .Cancel => if held { .Send(act("chatDrop")) } else { .Pass }
+            .Leave => if carrying { .Send(act("chatUp", id)) } else if held { .Send(act("chatDrop")) } else { .Pass }
+            _ => rolled(roll, e.kind)
+        }
+    } }
+}
+priv fn pin_tile(s: State, mut v: ui.View<Msg>, mut p: Pen, e: J, w: f32) {
+    let l = p.look
+    let id = e.s("id")
+    let on = s.app.view.selected == id || s.chosen.contains(id)
+    let unread = e.i("unread")
+    let st = v.style(ui.Style { radius: 11.0, bg: .Some(if on { selected_row(l) } else { CLEAR }),
+        hover_bg: if on { .None } else { .Some(tint(l.sidebar, l.hover)) }, border_w: if s.var("dropPin") == id { 2.0 } else { 0.0 }, border: .Some(l.blue),
+        opacity: if s.press.moved && s.press.id == id { 0.42 } else { 1.0 }, transition: .Curve(M_QUICK) })
+    v.stack("pin:$id", ui.Box { style: st, ..fixed(w, 82.0) }) { mut v =>
+        place(mut v, "a", std.f32.round((w - 48.0) / 2.0), 6.0, 48.0, 48.0) { mut v =>
+            avatar(s, mut v, mut p, "a", face_of_row(e, 48.0, if on { selected_row(l) } else { l.sidebar }))
+        }
+        if unread > 0 || e.b("marked") {
+            let bw = badge_width(s, mut v, unread, e.b("marked"))
+            place(mut v, "n", min(w - 3.0, std.f32.round(w / 2.0) + 32.0) - bw, 6.0, bw, 18.0) { mut v =>
+                badge(s, mut v, mut p, "b", unread, e.b("marked"), false)
+            }
+        }
+        v.col("t", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { top: 59.0 } }) { mut v =>
+            say_own(s, mut v, mut p, "t", e.s("title"), 12.0, if unread > 0 { SEMIBOLD } else { REGULAR }, l.ink, w - 6.0)
+        }
+    }
+    chat_input(s, mut v, p.roll, id, p.win)
+}
+priv fn face_of_row(e: J, size: f32, back: ui.Color) -> Face {
+    let sender = e.s("from")
+    let peer = e.s("peerName")
+    let photo = e.s("peerAvatar")
+    Face { label: e.s("title"), url: e.s("avatar"), group: e.b("group"), member: if peer.is_empty() { if sender == "You" { "" } else { sender } } else { peer },
+        member_url: if photo.is_empty() { e.s("senderAvatar") } else { photo }, size, back, service: e.s("network") }
+}
+/// The button a chat shows under the pointer: its sign, its name and what it does.
+priv fn hover_act(id: str, e: J, action: str, drafting: bool, bold: bool) -> (str, str, Msg) {
+    if drafting { return ("x", "Discard Draft", act("discardDraft", id)) }
+    let (name, label, what) = match action {
+        "Mute" => if e.b("muted") { ("bell", "Unmute", "mute") } else { ("bell-off", "Mute", "mute") }
+        "Mark Read" => if bold { ("mail-open", "Mark as Read", "read") } else { ("mail", "Mark as Unread", "unread") }
+        "Menu" => ("ellipsis", "More", "archive")
+        _ => if e.b("archived") { ("archive-restore", "Unarchive", "archive") } else { ("archive", "Archive", "archive") }
+    }
+    (name, label, act("organize", id, what))
+}
+/// The sign beside a chat's time.
+priv fn row_mark(e: J) -> str {
+    if e.b("muted") || e.b("labelMuted") { return "bell-off" }
+    if e.has("snooze") { return "clock" }
+    if e.has("nextReminder") { return "alarm-clock" }
+    if e.has("scheduled") { return "send" }
+    if e.b("pinned") { "pin" } else { "" }
+}
+/// The last thing that happened in a chat, in words.
+priv fn row_text(s: State, e: J) -> str {
+    let typing = e.s("typing")
+    let sender = e.s("from")
+    if !typing.is_empty() {
+        s.t("$typing is typing…")
+    } else if e.has("preview") {
+        if sender.is_empty() { s.tongue.preview(e.s("kind"), e.s("preview")) } else { "${named(s, sender)}: ${s.tongue.preview(e.s("kind"), e.s("preview"))}" }
+    } else if e.b("invited") {
+        s.t("Invitation")
+    } else if e.b("request") {
+        s.t("Message request")
+    } else {
+        ""
+    }
+}
+priv fn chat_row(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, e: J, w: f32) {
+    let l = p.look
+    let pr = s.pref()
+    let compact = pr.b("compact")
+    let preview = pr.b("previews")
+    let h = row_h(s)
+    let on = if s.on("composing") { id.is_empty() } else { s.app.view.selected == id }
+    let picked = s.chosen.contains(id)
+    let unread = e.i("unread")
+    let marked = e.b("marked")
+    let bold = unread > 0 || marked
+    let key = "row:$id"
+    let node = v.scope_id().child(key)
+    let hover = v.hover_within(node)
+    if hover && p.hands { p.cursor = .Pointer }
+    if hover { p.hot = id.clone() }
+    let selecting = s.on("selecting") && p.win.is_empty()
+    let back = if on || picked { selected_row(l) } else if hover { tint(l.sidebar, l.hover) } else { l.sidebar }
+    let st = v.style(ui.Style { radius: 11.0, bg: .Some(if back == l.sidebar { CLEAR } else { back }),
+        border_w: if !id.is_empty() && s.var("dropPin") == id { 2.0 } else { 0.0 }, border: .Some(l.blue),
+        opacity: if s.press.moved && s.press.id == id { 0.42 } else { 1.0 }, transition: .Curve(M_QUICK) })
+    let typing = e.s("typing")
+    let note = e.s("draft")
+    if note.is_empty() { note = e.s("draftSummary") }
+    let drafting = !note.is_empty()
+    let sender = e.s("from")
+    let text = row_text(s, e)
+    let size = if compact { 34.0 } else { 46.0 }
+    let x = 8.0 + size + (if compact { 8.0 } else { 10.0 })
+    let here = space_id(s)
+    let when = if here == "scheduled" {
+        e.i("scheduled")
+    } else if here == "reminders" {
+        if e.has("nextReminder") { e.i("nextReminder") } else { e.i("snooze") }
+    } else {
+        e.i("time")
+    }
+    let stamp = if drafting || id.is_empty() { "" } else { s.clock().stamp(when) }
+    let mark = if drafting { "" } else { row_mark(e) }
+    let stamp_w = if stamp.is_empty() { 0.0 } else { std.f32.ceil(span_of(mut v, p, stamp, 11.0, REGULAR)) }
+    let meta = stamp_w + (if mark.is_empty() { 0.0 } else { 16.0 })
+    let action = pr.s("hoverAction")
+    let actionable = !selecting && !id.is_empty() && (drafting || action != "None")
+    let acting = hover && actionable
+    let badge_w = badge_width(s, mut v, unread, marked)
+    let room = w - x - 8.0 - (if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 })
+    let faces = e.b("group") && !sender.is_empty() && sender != "You" && !drafting && typing.is_empty()
+    let spans: Vec<Span> = []
+    let detail = preview && (drafting || !text.is_empty())
+    if detail {
+        let color = if !typing.is_empty() { l.blue } else if bold && !drafting { l.ink } else { l.sub }
+        if drafting { spans.push(Span { text: "${s.t("Draft:")} ", face: SEMIBOLD, color: l.blue }); spans.push(Span { text: flat(note), color }) }
+        else {
+            spans.push(Span { text: if faces { "\u{2003}\u{2009}${flat(text)}" } else { flat(text) },
+                face: if bold && !e.b("muted") { MEDIUM } else { REGULAR }, color })
+        }
+    }
+    let b = if detail { p.block(mut v, "pv:$id", spans, if compact { 12.0 } else { 13.0 }, room, if compact { 1 } else { 2 }) } else { Block {} }
+    b.line = 16.0
+    let ty = std.f32.round((h - 18.0 - b.h()) / 2.0)
+    // The hover button occupies the metadata slot. Neither text column is
+    // remeasured or moved as the pointer crosses the list.
+    let slot = max(meta, if actionable { 22.0 } else { 0.0 })
+    let end = w - 8.0 - (if !detail && badge_w > 0.0 { badge_w + 6.0 } else { 0.0 })
+    let title_w = max(8.0, end - x - (if slot > 0.0 { slot + 6.0 } else { 0.0 }))
+    v.stack(key, ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+        place(mut v, "a", 8.0, std.f32.round((h - size) / 2.0), size, size) { mut v => avatar(s, mut v, mut p, "a", face_of_row(e, size, back)) }
+        if selecting {
+            place(mut v, "pick", 5.0, 7.0, 21.0, 21.0) { mut v =>
+                pick_mark(mut v, l, picked, 21.0)
+            }
+        }
+        place(mut v, "t", x, ty, title_w, 18.0) { mut v =>
+            v.row("r", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                say_own(s, mut v, mut p, "t", e.s("title"), if compact { 13.0 } else { 14.0 }, if bold { BOLD } else if on { SEMIBOLD } else { MEDIUM },
+                    l.ink, title_w)
+            }
+        }
+        if meta > 0.0 {
+            let ms = v.style(ui.Style { opacity: if acting { 0.0 } else { 1.0 }, transition: .Curve(M_FAST) })
+            place_styled(mut v, "meta", end - meta, ty, meta, 18.0, ms) { mut v =>
+                v.row("r", ui.Box { h: .Fill, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                    if !mark.is_empty() { glyph(mut v, "g", mark, 12.0, l.hint) }
+                    if !stamp.is_empty() { say(s, mut v, mut p, "s", stamp, 11.0, REGULAR, if bold && !e.b("muted") { l.blue } else { l.hint }) }
+                }
+            }
+        }
+        if detail {
+            place(mut v, "p", x, ty + 18.0, room, b.h()) { mut v =>
+                paint(s, mut v, mut p, "x", b, spans)
+                if faces {
+                    place(mut v, "f", 0.0, 2.0, 12.0, 12.0) { mut v =>
+                        avatar(s, mut v, mut p, "a", Face { label: sender.clone(), url: e.s("senderAvatar"), size: 12.0 })
+                    }
+                }
+            }
+        }
+        if badge_w > 0.0 {
+            let side = if unread <= 0 || !pr.b("unreadCount") { 10.0 } else { 18.0 }
+            let cy = if detail { ty + 18.0 + b.h() / 2.0 } else { h / 2.0 }
+            place(mut v, "n", w - 8.0 - badge_w, cy - side / 2.0, badge_w, side) { mut v => badge(s, mut v, mut p, "b", unread, marked, e.b("muted")) }
+        }
+        if acting {
+            let (name, label, run) = hover_act(id, e, action, drafting, bold)
+            let hs = v.style(ui.Style { fade_enter: true, transition: .Curve(M_FAST) })
+            place_styled(mut v, "h", end - 22.0, ty - 3.0, 24.0, 24.0, hs) { mut v =>
+                icon_button(s, mut v, mut p, "b", name, IconLook { size: 24.0, round: 7.0, icon: 16.0, hint: label }, run.clone())
+                if !drafting && action == "Menu" { opens(mut v, p.roll, "room", id) }
+            }
+        }
+    }
+    if !id.is_empty() { chat_input(s, mut v, p.roll, id, p.win) }
+}
+priv fn flat(t: str) -> str { std.text.join(words_of(t), " ") }
+
+priv fn empty_list(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let here = space_id(s)
+    let any = table_len(s, "allChats") > 0
+    let online = s.prop("chat.online").yes()
+    let text = if !online && !any { "Connecting…" } else { match here {
+        "inbox" => if any { "All caught up!" } else { "Welcome to Bleeper" }
+        "requests" => "No message requests", "reminders" => "No reminders yet", "scheduled" => "Nothing is waiting to be sent", "bookmarks" => "No bookmarks", "notebooks" => "No notebooks yet"
+        "low" => "Low Priority is empty", "archive" => "Nothing in the archive", _ => "No messages yet"
+    } }
+    let more = if !any || !s.app.view.filter.is_empty() { "" } else { match here {
+        "reminders" => "Right-click a chat or message and choose Remind Me to add one"
+        "scheduled" => "To schedule a message, use the clock beside the message box"
+        _ => ""
+    } }
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        para(s, mut v, mut p, "t", text, 15.0, MEDIUM, l.ink, w - 32.0, 0, .Center)
+        if !more.is_empty() { para(s, mut v, mut p, "m", more, 13.0, REGULAR, l.sub, w - 44.0, 0, .Center) }
+        if !any && online && s.prop("chat.canBridge").yes() {
+            button(s, mut v, mut p, "add", "Add an Account", ButtonLook { kind: .Subtle }, act("settings", "Accounts", "add"))
+        }
+        if !s.app.view.filter.is_empty() { button(s, mut v, mut p, "clear", "Clear filter", ButtonLook {}, push("filter")) }
+        else if here == "inbox" && any { button(s, mut v, mut p, "break", "Need a break?", ButtonLook { kind: .Subtle, size: 12.0, h: 26.0 }, act("game")) }
+    }
+    if here == "inbox" && any {
+        v.col("else", ui.Box { h: .Fill, align: .Center, justify: .End, gap: 8.0, pad: ui.Insets { bottom: 42.0 } }) { mut v =>
+            say(s, mut v, mut p, "a", "If you’re looking for", 12.0, REGULAR, l.ink)
+            say(s, mut v, mut p, "b", "something, check the", 12.0, REGULAR, l.ink)
+            v.row("r", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                button(s, mut v, mut p, "x", "Archive", ButtonLook { size: 12.0, fill: tint(l.sidebar, l.selected) }, act("space", "archive"))
+                say(s, mut v, mut p, "o", "or", 12.0, REGULAR, l.ink)
+                button(s, mut v, mut p, "y", "Low Priority", ButtonLook { size: 12.0, fill: tint(l.sidebar, l.selected) }, act("space", "low"))
+            }
+        }
+    }
+}
+priv fn select_bar(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let wrap = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 14.0, transition: .Curve(M_POP) })
+    let st = v.style(ui.Style { bg: .Some(l.paper), radius: 12.0, ..shadowed(l) })
+    v.col("bar", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(7.0), style: wrap }) { mut v =>
+        v.row("b", ui.Box { h: .Fixed(38.0), style: st, align: .Center, pad: ui.Insets { right: 3.0 } }) { mut v =>
+            icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Cancel" }, act("cancelSelection"))
+            say(s, mut v, mut p, "n", "${s.chosen.len()} selected", 13.0, MEDIUM, l.ink)
+            v.space()
+            icon_button(s, mut v, mut p, "all", "check-check", IconLook { hint: "Select All" }, act("chooseAll"))
+            menu_button(s, mut v, mut p, "more", "ellipsis", IconLook { hint: "Actions" }, "bulk")
+        }
+    }
+}

@@ -1,0 +1,98 @@
+namespace engine
+
+// Auto-archive uses the rule Beeper keeps. The deadline is saved with the
+// chat, so any signed-in device can cancel or complete it.
+
+priv fn active_rule(data: V) -> V {
+    for r in data.list("rules") {
+        let kind = r.s2("trigger", "kind")
+        if r.b("enabled") && r.s2("scope", "kind") == "global" && r.s2("action", "kind") == "archive" && (kind == "after_read" || kind == "after_reply") {
+            return r.get("trigger")
+        }
+    }
+    obj()
+}
+pub fn Eng.archive_rule(e: Eng) -> V { active_rule(e.s.globals.get("autoArchive")) }
+pub fn Eng.set_archive_rule(mut e: Eng, data: V) needs { All } {
+    if !e.s.connected { e.error("Reconnect before changing auto-archive."); return }
+    let old = e.s.globals.get("autoArchive")
+    e.apply_archive_rule(data)
+    e.save_globals()
+    e.account_data("", "com.beeper.auto_archive_settings", data, job("automation.rule").kv("old", old))
+}
+pub fn Eng.apply_archive_rule(mut e: Eng, data: V) needs { All } {
+    e.s.globals.set("autoArchive", data.object())
+    let kind = active_rule(data).s("kind")
+    if e.s.connected {
+        for id in e.s.rooms.keys() { let rule = e.ms(id, "automaticRule"); if !rule.is_empty() && rule != kind { e.room_action("autoArchive", id, obj()) } }
+    }
+    e.profile_changed()
+}
+pub fn Eng.archivable(e: Eng, id: str) -> bool {
+    if !e.known(id) || e.mi(id, "reminder") != 0 { return false }
+    for k in ["archived", "pinned", "low", "hidden", "request", "invited", "space"] { if e.mb(id, k) { return false } }
+    true
+}
+pub fn Eng.archive_satisfied(e: Eng, id: str, kind: str) -> bool {
+    for x in e.sources(id) { if e.mi(x, "unread") > 0 || e.mb(x, "marked") { return false } }
+    kind == "after_read" || e.last_of(id).b("mine")
+}
+pub fn Eng.trigger_archive(mut e: Eng, room: str, kind: str) needs { All } {
+    let trigger = e.archive_rule()
+    let id = or(e.parent_chat(room), room)
+    if trigger.s("kind") != kind || !e.archivable(id) { return }
+    let wait = max(trigger.i("delay_ms"), 0)
+    e.room_action("autoArchive", id, obj().ki("value", now() + wait).kv("trigger", trigger))
+    e.after(clamp(wait + 20, 20, 5000), job("automation.due"), "automation.due")
+}
+pub fn Eng.archive_candidates(e: Eng) -> V needs { All } {
+    let rule = e.archive_rule()
+    let kind = rule.s("kind")
+    let out = arr()
+    if kind.is_empty() { return out }
+    let before_ = now() - rule.i("delay_ms")
+    for id in e.s.inbox.ids { if e.room(id).i("time") <= before_ && e.archivable(id) && e.archive_satisfied(id, kind) { out.add(txt(id)) } }
+    out
+}
+
+// Starting with the desktop.
+
+pub fn autostart_file() -> str needs { All } { "${config_home()}/autostart/bleeper.desktop" }
+pub fn autostart() -> bool needs { All } {
+    if std.os.target() is .Windows { return Sys.autostart() != 0 }
+    file_info(autostart_file()).regular
+}
+pub fn Eng.set_autostart(mut e: Eng, on: bool) needs { All } {
+    if std.os.target() is .Windows {
+        let app = cstr(if on { std.sys.Env.var("BLEEPER_APP") ?? "" } else { "" })
+        if Sys.set_autostart(app.view_of()) == 0 { e.error("Couldn’t update your login apps.") }
+        e.touch("chat.autostart")
+        return
+    }
+    if !flatpak().is_empty() {
+        e.portal("Background", "RequestBackground", "sa{sv}", [txt("")], [("autostart", "b", yes(on)), ("commandline", "as", texts(["bleeper"]))], job("desk.autostart"))
+        return
+    }
+    let path = autostart_file()
+    if !on { if autostart() && !delete_file(path) { e.error("Couldn’t update your login apps.") } }
+    else {
+        let app = std.sys.Env.var("BLEEPER_APP") ?? "bleeper"
+        for c in ["\\", "\"", "`", "$"] { app = app.replace(c, "\\\\$c") }
+        let entry = "[Desktop Entry]\nType=Application\nName=Bleeper\nIcon=bleeper\nExec=\"${app.replace("%", "%%")}\"\nTerminal=false\n"
+        if !make_folder(folder_of(path)) || !write_private(path, std.bytes.of_str(entry).view_of()) { e.error("Couldn’t update your login apps.") }
+    }
+    e.touch("chat.autostart")
+}
+/// Opens the app again once this one has closed.
+pub fn relaunch() needs { All } {
+    let app = std.sys.Env.var("BLEEPER_APP") ?? "bleeper"
+    if std.os.target() is .Windows { let _ = Sys.forward(); let _ = start([app], environment(["BLEEPER_LINK", "BLEEPER_APP", "BLEEPER_UI_PID"]), "", false); return }
+    let _ = start(["setsid", "-f", app], environment(["BLEEPER_LINK", "BLEEPER_APP"]), "", false)
+}
+pub fn Eng.automation_job(mut e: Eng, j: V, _v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "due" => e.expired_timers()
+        "rule" => if !why.is_empty() { e.apply_archive_rule(j.get("old")); e.save_globals(); e.error(why) }
+        _ => {}
+    }
+}

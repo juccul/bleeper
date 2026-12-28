@@ -1,0 +1,516 @@
+namespace engine
+
+// Sound and film. GStreamer works in a process of its own, started for the
+// first sound: a damaged file can't take the engine along.
+
+extern service Gst {
+    fn init(argc: u64, argv: u64) = "gst_init"
+    fn make(@ptr kind: [u8], name: u64) -> u64 = "gst_element_factory_make"
+    fn known(@ptr kind: [u8]) -> u64 = "gst_element_factory_find"
+    fn bin(@ptr words: [u8], ghosts: i32, error: u64) -> u64 = "gst_parse_bin_from_description"
+    fn launch(@ptr words: [u8], error: u64) -> u64 = "gst_parse_launch"
+    fn find(bin: u64, @ptr name: [u8]) -> u64 = "gst_bin_get_by_name"
+    fn add(bin: u64, item: u64) -> i32 = "gst_bin_add"
+    fn join(from: u64, to: u64) -> i32 = "gst_element_link"
+    fn unref(object: u64) = "gst_object_unref"
+    fn put(object: u64, @ptr name: [u8], @ptr value: [u8]) = "gst_util_set_object_arg"
+    fn give(object: u64, @ptr name: [u8], @ptr value: [u64]) = "g_object_set_property"
+    fn ask(object: u64, @ptr name: [u8], @ptr mut value: [u64]) = "g_object_get_property"
+    fn value_init(@ptr mut value: [u64], kind: u64) -> u64 = "g_value_init"
+    fn value_object(@ptr mut value: [u64], object: u64) = "g_value_set_object"
+    fn value_int(@ptr value: [u64]) -> i32 = "g_value_get_int"
+    fn value_end(@ptr mut value: [u64]) = "g_value_unset"
+    fn element_kind() -> u64 = "gst_element_get_type"
+    fn state(element: u64, state: i32) -> i32 = "gst_element_set_state"
+    fn position(element: u64, format: i32, @ptr mut at: [i64]) -> i32 = "gst_element_query_position"
+    fn duration(element: u64, format: i32, @ptr mut at: [i64]) -> i32 = "gst_element_query_duration"
+    fn seek(element: u64, rate: f64, format: i32, flags: i32, from_kind: i32, from: i64, to_kind: i32, to: i64) -> i32 = "gst_element_seek"
+    fn send(element: u64, event: u64) -> i32 = "gst_element_send_event"
+    fn eos() -> u64 = "gst_event_new_eos"
+    fn bus(element: u64) -> u64 = "gst_element_get_bus"
+    fn next(bus: u64) -> u64 = "gst_bus_pop"
+    fn end(message: u64) = "gst_mini_object_unref"
+    fn error(message: u64, @ptr mut error: [u64], detail: u64) = "gst_message_parse_error"
+    fn buffering(message: u64, @ptr mut percent: [i32]) = "gst_message_parse_buffering"
+    fn error_end(error: u64) = "g_error_free"
+    fn sample(sink: u64, wait: u64) -> u64 = "gst_app_sink_try_pull_sample"
+    fn first(sink: u64, wait: u64) -> u64 = "gst_app_sink_try_pull_preroll"
+    fn sample_buffer(sample: u64) -> u64 = "gst_sample_get_buffer"
+    fn sample_caps(sample: u64) -> u64 = "gst_sample_get_caps"
+    fn caps_part(caps: u64, k: u32) -> u64 = "gst_caps_get_structure"
+    fn part_int(part: u64, @ptr name: [u8], @ptr mut n: [i32]) -> i32 = "gst_structure_get_int"
+    fn part_text(part: u64, @ptr name: [u8]) -> u64 = "gst_structure_get_string"
+    fn part_end(part: u64) = "gst_structure_free"
+    fn extract(buffer: u64, offset: u64, mut to: [u8]) -> u64 = "gst_buffer_extract"
+    fn provider(@ptr name: [u8]) -> u64 = "gst_device_provider_factory_get_by_name"
+    fn watch(provider: u64) -> i32 = "gst_device_provider_start"
+    fn watched(provider: u64) = "gst_device_provider_stop"
+    fn devices(provider: u64) -> u64 = "gst_device_provider_get_devices"
+    fn device_is(device: u64, @ptr kind: [u8]) -> i32 = "gst_device_has_classes"
+    fn device_name(device: u64) -> u64 = "gst_device_get_display_name"
+    fn device_parts(device: u64) -> u64 = "gst_device_get_properties"
+    fn device_open(device: u64, name: u64) -> u64 = "gst_device_create_element"
+    fn list_end(list: u64) = "g_list_free"
+    fn free(at: u64) = "g_free"
+}
+pub bundle Sound = { std.sys.Host, Sys, Enchant, Gst }
+
+// The engine's side.
+
+pub struct Player { pipe: Pipe = Pipe { ended: true }, asked: i64 = 0 }
+
+priv fn Eng.play_start(mut e: Eng) needs { All } {
+    if !e.play.pipe.live() { 
+        let env = environment([])
+        if std.os.target() is .Windows {
+            env.push("GST_PLUGIN_SYSTEM_PATH_1_0=${app_folder()}/gstreamer")
+            env.push("GST_REGISTRY_1_0=${cache_home()}/gstreamer.bin")
+            make_folder(cache_home())
+        }
+        e.play.pipe = start([own_program(), "--player"], env)
+    }
+}
+pub fn Eng.play_call(mut e: Eng, name: str, args: Vec<V>) -> V needs { All } {
+    // Nothing plays or records without a player, so there is nothing to end.
+    if !e.play.pipe.live() && among(["stop", "toggle", "seek", "rate", "volume", "mute", "size", "pauseRecording", "finishRecording",
+            "cancelRecording"], name) {
+        return nil()
+    }
+    e.play_start()
+    e.play.asked = now()
+    e.play.pipe.line(obj().kv("a", list_of(args.clone())).ks("n", name).raw())
+    if name != "microphones" && name != "hasOutput" { return nil() }
+    // These two are answered at once.
+    let until = now() + 4000
+    while now() < until && e.play.pipe.live() {
+        wait_for([(e.play.pipe.fd, e.play.pipe.pending())], 200)
+        e.play.pipe.drain()
+        let found = e.play_heard()
+        if found.kind != 'z' { return found }
+    }
+    if name == "hasOutput" { yes(false) } else { arr() }
+}
+/// Passes on what the player reported; answers a question it was asked.
+priv fn Eng.play_heard(mut e: Eng) -> V needs { All } {
+    let answer = nil()
+    e.play.pipe.fill()
+    for l in e.play.pipe.lines() {
+        let v = parse_bytes(l.view_of())
+        if v.has("r") { answer = v.get("r") }
+        // Its libraries take more memory than the whole engine, so a player with
+        // nothing left to do goes; only the engine knows that nothing is on its way.
+        else if v.s("n") == "idle" { if now() - e.play.asked > IDLE / 2 { e.play_end(); return answer } }
+        else { e.signal("media", v.s("n"), v.list("a")) }
+    }
+    answer
+}
+pub fn Eng.play_work(mut e: Eng) needs { All } {
+    e.play_heard()
+    if e.play.pipe.ended && e.play.pipe.fd >= 0 {
+        let pid = e.play.pipe.pid
+        e.play.pipe.shut()
+        e.bury(pid)
+        e.signal("media", "recordingFailed", [txt(""), txt("The recorder stopped.")])
+        e.signal("media", "failed", [txt(""), txt("The player stopped.")])
+    }
+}
+pub fn Eng.play_end(mut e: Eng) needs { All } {
+    if e.play.pipe.fd < 0 { return }
+    let pid = e.play.pipe.pid
+    e.play.pipe.shut()
+    e.bury(pid)
+}
+
+// The player's side.
+
+priv struct Voice {
+    id: str
+    at: u64
+    bus: u64
+    screen: u64 = 0
+    fit: u64 = 0
+    playing: bool = false
+    over: bool = false
+    loaded: bool = false
+    waiting: bool = false
+    rate: f64 = 1.0
+    muted: bool = false
+    slot: i64 = 0
+    last: str = ""
+    told: i64 = 0
+}
+priv struct Take { at: u64 = 0, bus: u64 = 0, file: str = "", paused: bool = false, ending: i64 = 0, began: i64 = 0, length: i64 = 0, told: i64 = 0,
+    discard: bool = false }
+priv struct Deck { out: Pipe, voices: Vec<Voice> = [], take: Take = Take {} }
+
+/// How long a player waits for more to do.
+const IDLE: i64 = 60000
+const NOW: i32 = 4
+const PAUSED: i32 = 3
+const NONE: i32 = 1
+const TIME: i32 = 3
+const MS: i64 = 1000000
+
+priv fn set(object: u64, name: str, value: str) needs { Sound } { let n = cstr(name); let v = cstr(value); Gst.put(object, n.view_of(), v.view_of()) }
+priv fn text_at(at: u64) -> str needs { Sound } {
+    if at == 0 { return "" }
+    let text = std.bytes.Bytes.zeroed(1024)
+    Enchant.copy(mut text.slice_mut(0, 1023), at, 1023)
+    let len: u64 = 0
+    while text.view_of()[len] != 0 { len += 1 }
+    utf8(text.view_of()[0..len])
+}
+priv fn words_at(at: u64, n: u64) -> Vec<u64> needs { Sound } { let w: Vec<u64> = [0 for _k in 0..n]; Enchant.pointers(mut w.slice_mut(0, n), at, n * 8); w }
+priv fn count_of(object: u64, name: str) -> i32 needs { Sound } {
+    let value: Vec<u64> = [0, 0, 0]
+    let n = cstr(name)
+    Gst.ask(object, n.view_of(), mut value.slice_mut(0, 3))
+    let c = Gst.value_int(value.view_of())
+    Gst.value_end(mut value.slice_mut(0, 3))
+    c
+}
+priv fn has_part(kind: str) -> bool needs { Sound } { let k = cstr(kind); let f = Gst.known(k.view_of()); if f != 0 { Gst.unref(f) }; f != 0 }
+/// The kind of a message and, for an error, its text.
+priv fn bus_message(at: u64) -> (u64, str) needs { Sound } {
+    let kind = words_at(at + 64, 1)[0] & 0xffffffff
+    if kind != 2 { return (kind, "") }
+    let error: Vec<u64> = [0]
+    Gst.error(at, mut error.slice_mut(0, 1), 0)
+    if error[0] == 0 { return (kind, "") }
+    let text = text_at(words_at(error[0], 2)[1])
+    Gst.error_end(error[0])
+    (kind, text)
+}
+priv fn frame_size(w: i64, h: i64) -> str { "video/x-raw,format=RGBA,width=[1,${max(w, 1)}],height=[1,${max(h, 1)}],pixel-aspect-ratio=1/1" }
+priv fn file_uri(path: str) -> str {
+    if !rooted(path) { return path.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_str(if path.starts_with("/") { "file://" } else { "file:///" })
+    let digits = "0123456789ABCDEF"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if alnum(c) || c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) }
+        else { out.push_byte('%'); out.push_byte(digits.byte((c / 16).to_u64())); out.push_byte(digits.byte((c % 16).to_u64())) }
+    }
+    utf8(out.view_of())
+}
+
+priv fn Deck.say(mut d: Deck, name: str, args: Vec<V>) needs { Sound } { d.out.line(obj().kv("a", list_of(args.clone())).ks("n", name).raw()) }
+priv fn Deck.find(d: Deck, id: str) -> Option<u64> { for i in 0..d.voices.len() { if d.voices[i].id == id { return .Some(i) } }; .None }
+priv fn Voice.time(v: Voice) -> (i64, i64) needs { Sound } {
+    let at: Vec<i64> = [0]
+    let of: Vec<i64> = [0]
+    if Gst.position(v.at, TIME, mut at.slice_mut(0, 1)) == 0 { at[0] = 0 }
+    if Gst.duration(v.at, TIME, mut of.slice_mut(0, 1)) == 0 { of[0] = 0 }
+    let long = max(of[0], 0) / MS
+    (if v.over { long } else { max(at[0], 0) / MS }, long)
+}
+priv fn Deck.report(mut d: Deck, i: u64) needs { Sound } {
+    let v = d.voices[i].clone()
+    let (at, of) = v.time()
+    let args: Vec<V> = [txt(v.id), yes(v.playing), num(at), num(of), real(v.rate), yes(v.muted)]
+    // A moving position alone is told ten times a second.
+    let line = "${v.playing} $of ${v.rate} ${v.muted}${if v.playing { "" } else { " $at" }}"
+    if line == v.last && (!v.playing || now() - v.told < 100) { return }
+    d.voices[i].last = line
+    d.voices[i].told = now()
+    d.say("playback", args)
+}
+priv fn Voice.go(mut v: Voice, position: i64) needs { Sound } {
+    // Flush, and land exactly.
+    Gst.seek(v.at, v.rate, TIME, 3, 1, max(position, 0) * MS, 0, -1)
+    v.over = false
+}
+priv fn Deck.open(mut d: Deck, id: str, url: str, w: i64, h: i64, playing: bool) needs { Sound } {
+    d.stop(id)
+    let kind = cstr("playbin")
+    let at = Gst.make(kind.view_of(), 0)
+    if at == 0 { d.say("failed", [txt(id), txt("GStreamer’s basic plugins are missing.")]); return }
+    let v = Voice { id: id.clone(), at, bus: Gst.bus(at), playing }
+    set(at, "uri", file_uri(url))
+    // Speech keeps its pitch at other speeds.
+    if has_part("scaletempo") { set(at, "audio-filter", "scaletempo") }
+    if w > 0 {
+        let words = cstr("videoflip method=automatic ! videorate drop-only=true max-rate=30 ! videoconvertscale ! capsfilter name=fit caps=\"${frame_size(w, h)}\" ! appsink name=screen max-buffers=2 drop=true")
+        let screen = Gst.bin(words.view_of(), 1, 0)
+        if screen != 0 {
+            let a = cstr("screen")
+            let b = cstr("fit")
+            v.screen = Gst.find(screen, a.view_of())
+            v.fit = Gst.find(screen, b.view_of())
+            let value: Vec<u64> = [0, 0, 0]
+            Gst.value_init(mut value.slice_mut(0, 3), Gst.element_kind())
+            Gst.value_object(mut value.slice_mut(0, 3), screen)
+            let n = cstr("video-sink")
+            Gst.give(at, n.view_of(), value.view_of())
+            Gst.value_end(mut value.slice_mut(0, 3))
+        }
+    } else { set(at, "flags", "audio+soft-volume") }
+    Gst.state(at, if playing { NOW } else { PAUSED })
+    d.voices.push(move v)
+}
+priv fn Voice.close(v: Voice) needs { Sound } {
+    Gst.state(v.at, NONE)
+    if v.screen != 0 {
+        Gst.unref(v.screen)
+        let base = "${runtime_folder()}/bleeper-pictures/video-${left(key_for(v.id), 12)}"
+        for slot in 0..3 { let _ = delete_file("$base-$slot") }
+    }
+    if v.fit != 0 { Gst.unref(v.fit) }
+    Gst.unref(v.bus)
+    Gst.unref(v.at)
+}
+priv fn Deck.stop(mut d: Deck, id: str) needs { Sound } {
+    let .Some(i) = d.find(id) else { return }
+    let gone: Option<Voice> = try d.voices.remove(i)
+    if gone is .Some(v) { v.close() }
+}
+priv fn Deck.voice(mut d: Deck, i: u64) needs { Sound } {
+    let id = d.voices[i].id.clone()
+    let bad = ""
+    let failed = false
+    loop {
+        let m = Gst.next(d.voices[i].bus)
+        if m == 0 { break }
+        let (kind, text) = bus_message(m)
+        if kind == 2 { failed = true; bad = text }
+        else if kind == 1 {
+            d.voices[i].playing = false
+            d.voices[i].over = true
+            Gst.state(d.voices[i].at, PAUSED)
+            d.report(i)
+            d.say("ended", [txt(id)])
+            // A film can be played again from its last frame; a sound is over.
+            if d.voices[i].screen == 0 { Gst.end(m); d.stop(id); return }
+        } else if kind == 32 {
+            let percent: Vec<i32> = [100]
+            Gst.buffering(m, mut percent.slice_mut(0, 1))
+            let wait = percent[0] < 100
+            if wait != d.voices[i].waiting {
+                d.voices[i].waiting = wait
+                if d.voices[i].playing { let _ = Gst.state(d.voices[i].at, if wait { PAUSED } else { NOW }) }
+            }
+        } else if kind == 0x200000 && !d.voices[i].loaded {
+            d.voices[i].loaded = true
+            let at = d.voices[i].at
+            let (_, of) = d.voices[i].time()
+            d.say("loaded", [txt(id), yes(count_of(at, "n-audio") > 0), yes(count_of(at, "n-video") > 0), num(of)])
+            if d.voices[i].rate != 1.0 { d.voices[i].go(0) }
+        }
+        Gst.end(m)
+    }
+    if failed { d.stop(id); d.say("failed", [txt(id), txt(bad)]); return }
+    if d.voices[i].screen != 0 { d.film(i) }
+    if d.voices[i].loaded { d.report(i) }
+}
+priv fn Deck.film(mut d: Deck, i: u64) needs { Sound } {
+    let shot: u64 = 0
+    loop {
+        let s = if d.voices[i].playing { Gst.sample(d.voices[i].screen, 0) } else { Gst.first(d.voices[i].screen, 0) }
+        if s == 0 { break }
+        if shot != 0 { Gst.end(shot) }
+        shot = s
+    }
+    if shot == 0 { return }
+    let caps = Gst.sample_caps(shot)
+    let w: Vec<i32> = [0]
+    let h: Vec<i32> = [0]
+    if caps != 0 {
+        let part = Gst.caps_part(caps, 0)
+        let a = cstr("width")
+        let b = cstr("height")
+        Gst.part_int(part, a.view_of(), mut w.slice_mut(0, 1))
+        let _ = Gst.part_int(part, b.view_of(), mut h.slice_mut(0, 1))
+    }
+    let size = w[0].to_u64() * h[0].to_u64() * 4
+    if size > 0 && size < 134217728 {
+        let pixels = std.bytes.Bytes.zeroed(size)
+        let got = Gst.extract(Gst.sample_buffer(shot), 0, mut pixels.slice_mut(0, size))
+        let folder = "${runtime_folder()}/bleeper-pictures"
+        make_folder(folder)
+        d.voices[i].slot = (d.voices[i].slot + 1) % 3
+        let path = "$folder/video-${left(key_for(d.voices[i].id), 12)}-${d.voices[i].slot}"
+        let name = cstr(path)
+        let fd = Sys.open(name.view_of(), 1 + 64 + 512 + CLOEXEC, 0o600)
+        if got == size && fd >= 0 {
+            let sent: u64 = 0
+            while sent < size { let n = Sys.write(fd, pixels.view_of()[sent..size]); if n <= 0 { break }; sent += n.to_u64() }
+            if sent == size { d.say("frame", [txt(d.voices[i].id), txt(path), num(w[0].to_i64()), num(h[0].to_i64())]) }
+        }
+        if fd >= 0 { let _ = Sys.close(fd) }
+    }
+    Gst.end(shot)
+}
+
+/// Sound devices of one kind by name, with an owned handle each. The sound
+/// server knows them all; bare ALSA only counts without one.
+priv fn devices(kind: str) -> Vec<(str, u64)> needs { Sound } {
+    if std.os.target() is .Windows { return devices_from("wasapi2deviceprovider", kind) }
+    let found = devices_from("pulsedeviceprovider", kind)
+    if found.is_empty() { devices_from("alsadeviceprovider", kind) } else { found }
+}
+priv fn devices_from(provider: str, kind: str) -> Vec<(str, u64)> needs { Sound } {
+    let out: Vec<(str, u64)> = []
+    let n = cstr(provider)
+    let k = cstr(kind)
+    let class = cstr("device.class")
+    let from = Gst.provider(n.view_of())
+    if from == 0 { return out }
+    if Gst.watch(from) != 0 {
+        let list = Gst.devices(from)
+        let at = list
+        while at != 0 {
+            let cell = words_at(at, 2)
+            let raw = Gst.device_name(cell[0])
+            let name = text_at(raw)
+            Gst.free(raw)
+            let parts = Gst.device_parts(cell[0])
+            // What an output plays can be recorded too, but is no microphone.
+            let own = parts != 0 && text_at(Gst.part_text(parts, class.view_of())) == "monitor"
+            if parts != 0 { Gst.part_end(parts) }
+            if own || name.is_empty() || Gst.device_is(cell[0], k.view_of()) == 0 { Gst.unref(cell[0]) } else { out.push((name, cell[0])) }
+            at = cell[1]
+        }
+        Gst.list_end(list)
+        Gst.watched(from)
+    }
+    Gst.unref(from)
+    out
+}
+priv fn Deck.record(mut d: Deck, file: str, microphone: str) needs { Sound } {
+    if d.take.at != 0 { return }
+    let source: u64 = 0
+    let all = devices("Audio/Source")
+    for (name, device) in all { if name == microphone && source == 0 { source = Gst.device_open(device, 0) }; Gst.unref(device) }
+    if all.is_empty() { d.say("recordingFailed", [txt(file), txt("No microphone is available.")]); return }
+    if source == 0 { let k = cstr("autoaudiosrc"); source = Gst.make(k.view_of(), 0) }
+    let coder = ""
+    for c in ["mfaacenc", "fdkaacenc", "avenc_aac", "voaacenc", "faac"] { if coder.is_empty() && has_part(c) { coder = c.clone() } }
+    if source == 0 || coder.is_empty() || !has_part("mp4mux") {
+        d.say("recordingFailed", [txt(file), txt("Recording needs GStreamer’s AAC and MP4 plugins.")])
+        return
+    }
+    let words = cstr("queue name=in ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1 ! $coder bitrate=64000 ! mp4mux ! filesink name=out")
+    let at = Gst.launch(words.view_of(), 0)
+    if at == 0 { Gst.unref(source); d.say("recordingFailed", [txt(file), txt("Recording failed. Check your microphone.")]); return }
+    let a = cstr("in")
+    let b = cstr("out")
+    let queue = Gst.find(at, a.view_of())
+    let out = Gst.find(at, b.view_of())
+    set(out, "location", file)
+    Gst.add(at, source)
+    Gst.join(source, queue)
+    Gst.unref(queue)
+    Gst.unref(out)
+    d.take = Take { at, bus: Gst.bus(at), file: file.clone() }
+    let _ = Gst.state(at, NOW)
+}
+priv fn Take.long(t: Take) -> i64 needs { Sound } { t.length + if t.began > 0 { now() - t.began } else { 0 } }
+priv fn Deck.take_end(mut d: Deck, problem: str) needs { Sound } {
+    let t = std.mem.replace(mut d.take, Take {})
+    let long = t.long()
+    Gst.state(t.at, NONE)
+    Gst.unref(t.bus)
+    Gst.unref(t.at)
+    if !t.discard && problem.is_empty() && long > 0 {
+        d.say("recorded", [txt(t.file), num(long)])
+    } else {
+        d.say("recordingFailed", [txt(t.file), txt(problem)])
+    }
+}
+priv fn Deck.take_work(mut d: Deck) needs { Sound } {
+    loop {
+        if d.take.at == 0 { return }
+        let m = Gst.next(d.take.bus)
+        if m == 0 { break }
+        let (kind, text) = bus_message(m)
+        // The clock starts with the first sound, not with the request.
+        if kind == 0x10000000 && d.take.began == 0 && !d.take.paused && d.take.ending == 0 { d.take.began = now() }
+        Gst.end(m)
+        if kind == 2 { d.take_end(or(text, "Recording failed. Check your microphone.")) } else if kind == 1 { d.take_end("") }
+    }
+    if d.take.ending > 0 { if now() > d.take.ending { d.take_end("Recording failed. Check your microphone.") }; return }
+    let long = d.take.long()
+    if long > 0 && long - d.take.told >= 100 { d.take.told = long; d.say("recording", [txt(if d.take.paused { "paused" } else { "recording" }), num(long)]) }
+}
+priv fn Deck.pause_take(mut d: Deck) needs { Sound } {
+    if d.take.at == 0 || d.take.ending > 0 { return }
+    if d.take.paused { d.take.paused = false; Gst.state(d.take.at, NOW); if d.take.length > 0 { d.take.began = now() } }
+    else { d.take.length = d.take.long(); d.take.began = 0; d.take.paused = true; let _ = Gst.state(d.take.at, PAUSED) }
+    d.say("recording", [txt(if d.take.paused { "paused" } else { "recording" }), num(d.take.long())])
+}
+priv fn Deck.finish_take(mut d: Deck, discard: bool) needs { Sound } {
+    if d.take.at == 0 || d.take.ending > 0 { return }
+    d.take.discard = discard
+    if discard { d.take_end(""); return }
+    d.take.length = d.take.long()
+    d.take.began = 0
+    d.take.ending = now() + 5000
+    // The end only travels through a running pipeline.
+    if d.take.paused { let _ = Gst.state(d.take.at, NOW) }
+    let _ = Gst.send(d.take.at, Gst.eos())
+}
+priv fn Deck.obey(mut d: Deck, name: str, a: Vec<V>) needs { Sound } {
+    let id = if a.len() > 0 { a[0].str() } else { "" }
+    let n = if a.len() > 1 { a[1].float() } else { 0.0 }
+    match name {
+        "play" | "prepare" => if a.len() > 3 { d.open(id, a[1].str(), a[2].int(), a[3].int(), name == "play") }
+        "chime" => { d.open("chime", id, 0, 0, true); if d.find("chime") is .Some(i) { set(d.voices[i].at, "volume", "${clamp(n, 0.0, 1.0)}") } }
+        "stop" => d.stop(id)
+        "microphones" => {
+            let out = arr()
+            for (label, device) in devices("Audio/Source") { out.add(txt(label)); Gst.unref(device) }
+            d.out.line(obj().kv("r", out).raw())
+        }
+        "hasOutput" => { let any = false; for (_, device) in devices("Audio/Sink") { any = true; Gst.unref(device) }; d.out.line(obj().kb("r", any).raw()) }
+        "record" => d.record(id, if a.len() > 1 { a[1].str() } else { "" })
+        "pauseRecording" => d.pause_take()
+        "finishRecording" => d.finish_take(false)
+        "cancelRecording" => d.finish_take(true)
+        _ => if d.find(id) is .Some(i) { d.adjust(i, name, a, n) }
+    }
+}
+priv fn Deck.adjust(mut d: Deck, i: u64, name: str, a: Vec<V>, n: f64) needs { Sound } {
+    match name {
+        "toggle" => {
+            let on = !d.voices[i].playing
+            if on && d.voices[i].over { d.voices[i].go(0) }
+            d.voices[i].playing = on
+            let _ = Gst.state(d.voices[i].at, if on { NOW } else { PAUSED })
+        }
+        "seek" => d.voices[i].go(n.to_i64())
+        "rate" => {
+            let (at, _) = d.voices[i].time()
+            let over = d.voices[i].over
+            d.voices[i].rate = clamp(n, 0.25, 4.0)
+            if d.voices[i].loaded && !over { d.voices[i].go(at) }
+        }
+        "volume" => set(d.voices[i].at, "volume", "${clamp(n, 0.0, 1.0)}")
+        "mute" => { let on = a.len() > 1 && a[1].bool(); d.voices[i].muted = on; set(d.voices[i].at, "mute", if on { "true" } else { "false" }) }
+        "size" => if a.len() > 2 && d.voices[i].fit != 0 { set(d.voices[i].fit, "caps", frame_size(a[1].int(), a[2].int())) }
+        _ => {}
+    }
+}
+/// What the player does until its engine goes away.
+pub fn player() needs { Sound } {
+    Gst.init(0, 0)
+    let d = Deck { out: Pipe { fd: 0 } }
+    let busy = now()
+    while !d.out.ended {
+        for l in d.out.lines() { busy = now(); let v = parse_bytes(l.view_of()); d.obey(v.s("n"), v.list("a")) }
+        let i: u64 = 0
+        while i < d.voices.len() { let n = d.voices.len(); d.voice(i); if d.voices.len() == n { i += 1 } }
+        d.take_work()
+        let ms: i32 = 50
+        if d.voices.is_empty() && d.take.at == 0 {
+            if now() - busy >= IDLE { busy = now(); d.say("idle", []) }
+            ms = clamp(busy + IDLE - now(), 0, IDLE).to_i32()
+        } else { busy = now() }
+        for v in d.voices { if v.screen != 0 && (v.playing || !v.loaded) { ms = 12 } }
+        wait_for([(0, d.out.pending())], ms)
+        d.out.drain()
+        d.out.fill()
+    }
+    if d.take.at != 0 { d.finish_take(true) }
+    for v in d.voices { v.close() }
+}

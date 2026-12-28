@@ -1,0 +1,108 @@
+namespace engine
+
+// Getting things ready before anyone asks for them, so that a chat, a
+// picture or a video opens at once. All of it follows "Prefetch media".
+
+/// How many chats get their history, and how many of those their pictures.
+const CHATS: u64 = 100
+const PICTURED: u64 = 30
+/// A chat with this many messages opens full.
+const FULL: i64 = 60
+
+/// Whether a chat is one the user is likely to open.
+priv fn likely(row: Row) -> bool {
+    for k in ["hidden", "excluded", "blocked", "request", "low", "archived"] { if row.b(k) { return false } }
+    row.s("mergedInto").is_empty() && row.i("time") > 0
+}
+/// Lines up the most recent chats, once the first sync is over.
+priv fn Eng.line_up(mut e: Eng) needs { All } {
+    let all: Vec<(i64, str)> = []
+    for id in e.s.all.ids { if e.s.all.rows.get_view(id) is .Some(r) { if likely(r) { all.push((r.i("time"), id.clone())) } } }
+    all.sort_by() { a, b => b.0.cmp(a.0) }
+    e.s.ahead = []
+    for i in 0..min(all.len(), CHATS) {
+        let id = all[i].1.clone()
+        let row = e.s.all.get(id)
+        for k in ["avatar", "peerAvatar", "senderAvatar"] { let src = row.s(k); if !src.is_empty() { let _ = e.avatar(src) } }
+        for x in e.sources(id) { e.s.ahead.push(obj().ks("id", x).kb("pictures", i < PICTURED)) }
+    }
+    e.next_ahead()
+}
+priv fn Eng.next_ahead(mut e: Eng) needs { All } { if !e.s.ahead.is_empty() && !e.waits("ahead.next") { e.after(25, job("ahead.next"), "ahead.next") } }
+/// Whether a chat has little of its history here and more to fetch.
+priv fn Eng.thin(mut e: Eng, id: str) -> bool needs { All } {
+    if e.s.ended.contains(id) || e.s.union_rooms.contains(id) { return false }
+    match e.h.db.row("SELECT count(*) FROM (SELECT 1 FROM events WHERE room=? AND hidden=0 LIMIT $FULL)", [txt(id)]) {
+        .Some(r) => r[0].int() < FULL
+        .None => false
+    }
+}
+/// Fetches one page of a chat's history without a word when it fails.
+priv fn Eng.fill(mut e: Eng, id: str, pictures: bool) needs { All } {
+    if !e.s.connected || e.s.filling.contains(id) || e.s.paginating.contains(id) { return }
+    e.s.filling.insert(id.clone(), pictures)
+    e.s.paginating.insert(id.clone(), true)
+    e.call("hitEndOfRoomWithState", [txt(id)], job("ahead.asked").ks("id", id))
+    e.after(8000, job("ahead.filled").ks("id", id), "ahead:$id")
+}
+/// A page of history arrived, or never will.
+pub fn Eng.filled(mut e: Eng, id: str) needs { All } {
+    let .Some(pictures) = e.s.filling.remove(id) else { return }
+    e.cancel("ahead:$id")
+    if e.s.paginating.remove(id) is .Some(_) { if e.sources(e.s.selected).contains(id) { e.active_changed() } }
+    if e.sources(e.s.selected).contains(id) { e.ready_chat(id, 24, "ahead") } else if pictures { e.ready_chat(id, 16, "idle") }
+    e.next_ahead()
+}
+/// Fetches the newest attachments of a chat. In the "ahead" lane whole
+/// pictures, videos and voice messages come too.
+priv fn Eng.ready_chat(mut e: Eng, id: str, most: i64, lane: str) needs { All } {
+    if !e.on("prefetch") || !e.on("autoMedia") { return }
+    let rows = e.h.db.rows("SELECT id,kind FROM events WHERE room=? AND hidden=0 AND redacted=0 AND kind IN ('image','sticker','video','voice','audio','file') ORDER BY stamp DESC,rowid DESC LIMIT ?", [txt(id), num(most)])
+    // What was queued last is fetched first.
+    rows.reverse()
+    if lane == "ahead" { for r in rows { let m = e.h.current(id, r[0].str()); e.ready_media(id, m) } }
+    for r in rows { if among(["image", "sticker", "video"], r[1].str()) { let _ = e.download(id, r[0].str(), true, lane) } }
+}
+/// Gets a chat ready that the pointer rests on, or that was just opened.
+priv fn Eng.ready_room(mut e: Eng, id: str) needs { All } {
+    if !e.s.connected || !e.on("prefetch") || !e.known(id) { return }
+    for x in e.sources(id) {
+        e.ready_chat(x, 16, "ahead")
+        if e.thin(x) { e.fill(x, true) }
+    }
+}
+/// The pointer is on a chat, or on none.
+pub fn Eng.near_chat(mut e: Eng, id: str) needs { All } {
+    if id.is_empty() || id == e.s.selected { e.cancel("ahead.near") } else { e.after(80, job("ahead.room").ks("id", id), "ahead.near") }
+}
+pub fn Eng.opened(mut e: Eng, id: str) needs { All } { e.after(30, job("ahead.room").ks("id", id), "ahead.near") }
+pub fn Eng.online_ahead(mut e: Eng) needs { All } { if e.on("prefetch") { e.after(2500, job("ahead.start"), "ahead.start") } }
+
+pub fn Eng.ahead_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    if !e.h.is_open() { return }
+    let id = j.s("id")
+    match after(j.s("do"), ".") {
+        "start" => e.line_up()
+        "next" => {
+            if !e.s.connected || e.s.ahead.is_empty() || e.s.filling.len() >= 3 { return }
+            let x = e.s.ahead.remove(0) ?? obj()
+            let room = x.s("id")
+            if e.thin(room) { e.fill(room, x.b("pictures")) } else if x.b("pictures") { e.ready_chat(room, 16, "idle") }
+            e.next_ahead()
+        }
+        "asked" => {
+            if !why.is_empty() { e.filled(id); return }
+            if v.b("is_fully_paginated") || !v.bor("can_paginate", true) { e.s.ended.insert(id.clone(), true); e.filled(id) }
+            else if !v.bor("did_request_backfill", true) { e.filled(id) }
+        }
+        "filled" => e.filled(id)
+        "room" => e.ready_room(id)
+        _ => {}
+    }
+}
+
+test "only chats that are likely to be opened are readied" {
+    assert likely(row_of(parse("{\"time\":5}")))
+    for k in ["excluded", "archived", "request"] { assert !likely(row_of(parse("{\"time\":5,\"$k\":true}"))) }
+    assert !likely(row_of(parse("{\"time\":5,\"mergedInto\":\"x\"}"))) && !likely(row_of(obj()))
+}

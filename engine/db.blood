@@ -1,0 +1,107 @@
+namespace engine
+
+/// The message store of one Matrix device: a private SQLite file.
+pub linear struct Db {
+    open: Vec<bsqlite.Database>
+    failed: bool
+}
+pub bundle Os = { std.sys.Host }
+pub fn Db.new() -> Db { Db { open: Vec.new_linear<bsqlite.Database>(), failed: false } }
+pub fn Db.is_open(d: Db) -> bool { d.open.len() > 0 }
+pub fn Db.connect(mut d: Db, path: str) -> bool needs { Os } {
+    d.shut()
+    d.failed = false
+    let got = try bsqlite.Database.open_rw_trusted(path)
+    match move got {
+        .Ok(db) => { d.open.push_linear(move db); true }
+        .Err(_) => false
+    }
+}
+pub fn Db.shut(mut d: Db) needs { Os } {
+    let old = std.mem.replace(mut d.open, Vec.new_linear<bsqlite.Database>())
+    old.drain_with { move db => bsqlite.Database.close(move db) }
+}
+pub fn Db.finish(move d: Db) needs { Os } {
+    d.shut()
+    let Db { open, .. } = move d
+    open.drain_with { move db => bsqlite.Database.close(move db) }
+}
+priv fn to_cell(v: V) -> bsqlite.OwnedVal {
+    match v.kind {
+        'b' | 'i' => .Int(v.n)
+        'f' => .Real(v.f)
+        's' => .Text(std.bytes.of_str(v.t))
+        'z' => .Null
+        _ => .Text(std.bytes.of_str(v.raw()))
+    }
+}
+priv fn of_cell(c: bsqlite.OwnedVal) -> V {
+    match c {
+        .Null => nil()
+        .Int(n) => num(n)
+        .Real(f) => real(f)
+        .Text(t) => V { kind: 's', t: std.text.from_utf8_slice(t.view_of()) ?? "" }
+        .Blob(t) => V { kind: 's', t: std.text.from_utf8_slice(t.view_of()) ?? "" }
+    }
+}
+priv fn complain(sql: str, e: bsqlite.Error) needs { Os } {
+    // Never bound user data.
+    std.sys.Stdio.eprintln("History ${sql[0..sql.floor_char_boundary(min(sql.len(), 48))]} $e")
+}
+/// Rows of a SELECT.
+pub fn Db.rows(mut d: Db, sql: str, params: Vec<V> = []) -> Vec<Vec<V>> needs { Os } {
+    if d.open.len() == 0 { return [] }
+    let cells: Vec<bsqlite.OwnedVal> = [to_cell(p) for p in params]
+    let got = try d.open[0].query_params(sql, cells.view_of())
+    match got {
+        .Ok(set) => [[of_cell(c) for c in r.vals] for r in set.rows]
+        .Err(e) => { d.failed = true; complain(sql, e); [] }
+    }
+}
+/// The first row, or nothing.
+pub fn Db.row(mut d: Db, sql: str, params: Vec<V> = []) -> Option<Vec<V>> needs { Os } {
+    let all = d.rows(sql, params)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+/// The JSON in the first cell, or an empty object.
+pub fn Db.object(mut d: Db, sql: str, params: Vec<V> = []) -> V needs { Os } { match d.row(sql, params) { .Some(r) => parse(r[0].str()), .None => obj() } }
+pub fn Db.any(mut d: Db, sql: str, params: Vec<V> = []) -> bool needs { Os } { !d.rows(sql, params).is_empty() }
+/// Runs a statement; answers how many rows it changed.
+pub fn Db.run(mut d: Db, sql: str, params: Vec<V> = []) -> i64 needs { Os } {
+    if d.open.len() == 0 { return 0 }
+    let cells: Vec<bsqlite.OwnedVal> = [to_cell(p) for p in params]
+    let got = try d.open[0].exec_params(sql, cells.view_of())
+    match got {
+        .Ok(n) => n
+        .Err(e) => { d.failed = true; complain(sql, e); 0 }
+    }
+}
+pub fn Db.begin(mut d: Db) -> bool needs { Os } {
+    d.failed = false
+    d.run("BEGIN IMMEDIATE")
+    !d.failed
+}
+pub fn Db.give_up(mut d: Db) -> bool needs { Os } { d.run("ROLLBACK"); d.failed = true; false }
+pub fn Db.commit(mut d: Db) -> bool needs { Os } {
+    if !d.failed { d.run("COMMIT"); if !d.failed { return true } }
+    d.run("ROLLBACK")
+    d.failed = true
+    false
+}
+
+test "statements bind and report" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("engine")?
+        let d = Db.new()
+        assert d.connect(std.path.join(t.path(), "a.db"))
+        d.run("CREATE TABLE a(k TEXT PRIMARY KEY, n INTEGER)")
+        assert d.run("INSERT INTO a VALUES(?,?)", [txt("x"), num(4)]) == 1
+        assert d.begin()
+        assert d.run("UPDATE a SET n=n+1 WHERE k=?", [txt("x")]) == 1
+        assert d.commit()
+        let r = d.rows("SELECT k,n FROM a")
+        assert r.len() == 1 && r[0][0].str() == "x" && r[0][1].int() == 5
+        Db.finish(move d)
+        std.test.TempDir.close_quiet(move t)
+    }
+}

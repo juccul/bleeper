@@ -1,0 +1,421 @@
+namespace bleeper
+
+// Headless motion & transition tests using ui.Scene + ui.FakeShell.
+// Verifies spring retargeting, shared-element handoffs, fade enter/exit,
+// slide-out retention, zero-FLIP virtual list scrolling, and clean idle settle.
+
+priv const M_FRAME_NS: u64 = 16_666_667u64
+
+priv fn motion_state() -> State {
+    let s = State {}
+    s.w = 1200.0
+    s.h = 800.0
+    s.scale = 1.0
+    s.now = 1_700_000_000_000
+    s.wins.insert("", Shape { w: 1200.0, h: 800.0, scale: 1.0, focused: true })
+    s.props.insert("chat.prefs", ready("{\"sidebar\":true,\"previews\":true,\"unreadCount\":true,\"networkIcons\":true,\"colorNetworks\":true,\"quickReactions\":true,\"timestamps\":true}"))
+    s.props.insert("chat.online", ready("true"))
+    s.props.insert("chat.spaces", ready("[]"))
+    s.props.insert("chat.labels", ready("[]"))
+    s.props.insert("chat.counts", ready("{}"))
+    s.props.insert("chat.unreadThreads", ready("[]"))
+    s.props.insert("chat.profile", ready("{\"username\":\"alice\",\"name\":\"Alice\"}"))
+    s.props.insert("chat.me", ready("\"@alice:beeper.com\""))
+    s.props.insert("chat.active", ready("{\"id\":\"!a:b\",\"title\":\"Ada Lovelace\",\"service\":\"Beeper\",\"network\":\"beeper\",\"access\":{\"send\":true}}"))
+    let t = Table {}
+    for id in ["!a:b", "!b:b", "!c:b"] {
+        t.order.push(id.clone())
+        t.rows.insert(id.clone(), ready("{\"id\":${q(id)},\"title\":\"Chat $id\",\"preview\":\"hello\",\"time\":1700000000000,\"network\":\"beeper\"}"))
+    }
+    s.tables.insert("inbox", move t)
+    let all = Table {}
+    for id in ["!a:b", "!b:b", "!c:b"] {
+        all.order.push(id.clone())
+        all.rows.insert(id.clone(), ready("{\"id\":${q(id)},\"title\":\"Chat $id\",\"service\":\"Beeper\",\"network\":\"beeper\",\"access\":{\"send\":true}}"))
+    }
+    s.tables.insert("allChats", move all)
+    s.app.view.page = "inbox"
+    s.app.view.selected = "!a:b"
+    s.talks.insert("main", Draft { room: "!a:b", to: "!a:b", feed: "feed:main" })
+    s.lists.insert("talk:main", roll(60.0, true))
+    s
+}
+
+priv fn motion_draw(s: State, mut v: ui.View<Msg>) {
+    let p = Pen { look: look(true, "", ""), w: 1200.0, h: 800.0 }
+    home(s, mut v, mut p)
+}
+
+priv fn motion_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Set { key, value } => s.set(key, value)
+        .Act { op, a, b: _ } => match op {
+            "space" => s.app.view.space = a
+            "select" => s.app.view.selected = a
+            "panel" => { if a.is_empty() { remember_panel(mut s, "") }; s.set("panel", a) }
+            "toast" => { s.toast = a; s.toast_win = "" }
+            "menu" => {
+                if a.is_empty() { s.menus.clear() }
+                else { show_menu(mut s, [item("Reply", .Tick), item("Copy", .Tick)], 100.0, 100.0, 180.0) }
+            }
+            "more" => {
+                if s.talks.remove("main") is .Some(c) {
+                    c.more = !c.more
+                    s.talks.insert("main", move c)
+                }
+            }
+            "sidebar" => s.props.insert("chat.prefs", ready("{\"sidebar\":$a,\"previews\":true,\"unreadCount\":true}"))
+            "scroll" => {
+                if s.lists.remove("talk:main") is .Some(r) {
+                    r.scroll(-40.0)
+                    s.lists.insert("talk:main", move r)
+                }
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+    cmds
+}
+
+priv fn step_motion(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.FakeShell, t: u64) {
+    w.input_with(mut s, .Tick { now_ns: t }, motion_draw, motion_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, motion_draw)
+}
+
+priv fn send_motion(mut w: ui.Scene<Msg>, mut s: State, move msg: Msg) {
+    ui.dispatch_with(mut w, mut s, move msg, motion_draw, motion_on)
+}
+
+test "side panel slides smoothly open and closed and settles to idle" {
+    let s = motion_state()
+    let w = ui.Scene.open<Msg>(1024u64, 1200.0, 800.0)
+    let sh = ui.FakeShell {}
+    let t: u64 = M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    t += M_FRAME_NS * 60u64
+    step_motion(mut w, mut s, mut sh, t)
+    assert !w.wants_frame()
+
+    // Open details panel: springs smoothly from 0 -> 308.
+    send_motion(mut w, mut s, act("panel", "details"))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.wants_frame()
+    t += M_FRAME_NS * 4u64
+    step_motion(mut w, mut s, mut sh, t)
+    let pw_id = ui.key("home").child("main").child("panelWrap")
+    let mid_r = w.slab.shown.presented[w.slab.shown.find(pw_id) ?? 0u64]
+    assert mid_r.w > 10.0 && mid_r.w < 305.0
+
+    // Settle open.
+    for _ in 0..45u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    let full_r = w.slab.shown.presented[w.slab.shown.find(pw_id) ?? 0u64]
+    assert (full_r.w - 308.0).abs() < 1.0
+    assert !w.wants_frame()
+
+    // Close panel: glides smoothly down to 0 and settles completely idle.
+    send_motion(mut w, mut s, act("panel", ""))
+    t += M_FRAME_NS * 4u64
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.wants_frame()
+    for _ in 0..50u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert w.slab.shown.find(pw_id) is .None
+    assert !w.wants_frame()
+}
+
+test "space rail pill hands off via shared tag and settles cleanly" {
+    let s = motion_state()
+    let w = ui.Scene.open<Msg>(1024u64, 1200.0, 800.0)
+    let sh = ui.FakeShell {}
+    let t: u64 = M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    t += M_FRAME_NS * 60u64
+    step_motion(mut w, mut s, mut sh, t)
+    assert !w.wants_frame()
+
+    // Switch from Inbox (index 0) to Archive (index 1).
+    send_motion(mut w, mut s, act("space", "archive"))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.motion.handoffs.len() > 0u64
+    assert w.wants_frame()
+
+    for _ in 0..45u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert w.motion.handoffs.len() == 0u64
+    assert !w.wants_frame()
+}
+
+test "toasts and context menus fade enter with lift and fade exit cleanly to idle" {
+    let s = motion_state()
+    let w = ui.Scene.open<Msg>(1024u64, 1200.0, 800.0)
+    let sh = ui.FakeShell {}
+    let t: u64 = M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    t += M_FRAME_NS * 60u64
+    step_motion(mut w, mut s, mut sh, t)
+    assert !w.wants_frame()
+
+    // Show toast: starts fade_enter + enter_dy on outer toast container.
+    let toast_id = ui.key("home").child("toast")
+    send_motion(mut w, mut s, act("toast", "Copied link"))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.motion.has_track(toast_id, .Alpha)
+    assert w.motion.has_track(toast_id, .Y)
+    for _ in 0..45u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert !w.wants_frame()
+
+    // Dismiss toast: leaves exit ghost, then clears completely.
+    send_motion(mut w, mut s, act("toast", ""))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.slab.shown.exiting_from.to_u64() < w.slab.shown.id.len()
+    for _ in 0..45u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert w.slab.shown.exiting_from.to_u64() == w.slab.shown.id.len()
+    assert !w.wants_frame()
+
+    // Show context menu and dismiss it.
+    let menu_id = ui.key("home").child("menus")
+    send_motion(mut w, mut s, act("menu", "open"))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.motion.has_track(menu_id, .Alpha)
+    assert w.motion.has_track(menu_id, .Y)
+    for _ in 0..45u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert !w.wants_frame()
+    send_motion(mut w, mut s, act("menu", ""))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.slab.shown.exiting_from.to_u64() < w.slab.shown.id.len()
+    for _ in 0..45u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert !w.wants_frame()
+}
+
+test "composer attachment drawer and sidebar toggles glide and settle to idle" {
+    let s = motion_state()
+    let w = ui.Scene.open<Msg>(1024u64, 1200.0, 800.0)
+    let sh = ui.FakeShell {}
+    let t: u64 = M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    t += M_FRAME_NS * 60u64
+    step_motion(mut w, mut s, mut sh, t)
+    assert !w.wants_frame()
+
+    // Toggle chat list collapse.
+    let list_id = ui.key("home").child("main").child("listWrap")
+    send_motion(mut w, mut s, set("hideList", "1"))
+    t += M_FRAME_NS * 4u64
+    step_motion(mut w, mut s, mut sh, t)
+    let mid_l = w.slab.shown.presented[w.slab.shown.find(list_id) ?? 0u64]
+    assert mid_l.w > 5.0 && mid_l.w < 258.0
+    for _ in 0..50u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert w.slab.shown.find(list_id) is .None
+    assert !w.wants_frame()
+
+    // Restore chat list and switch chat -> crisp fade-in on new chat.
+    send_motion(mut w, mut s, set("hideList", ""))
+    send_motion(mut w, mut s, act("select", "!b:b"))
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    let chat_id = ui.key("home").child("main").child("holder").child("content").child("chat:!b:b")
+    assert w.motion.has_track(chat_id, .Alpha)
+    for _ in 0..50u64 { t += M_FRAME_NS; step_motion(mut w, mut s, mut sh, t) }
+    assert !w.wants_frame()
+
+    // The drawer can reverse mid-animation. The field's trailing actions
+    // must keep the same right edge and never pass under the send button.
+    let input = chat_id.child("talk").child("c").child("foot").child("input")
+    let box = input.child("box")
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let send = w.rect_of(input.child("send")) ?? empty
+    let emoji = w.rect_of(box.child("q:Emoji Picker")) ?? empty
+    let voice = w.rect_of(box.child("q:Record Audio")) ?? empty
+    assert send.w > 0.0 && emoji.w > 0.0 && voice.w > 0.0
+    for frames in [5u64, 4u64, 34u64, 34u64] {
+        send_motion(mut w, mut s, act("more"))
+        for i in 0..frames {
+            t += M_FRAME_NS
+            step_motion(mut w, mut s, mut sh, t)
+            if i == 2 { assert w.wants_frame() }
+            let field = w.rect_of(box) ?? empty
+            let a = w.rect_of(box.child("q:Emoji Picker")) ?? empty
+            let b = w.rect_of(box.child("q:Record Audio")) ?? empty
+            assert std.f32.abs(a.x - emoji.x) < 0.5 && std.f32.abs(b.x - voice.x) < 0.5
+            assert a.x + a.w <= b.x + 0.5 && b.x + b.w <= field.x + field.w
+            assert std.f32.abs(field.x + field.w + 8.0 - send.x) < 0.5
+        }
+    }
+    assert !w.wants_frame()
+}
+
+test "rich messages cache parsed blocks and long messages settle without caret thrashing" {
+    let s = motion_state()
+    let p = Pen { look: look(true, "", ""), w: 1200.0, h: 800.0, young: 0 }
+    p.known.push("")
+    let v = ui.View.empty<Msg>(1200.0, 800.0)
+    let room = s.chat().to_owned()
+    let c = talk_of(s, "main")
+    let rich_json = "[{\"h\":0,\"q\":0,\"p\":false,\"n\":0,\"l\":\"\",\"r\":[{\"t\":\"Check \",\"b\":false,\"i\":false,\"c\":false,\"u\":false,\"s\":false,\"a\":\"\",\"image\":\"\"},{\"t\":\"https://example.com/very/long/url\",\"b\":false,\"i\":false,\"c\":false,\"u\":true,\"s\":false,\"a\":\"https://example.com/very/long/url\",\"image\":\"\"}]}]"
+    let m = ready("{\"id\":\"$$m1\",\"room\":\"!a:b\",\"sender\":\"@bob:b\",\"name\":\"Bob\",\"time\":1700000000000,\"kind\":\"text\",\"body\":\"Check https://example.com/very/long/url\",\"html\":\"Check <a href=\\\"https://example.com/very/long/url\\\">https://example.com/very/long/url</a>\",\"rich\":$rich_json,\"groupStart\":true,\"groupEnd\":true}")
+    let t = Talk { w: 700.0, h: 700.0 }
+    message(s, mut v, mut p, t, c, room, m, "m:!a:b:$$m1")
+    // Parsed rich paragraphs are cached after the first draw.
+    assert p.rich_parsed.len() == 1u64
+    // Normal draw produces no character-level caret stops on non-selected messages.
+    let had_stops = false
+    for k in p.blocks.keys_view() {
+        if p.blocks.get_view(k) is .Some(l) {
+            for row in l.block.rows { for run in row.runs { if !run.stops.is_empty() { had_stops = true } } }
+        }
+    }
+    assert !had_stops
+    // Second pass settles cleanly with balance enabled too.
+    s.props.insert("chat.prefs", ready("{\"balance\":true,\"timestamps\":true,\"quickReactions\":true}"))
+    let long_m = ready("{\"id\":\"$$m2\",\"room\":\"!a:b\",\"sender\":\"@bob:b\",\"name\":\"Bob\",\"time\":1700000000000,\"kind\":\"text\",\"body\":\"This is a long wrapped paragraph that spans multiple lines inside the chat bubble so line balancing triggers on it cleanly without thrashing the text layout cache every single frame.\",\"groupStart\":true,\"groupEnd\":true}")
+    p.unsettled = false
+    message(s, mut v, mut p, t, c, room, long_m, "m:!a:b:$$m2")
+    p.unsettled = false
+    message(s, mut v, mut p, t, c, room, long_m, "m:!a:b:$$m2")
+    // A thread and the main timeline can show the same root at different widths.
+    let thread = Talk { key: "thread", w: 352.0, h: 700.0 }
+    for _ in 0..2 {
+        message(s, mut v, mut p, thread, c, room, long_m, "m:!a:b:$$m2")
+        message(s, mut v, mut p, t, c, room, long_m, "m:!a:b:$$m2")
+    }
+    p.unsettled = false
+    message(s, mut v, mut p, thread, c, room, long_m, "m:!a:b:$$m2")
+    message(s, mut v, mut p, t, c, room, long_m, "m:!a:b:$$m2")
+    assert !p.unsettled
+}
+
+test "captioned media stands apart from its text and link arrows never reach the copied text" {
+    let s = motion_state()
+    let p = Pen { look: look(true, "", ""), w: 1200.0, h: 800.0, young: 0 }
+    let v = ui.View.empty<Msg>(1200.0, 800.0)
+    let room = s.chat().to_owned()
+    let c = talk_of(s, "main")
+    let link = "https://example.com/reel/1/"
+    let reel = ready("{\"id\":\"reel\",\"room\":\"!a:b\",\"mine\":true,\"time\":1700000000000,\"kind\":\"video\",\"src\":\"mxc://b/c\",\"width\":720,\"height\":1280,\"caption\":\"$link\",\"rich\":[{\"r\":[{\"t\":\"$link\",\"u\":true,\"a\":\"$link\"}]}],\"groupStart\":true,\"groupEnd\":true}")
+    assert media_apart(reel) && !media_apart(ready("{\"kind\":\"image\",\"src\":\"mxc://b/c\"}"))
+    let layout = message(s, mut v, mut p, Talk { w: 700.0, h: 700.0 }, c, room, reel, "m:reel")
+    // A 400 px picture, the gap, and a one-line bubble holding the time.
+    assert layout.bubble.h == 436.0 && layout.beside >= 0.0
+    p.rich_parsed.insert("tag", parse_rich(reel.get("rich")))
+    let body = body_of(s, mut v, mut p, "arrow", "reel", link, "tag", 13.0, 500.0, WHITE, WHITE, REGULAR, true, true)
+    assert body.text == link && body.paras[0].spans.len() == 2 && body.paras[0].spans[1].arrow
+    assert body.hit(499.0, 5.0) == link.len()
+}
+
+test "crossing bubbles moves only the reply tools and preserves text order" {
+    let s = motion_state()
+    s.props.insert("chat.active", ready("{\"id\":\"!a:b\",\"title\":\"Ada Lovelace\",\"access\":{\"send\":true,\"reply\":true,\"reaction\":true}}"))
+    let feed = Table {}
+    for id in ["one", "two", "three"] {
+        feed.rows.insert(id.clone(), ready("{\"id\":${q(id)},\"room\":\"!a:b\",\"time\":1700000000000,\"kind\":\"text\",\"body\":\"A short note\",\"groupStart\":true,\"groupEnd\":true}"))
+    }
+    s.tables.insert("feed:main", move feed)
+    let list = roll(41.0, true)
+    let height = s.h - 8.0 - FLOATING_HEAD - 52.0
+    list.sync(["top", "one", "two", "three"], height)
+    list.measured(0, "top", height - 3.0 * list.guess)
+    s.lists.insert("talk:main", move list)
+    let w = ui.Scene.open<Msg>(2048u64, 1200.0, 800.0)
+    let sh = ui.FakeShell {}
+    let t = M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    t += M_FRAME_NS * 60u64
+    step_motion(mut w, mut s, mut sh, t)
+
+    let chat = ui.key("home").child("main").child("holder").child("content").child("chat:!a:b").child("talk")
+    let view = chat.child("c").child("viewport")
+    let rows = view.child("rows")
+    let stamp = rows.child("m:!a:b:two").child("bubble").child("in").child("b").child("stamp").child("in").child("t")
+    let index = w.slab.shown.find(stamp)
+    assert index is .Some(_)
+    let box = w.rect_of(stamp) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let viewport = w.rect_of(view) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let name = w.rect_of(chat.child("head").child("name")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    assert name.w > 0.0 && viewport.y >= name.y + name.h
+    assert std.f32.abs(name.x + name.w / 2.0 - viewport.x - viewport.w / 2.0) < 1.0
+    for id in ["one", "three", "two", "one"] {
+        let b = w.rect_of(rows.child("m:!a:b:$id").child("bubble").child("in")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert b.w > 0.0
+        w.input_with(mut s, .Move { x: b.x + 6.0, y: b.y + b.h / 2.0 }, motion_draw, motion_on)
+        t += M_FRAME_NS
+        step_motion(mut w, mut s, mut sh, t)
+        assert w.slab.shown.find(view.child("tools:$id").child("acts")) is .Some(_)
+        assert w.slab.shown.find(stamp) == index
+        let now = w.rect_of(stamp) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert now.x == box.x && now.y == box.y
+    }
+    w.input_with(mut s, .Move { x: 790.0, y: box.y }, motion_draw, motion_on)
+    t += M_FRAME_NS
+    step_motion(mut w, mut s, mut sh, t)
+    assert w.slab.shown.find(view.child("tools:one")) is .None
+    assert w.slab.shown.find(view.child("tools:two")) is .None
+}
+
+test "the picture cache counts animation bytes and ignores late replies from closed windows" {
+    let s = State { big: true, frame: 9 }
+    let old = picture_key("", "old photo")
+    let gif = picture_key("", "animation")
+    let visible = picture_key("", "visible")
+    let other = picture_key("w1", "visible")
+    s.pics.insert(old.clone(), Pic { used: 2, pw: 1, ph: 1 })
+    s.pics.insert(gif.clone(), Pic { used: 3, pw: 1, ph: 1, frames: [1, 2, 3, 4, 5, 6, 7, 8] })
+    s.pics.insert(visible.clone(), Pic { used: 9, pw: 2, ph: 1 })
+    s.pics.insert(other.clone(), Pic { used: 1, pw: 3, ph: 2 })
+    let key = picture_key("", "still loading")
+    s.pics.insert(key.clone(), Pic { used: 1, pending: 42 })
+    assert pic_win(s, key) == .Main
+    assert pic_win(s, other) == .Room { n: 1 }
+    let (gone, more) = picture_victims(s, .Main, 16, 10)
+    assert !more && gone.len() == 2 && gone[0] == old && gone[1] == gif
+    let (full, again) = picture_victims(s, .Main, 1, 10)
+    assert again && full.len() == 2 && !full.contains(visible)
+    let (slots, over) = picture_victims(s, .Main, 100, 2)
+    assert !over && slots.len() == 1 && slots[0] == old
+    let limited = picture_key("", "lim|old|64|photo")
+    s.pics.insert(limited.clone(), Pic { used: 9, pending: 99 })
+    s.set("limited", "1")
+    s.set("lim:token", "new")
+    let (stale, _) = picture_victims(s, .Main, 100, 10)
+    assert stale.len() == 1 && stale[0] == limited
+    let _ = s.pics.remove(limited)
+    s.set("limited", "")
+    s.set("lim:token", "")
+    assert take_picture(mut s, "41 $key") is .None
+    assert take_picture(mut s, "42 $key") == .Some(key.clone())
+    assert take_picture(mut s, "42 $key") is .None
+    let p = Pen { look: look(true, "", "") }
+    assert picture_bad(s, p, "still loading")
+    provide { Wire } {
+        s.link.closed = true
+        s.files.insert("m:movie", "file:///movie.webm")
+        s.files.insert("m:poster", "file:///thumb.png")
+        let movie = ready("{\"kind\":\"video\",\"src\":\"movie\",\"thumbnail\":\"poster\"}")
+        assert media_file(s, mut p, movie, true, true) == "file:///thumb.png"
+        assert media_file(s, mut p, movie, false, false) == "file:///movie.webm"
+        let quote = ready("{\"id\":\"pic\",\"caption\":\"On the trail\",\"localFile\":\"file:///thumb.png\"}")
+        s.talks.insert("main", Draft { quote })
+        s.set("failed:poster", "1")
+        heard(mut s, "chat", "mediaPruned", [])
+        assert s.files.is_empty() && !s.on("failed:poster") && !s.pics.contains(key)
+        assert s.pics.contains(visible) && !talk_of(s, "main").quote.has("localFile")
+        assert talk_of(s, "main").quote.s("caption") == "On the trail"
+        assert talk_act(mut s, "refetch", "chat pic", "poster")
+        answered(mut s, "${s.link.serial}", ready("\"file:///fresh.png\""))
+        assert media_file(s, mut p, movie, true, false) == "file:///fresh.png"
+        s.set("gallery", "chat movie")
+        s.set("play:film", "1")
+        s.set("play:voice", "1")
+        heard(mut s, "media", "recordingFailed", [ready("\"\""), ready("\"Recorder stopped\"")])
+        assert s.toast.is_empty()
+        heard(mut s, "media", "failed", [ready("\"\""), ready("\"Player stopped\"")])
+        assert !s.on("play:film") && !s.on("play:voice") && s.on("gal:failed") && s.film.stop
+    }
+    swap_front(mut s, mut p)
+    assert s.pics.is_empty()
+    assert take_picture(mut s, "42 $key") is .None
+}

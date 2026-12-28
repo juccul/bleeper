@@ -1,0 +1,73 @@
+namespace bleeper
+
+priv fn valid_email(name: str) -> bool {
+    let parts = name.split("@")
+    parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() &&
+        !name.contains(" ") && !name.contains("\n") && !name.contains("\r") && !name.contains("\0")
+}
+
+priv fn email_code(value: str) -> Option<str> {
+    let code = value.trim().replace(" ", "").replace("-", "")
+    if code.len() != 6 { return .None }
+    for i in 0..code.len() {
+        if code.byte(i) < 48 || code.byte(i) > 57 { return .None }
+    }
+    .Some(code)
+}
+// The SDK supplies one compact string. Other transports supply separated
+// glyphs. Grapheme boundaries keep multi-code-point emoji together.
+priv fn verification_emojis(raw: str) -> Option<str> {
+    let icons = raw.replace(" ", "")
+    if icons.len() > 256 || std.text.grapheme_count(icons) != 7 { return .None }
+    let at = 0u64
+    let spaced = ""
+    while at < icons.len() {
+        let end = std.text.cluster_at(icons, at).end
+        if end <= at { return .None }
+        let .Some(glyph) = std.text.get_view(icons, at, end) else { return .None }
+        if at != 0 { spaced.push(" ") }
+        spaced.push(glyph)
+        at = end
+    }
+    .Some(spaced)
+}
+@derive(std.Json)
+priv struct AccountRequest {
+    op: str
+    request: str
+    devices: Vec<str> = []
+    method: str = ""
+    code: str = ""
+    confirmed: bool = false
+}
+
+// A code continues a pending request. It can’t supply a new operation or
+// choose which devices or sign-in methods the request applies to.
+priv fn account_command(raw: str) -> Option<str> {
+    let .Ok(input) = try std.json.decode<AccountRequest>(raw) else { return .None }
+    if input.request.is_empty() || input.request.len() > 100 { return .None }
+    if input.op != "deviceLogout" && !input.devices.is_empty() { return .None }
+    if input.op != "unlink" && !input.method.is_empty() { return .None }
+    if input.op != "verify" && !input.code.is_empty() { return .None }
+    match input.op {
+        "identifiers" | "cancel" => {}
+        "requestCode" => { if !input.confirmed { return .None } }
+        "verify" => {
+            let .Some(code) = email_code(input.code) else { return .None }
+            input.code = code
+        }
+        "unlink" => {
+            if !input.confirmed || input.method.is_empty() || input.method.len() > 100 { return .None }
+        }
+        "deviceLogout" => {
+            if !input.confirmed || input.devices.is_empty() || input.devices.len() > 500 { return .None }
+            let seen: Vec<str> = []
+            for device in input.devices {
+                if device.trim().is_empty() || device.len() > 512 || seen.contains(device) { return .None }
+                seen.push(device.clone())
+            }
+        }
+        _ => { return .None }
+    }
+    .Some(std.json.encode(input))
+}

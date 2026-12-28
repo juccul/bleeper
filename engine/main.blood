@@ -1,0 +1,464 @@
+namespace engine
+
+/// A value of the interface's state, by its name.
+pub fn Eng.property(mut e: Eng, name: str) -> V needs { All } {
+    if name.starts_with("feed:") { return e.feed_property(name) }
+    let part = after(name, ".")
+    if name.starts_with("integrations.") { return e.api_property(part) }
+    if name == "devices" { return arr() }
+    match part {
+        "online" => yes(e.s.connected)
+        "me" => txt(e.h.me)
+        "device" => txt(e.s.device)
+        "canBridge" => yes(e.h.is_open())
+        "canNotebook" => yes(e.can_notebook())
+        "profile" => e.s.person.clone()
+        "queue" => e.s.scheduled.clone()
+        "labels" => e.s.labels.clone()
+        "loginStep" => e.s.login.clone()
+        "linkPage" => e.s.links.clone()
+        "accounts" => e.s.accounts.clone()
+        "networks" => e.s.networks.clone()
+        "sessions" => e.s.sessions.clone()
+        "unreadThreads" => e.s.unread_threads.clone()
+        "reminders" => e.s.reminders.clone()
+        "bookmarks" => e.s.saved.clone()
+        "spaces" => e.s.spaces.clone()
+        "counts" => e.s.totals.clone()
+        "unread" => num(e.s.totals.i("inbox"))
+        "mergedChats" => texts(e.s.unions)
+        "mergeLimit" => num(e.merge_limit())
+        "sdkInstalled" => yes(sdk_available())
+        "prefs" => e.prefs.clone()
+        "words" => txt(e.table)
+        "autostart" => yes(autostart())
+        "archiveRule" => e.archive_rule()
+        "active" => e.s.view.clone()
+        "mediaFolder" => txt(e.media_folder())
+        "loading" => { let id = e.s.selected.clone(); yes(e.loading_history(id)) }
+        "hasMore" => yes(e.s.range.older)
+        "hasNewer" => yes(e.s.range.newer)
+        "update" => e.update_shown()
+        _ => nil()
+    }
+}
+const PROPERTIES: [str; 31] = ["words", "online", "me", "device", "canBridge", "canNotebook", "profile", "queue", "labels", "loginStep", "linkPage", "accounts",
+    "networks", "sessions", "unreadThreads", "reminders", "bookmarks", "spaces", "counts", "unread", "mergedChats", "mergeLimit", "sdkInstalled", "prefs",
+    "autostart", "archiveRule", "active", "mediaFolder", "loading", "hasMore", "update"]
+
+/// Goes on with a job once what it waited for is there.
+pub fn Eng.resume(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let name = j.s("do")
+    match before(name, ".") {
+        "" => {}
+        "core" => e.core_job(j, v, why)
+        "update" => e.update_job(j, v, why)
+        "policy" => e.policy_job(j, v, why)
+        "unions" => e.unions_job(j, v, why)
+        "refs" => e.refs_job(j, v, why)
+        "receipts" => e.receipts_job(j, v, why)
+        "labels" => e.labels_job(j, v, why)
+        "threads" => e.threads_job(j, v, why)
+        "sync" => e.sync_job(j, v, why)
+        "actions" => e.actions_job(j, v, why)
+        "drafts" => if name == "drafts" { e.flush_drafts() } else { e.drafts_job(j, v, why) }
+        "blasts" => e.blasts_job(j, v, why)
+        "automation" => e.automation_job(j, v, why)
+        "media" => e.media_job(j, v, why)
+        "ahead" => e.ahead_job(j, v, why)
+        "accounts" => e.accounts_job(j, v, why)
+        "people" => e.people_job(j, v, why)
+        "packs" => e.packs_job(j, v, why)
+        "language" => e.language_job(j, v, why)
+        "extras" => e.extras_job(j, v, why)
+        "api" => e.api_job(j, v, why)
+        "desk" => e.desk_job(j, v, why)
+        "notes" => e.notes_job(j, v, why)
+        "session" => e.session_job(j, v, why)
+        "prefs" => e.prefs_job(j, v, why)
+        "repaint" => if e.h.is_open() { e.flush() }
+        "read" => if e.s.at_end && e.s.connected && e.focused { let id = e.s.selected.clone(); if !id.is_empty() { e.read_room(id) } }
+        "clock" => {
+            e.expired_timers()
+            e.rest_hands()
+            if e.stirred > 0 && now() - e.stirred > 10000 { e.stirred = 0; lean.rest() }
+            // Labels like "Today" turn with the local day; the window has no clock of its own for them.
+            let t = std.sys.Clock.wall()
+            let off = std.sys.Clock.zone_offset(t) catch { std.sys.IoError { .. } => 0 }
+            let day = "${(t.ns / 1000000000 + off) / 86400} $off"
+            if day != e.day { if !e.day.is_empty() { e.ui.line("{\"t\":\"day\"}") }; e.day = day }
+            e.after(5000, job("clock"), "clock")
+        }
+        "expiry" => if e.h.is_open() { e.expire_messages() }
+        "sdk" => e.sdk_retry()
+        "bury" => e.bury(j.i("pid").to_i32())
+        "shown" => e.shown(j.s("key"), v)
+        "link" => e.deliver_link(true)
+        _ => {}
+    }
+}
+
+// Methods the interface calls.
+
+priv fn arg(a: Vec<V>, i: u64) -> V { if i < a.len() { a[i].clone() } else { nil() } }
+priv fn file_kind(path: str) -> str needs { All } { media_type(mime_of(path)) }
+priv fn Eng.chat_call(mut e: Eng, name: str, a: Vec<V>) -> V needs { All } {
+    let s0 = arg(a, 0).str()
+    let s1 = arg(a, 1).str()
+    let s2 = arg(a, 2).str()
+    let v0 = arg(a, 0)
+    let v1 = arg(a, 1)
+    let v2 = arg(a, 2)
+    match name {
+        // Settings and the page as a whole.
+        "preference" => { e.preference(s0, v1); return nil() }
+        "settingsAction" => { e.settings_action(s0, v1); return nil() }
+        "setAutostart" => { e.set_autostart(v0.bool()); return nil() }
+        "languageOptions" => return language_options()
+        "resource" => return txt(if s0 == "NOTICES" { read_text(asset("NOTICES")) } else { "" })
+        "openLink" => { e.open_link(s0); return nil() }
+        "localUrl" => return txt(if s0.is_empty() { "" } else { file_url(s0) })
+        "networkTitle" => return txt(network_name(s0))
+        "fileKind" => return txt(file_kind(s0))
+        "localZone" => return txt(local_zone())
+        "timeZones" => return texts(zone_names(s0))
+        "validZone" => return yes(valid_zone(s0))
+        "emojis" => return e.emojis(s0, v1.int(), v2.int(), arg(a, 3).int())
+        "messageEmoji" => return message_emoji(s0)
+        "animated" => return yes(animated(s0))
+        "draftAttachment" => return draft_attachment(s0, v1.int())
+        "fileUnchanged" => return yes(unchanged(v0))
+        "pasteImage" => return txt(e.paste_image())
+        "discardRecording" => { e.discard_recording(s0); return nil() }
+        "qr" => return txt(qr_source(std.bytes.of_str(s0).view_of()))
+        "misspelled" => return if e.on("spellcheck") && s0.len() <= 60000 { e.words.misspelled(s0) } else { arr() }
+        "spelling" => return if e.on("spellcheck") { texts(e.words.suggestions(s0)) } else { arr() }
+        "gifProvider" => return txt(gif_provider())
+        "gifSearch" => { e.gif_search(s0, v1.int(), v2.int()); return nil() }
+        "gifPreview" => return txt(e.gif_preview(s0))
+        "getGif" => { e.get_gif(s0, v1.int()); return nil() }
+        "notify" => { e.notify(s0, s1, s2); return nil() }
+        _ => {}
+    }
+    if !e.h.is_open() { return nil() }
+    match name {
+        // Chats and what they hold.
+        "room" => return e.room(s0)
+        "message" => return e.message(s0, s1)
+        "pinnedMessages" => {
+            let out = arr()
+            for id in v1.texts() { let m = e.message(s0, id); if m.has("id") { out.add(move m) } }
+            return out
+        }
+        "members" => return list_of(e.h.members(s0, if a.len() > 3 { clamp(a[3].int(), 1, 1000) } else { 1000 }, s1, v2.bool()))
+        "contacts" => return list_of(e.h.contacts(s0))
+        "mentionNames" => return e.mention_names(s0, v1.texts())
+        "readBy" => return e.read_by(s0, s1)
+        "findChats" => return list_of(e.find_chats(s0, v1.object(), v2.int()))
+        "search" => return list_of(e.search(s0, v1.object(), if v2.kind == 'z' { 80 } else { v2.int() }, arg(a, 3).int()))
+        "memberChats" => return list_of(e.member_chats(s0, v1.object()))
+        "album" => return list_of(e.album(s0, v1, v2.int()))
+        "spaceChats" => return list_of([txt(x) for x in e.space_chats(s0)])
+        "refreshChat" => e.refresh_chat(s0)
+        "filter" => e.filter(s0, s1, s2)
+        "openFeed" => return e.open_feed(s0, s1, s2)
+        "older" => e.older()
+        "newer" => e.newer()
+        "toLatest" => e.to_latest()
+        "jump" => e.jump(s0, s1, s2)
+        "markVisible" => e.mark_visible(s0, v1.bool())
+        "format" => return txt(e.format(s0, s1, [x.int() for x in v2.items()]))
+        "loadReferences" => e.load_references(s0, s1)
+        "mergeCandidates" => return e.merge_candidates(s0, s1, v2.texts())
+        "archiveCandidates" => return e.archive_candidates()
+        "blockedChats" => return e.blocked_chats()
+        "showsNetworkSpaces" => return yes(e.shows_spaces(s0))
+        "networkSpaces" => e.network_spaces(s0, v1.bool())
+        "reminderTarget" => return e.reminder_target(s0)
+        // Threads and notes.
+        "threadAction" => e.thread_action(s0, s1, s2)
+        "threadDraft" => e.thread_draft(s0, s1, s2)
+        "noteDraft" => return e.note_draft(s0, s1)
+        "storeNoteDraft" => e.store_note_draft(s0, s1, s2, arg(a, 3).str())
+        // Writing.
+        "draft" => e.draft(s0, s1)
+        "typing" => e.typing(s0, v1.bool())
+        "composition" => return e.composition(s0, s1)
+        "saveComposition" => e.save_composition(s0, s1, v2)
+        "discardDraft" => e.discard_draft(s0, v1.int())
+        "scheduleAction" => e.schedule_action(s0, v1)
+        "undoSend" => e.undo_send(s0)
+        "recordingPath" => return txt(e.recording_path())
+        // Media.
+        "avatar" => return txt(e.avatar(s0))
+        "preview" => e.preview(s0)
+        "near" => e.near_chat(s0)
+        "previewImage" => return txt(e.preview_image(s0, s1))
+        "resolveMedia" => e.resolve_media(s0, s1)
+        "download" => return txt(e.download(s0, s1, v2.bool()))
+        "adjacentMedia" => return e.adjacent_media(s0, s1, s2)
+        "saveAs" => { let to = local_file(s2); e.save_as(s0, s1, to) }
+        "openFile" => e.open_file(s0, s1)
+        "copyImage" => e.copy_image(s0, s1)
+        "openLimited" => return txt(e.open_limited(s0, s1))
+        "presentLimited" => e.present_limited(s0)
+        "closeLimited" => e.close_limited(s0)
+        "clearMedia" => e.prune_media(v0.int(), v1.texts(), true)
+        "storage" => e.storage()
+        "exportChat" => return txt(e.export_chat(s0, s1))
+        // People, accounts, stickers.
+        "lookup" => e.lookup(s0, s1)
+        "contactFile" => return txt(e.contact_file(v0))
+        "openContact" => e.open_contact(s0, s1)
+        "bridgeAction" => e.bridge_action(s0, v1.object())
+        "customEmoji" => return e.custom_emoji()
+        "saveEmoji" => e.save_emoji(s0, s1)
+        "uploadEmoji" => e.upload_emoji(s0, s1)
+        "stickerPacks" => return e.sticker_packs(s0)
+        "receivedPacks" => return e.received_packs()
+        "prepareSticker" => e.prepare_sticker(v0, v1.int())
+        _ => {}
+    }
+    nil()
+}
+priv fn Eng.native_call(mut e: Eng, name: str, a: Vec<V>) -> V needs { All } {
+    let s0 = arg(a, 0).str()
+    match name {
+        "focus" => {
+            let on = arg(a, 0).bool()
+            if on == e.focused { return nil() }
+            e.focused = on
+            e.update_viewing()
+            if on && e.s.at_end { e.after(450, job("read"), "read") }
+            if on { e.check_zone() }
+        }
+        "quit" => e.alive = false
+        "restart" => e.restart_app()
+        "update" => e.update_start()
+        "hasTray" => return yes(e.has_tray())
+        "darkSystem" => return yes(e.desk.dark)
+        "recovery" => return txt(e.gate.recovery)
+        "verificationQr" => return txt(e.gate.image)
+        "choose" => e.choose(s0, arg(a, 1).str(), arg(a, 2).str(), arg(a, 3).str(), arg(a, 4).str())
+        "chooseColor" => e.choose_color(s0, arg(a, 1).str())
+        "locate" => e.locate()
+        "keepAbove" => e.keep_above(s0)
+        "openExternal" => { e.open_outside(s0); return yes(true) }
+        "imageSize" => { let (w, h) = image_size(local_file(s0)); return if w > 0 { list_of([num(w), num(h)]) } else { arr() } }
+        "documentPages" => return num(page_count(local_file(s0)))
+        _ => {}
+    }
+    nil()
+}
+priv fn Eng.api_method(mut e: Eng, name: str, a: Vec<V>) needs { All } {
+    match name {
+        "configure" => e.api_configure(arg(a, 0).bool(), arg(a, 1).int())
+        "createToken" => e.api_token(arg(a, 0).str(), arg(a, 1).bool())
+        "revoke" => e.api_revoke(arg(a, 0).str())
+        "setAccountAccess" => e.api_account_access(arg(a, 0).bool())
+        "approve" => e.api_approve(arg(a, 0).str(), arg(a, 1).bool(), arg(a, 2).bool())
+        _ => {}
+    }
+}
+priv fn Eng.received(mut e: Eng, m: V) needs { All } {
+    if m.has("op") { e.operate(m.s("op"), m.s("a"), m.s("b")); return }
+    if m.has("picture") { e.picture(m); return }
+    if !m.has("m") { return }
+    let target_ = or(m.s("o"), "chat")
+    let name = m.s("m")
+    let a = m.list("a")
+    let v = if target_.starts_with("feed:") { e.feed_call(target_, name) } else {
+        match target_ {
+            "chat" => e.chat_call(name, a)
+            "nativeApp" => e.native_call(name, a)
+            "media" => e.play_call(name, a)
+            "integrations" => { e.api_method(name, a); nil() }
+            "text" => if name == "rich" { rich_blocks(arg(a, 0).str()) } else { e.fonts() }
+            _ => nil()
+        }
+    }
+    if m.has("n") {
+        // Rows changed by a call are visible to the caller when it returns.
+        e.flush_ui()
+        e.ui.line("{\"n\":${m.i("n")},\"t\":\"return\",\"v\":${v.raw()}}")
+    }
+}
+
+/// Starts another program's request to show Bleeper, or a link to open.
+priv fn Eng.callers_work(mut e: Eng) needs { All } {
+    loop {
+        let fd = Sys.accept(e.launches, 0, 0, CLOEXEC + NONBLOCK)
+        if fd < 0 { break }
+        if e.callers.len() >= 8 { Sys.close(fd); continue }
+        e.callers.push(Pipe { fd })
+    }
+    let links: Vec<str> = []
+    let rest: Vec<Pipe> = []
+    for c in std.mem.replace(mut e.callers, []) {
+        let c = c.clone()
+        c.fill()
+        let lines = c.lines()
+        if lines.len() > 0 {
+            let data = parse_bytes(lines[0].view_of())
+            if data.is("link", 's') { links.push(left(data.s("link"), 16384)); c.line("ok") }
+            c.shut()
+        } else if c.ended || c.inbox.len() > 65536 { c.shut() } else { rest.push(move c) }
+    }
+    e.callers = move rest
+    for l in links { e.launched(l) }
+}
+priv fn Eng.greet(mut e: Eng) needs { All } {
+    let fd = Sys.accept(e.door, 0, 0, CLOEXEC + NONBLOCK)
+    if fd < 0 { return }
+    Sys.close(e.door)
+    e.door = -1
+    e.ui = Pipe { fd }
+    for p in PROPERTIES { e.touch("chat.$p") }
+    e.touch("chat.hasNewer")
+    e.api_touch()
+    e.touch("devices")
+    e.s.all.dirty = true
+    e.s.messages.dirty = true
+    e.flush_ui()
+    e.ui.line("{\"t\":\"ready\"}")
+}
+priv fn Eng.serve(mut e: Eng) needs { All } {
+    let started = now()
+    while e.alive {
+        let heard = e.gate.shown || e.gate.profile.is_empty()
+        let fds: Vec<(i32, bool)> = [(e.ui.fd, e.ui.pending()), (e.door, false), (e.launches, false),
+            (if heard { e.node.pipe.fd } else { -1 }, e.node.pipe.pending()), (e.bus.pipe.fd, e.bus.pipe.pending()), (e.api.pipe.fd, e.api.pipe.pending()),
+            (e.play.pipe.fd, e.play.pipe.pending()), (e.update.pipe.fd, false)]
+        for c in e.callers { fds.push((c.fd, false)) }
+        let kids = fds.len()
+        for k in e.kids { fds.push((if k.pipe.ended { -1 } else { k.pipe.fd }, k.pipe.pending())) }
+        let hands = fds.len()
+        for h in e.hands { fds.push((h.pipe.fd, h.pipe.pending())) }
+        let ms = if e.sdk_busy() { 0 } else { e.pause() }
+        for k in e.kids {
+            if k.pipe.ended { ms = min(ms, 10) }
+            else if k.until > 0 { ms = min(ms, clamp(k.until - now() + 5, 0, 60000).to_i32()) }
+        }
+        if e.ui.fd < 0 { ms = min(ms, 1000) }
+        let ready = wait_for(fds, ms)
+        if ready[0] || ready[3] { e.stirred = now() }
+        if ready[1] { e.greet() }
+        if e.ui.fd >= 0 {
+            e.ui.drain()
+            if ready[0] {
+                e.ui.fill()
+                for l in e.ui.lines() { e.received(parse_bytes(l.view_of())); if !e.alive { break } }
+                if e.ui.ended { e.alive = false }
+            }
+        } else if now() - started > 20000 { e.alive = false }
+        if !e.alive { break }
+        if ready[2] || !e.callers.is_empty() { e.callers_work() }
+        e.node.pipe.drain()
+        if heard && (ready[3] || e.sdk_busy()) { e.sdk_work() }
+        e.bus.pipe.drain()
+        if ready[4] { e.bus_work() }
+        e.api.pipe.drain()
+        if ready[5] { e.api_work() }
+        e.play.pipe.drain()
+        if ready[6] { e.play_work() }
+        if ready[7] { e.update_work() }
+        // Jobs started by this turn's messages join the next poll.
+        e.kids_work(ready.view_of()[kids..hands])
+        e.hands_work(ready.view_of()[hands..ready.len()])
+        e.due()
+        if !e.desk.link.is_empty() { e.deliver_link(false) }
+        if e.desk.stale { e.desk_refresh() }
+        e.flush_ui()
+        let events = std.mem.replace(mut e.events, [])
+        for x in events { e.ui.line("{\"t\":\"event\",\"v\":${x.raw()}}") }
+    }
+}
+
+priv const LATER: i32 = 4
+/// The lock of the running app; -1 when another one holds it.
+priv fn only_one(path: str) -> i32 needs { All } {
+    let name = cstr(path)
+    let fd = Sys.open(name.view_of(), 2 + 64 + CLOEXEC, 0o600)
+    if fd >= 0 && Sys.lockf(fd, 2 + LATER) != 0 { Sys.close(fd); return -1 }
+    fd
+}
+/// Hands the link to the app that already runs.
+priv fn hand_over(address: str, link: str) -> bool needs { All } {
+    // The app that runs may only come forward if this one, just started by the user, lets it.
+    if std.os.target() is .Windows { let _ = Sys.forward() }
+    for _k in 0..8 {
+        let fd = unix_connect(address)
+        if fd >= 0 {
+            let p = Pipe { fd }
+            p.line(obj().ks("link", link).raw())
+            let until = now() + 2500
+            let done = false
+            while now() < until && !p.ended && !done {
+                wait_for([(p.fd, false)], 200)
+                p.fill()
+                for l in p.lines() { if utf8(l.view_of()) == "ok" { done = true } }
+            }
+            p.shut()
+            return done
+        }
+        let _ = wait_for([], 60)
+    }
+    false
+}
+priv fn run() -> u8 needs { All, Draw, Gst } {
+    lean()
+    let args = std.os.args()
+    let first = if args.len() > 0 { args[0].clone() } else { "" }
+    if first == "--hand" { helper(); return 0 }
+    if first == "--player" { player(); return 0 }
+    let link = if first.len() > 16384 { "" } else { first }
+    let runtime = runtime_folder()
+    let address = "$runtime/bleeper.sock"
+    let lock = only_one("$runtime/bleeper.lock")
+    // The version before this one is closing.
+    let until = now() + (if std.sys.Env.var("BLEEPER_RESTART") is .Some(_) { 20000 } else { 0 })
+    while lock < 0 && now() < until { let _ = wait_for([], 50); lock = only_one("$runtime/bleeper.lock") }
+    if lock < 0 {
+        if hand_over(address, link) { return 0 }
+        std.sys.Stdio.eprintln("Bleeper is already running. Restart it to open desktop links.")
+        return 1
+    }
+    let door = std.sys.Env.var("BLEEPER_LINK") ?? ""
+    let e = Eng.new()
+    if !door.is_empty() {
+        delete_file(door)
+        e.door = unix_listen(door)
+        delete_file(address)
+        e.launches = unix_listen(address)
+        e.desk.link = link
+        e.load_prefs()
+        e.desk_open()
+        e.update_open()
+        e.start_early()
+        e.desk_known()
+    }
+    let ok = e.door >= 0
+    if ok {
+        e.serve()
+        e.api_end()
+        let unfinished = !e.gate.initialized && !e.gate.profile.is_empty() && e.conf.s("sdkDevice") != e.gate.profile
+        e.shut(false)
+        e.close_sdk(unfinished)
+        e.play_end()
+        e.update.pipe.shut()
+        if e.sign_in > 0 { let _ = Sys.kill(e.sign_in, 15) }
+        e.ui.shut()
+        e.bus.pipe.shut()
+        if std.os.target() is .Windows { let _ = Sys.desk_end() }
+        for h in e.hands.clone() { let p = h.pipe.clone(); p.shut() }
+        delete_file(address)
+        let _ = delete_file(door)
+    }
+    let restart = e.restart
+    let Eng { h, .. } = move e
+    h.finish()
+    Sys.close(lock)
+    if restart { relaunch() }
+    if ok { 0 } else { 1 }
+}
+pub fn main() -> u8 { provide { std.sys.Host, Sys, Enchant, Cairo, Gst, lean.Mem } { run() } }

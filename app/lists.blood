@@ -1,0 +1,123 @@
+namespace bleeper
+
+// Long lists. Only the rows in view are drawn. The position lives in the pen:
+// the wheel and the scroll bar set it, and `reveal` brings a row into view.
+
+pub struct Spot { off: f32 = 0.0, seen: str = "", shown: str = "", ran: f32 = 0.0 }
+
+/// Marks a scroll step as a distance to move at once.
+priv const PRECISE: u32 = 0x00400000
+/// How a list follows the wheel: quickly, and to a soft stop.
+priv const GLIDE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.26, bounce: 0.0 },
+    exit: ui.motion.Spring { duration: 0.26, bounce: 0.0 } }
+/// How far the wheel asked a list to go, and how far it has come.
+pub struct Glide { goal: f32 = 0.0, done: f32 = 0.0 }
+/// Moves a list towards where the wheel sent it. While it is on its way, the
+/// window is drawn again for every frame the screen shows.
+priv fn glide(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str) {
+    let g = s.glides.lookup(id) ?? Glide {}
+    let at = v.spring("glide:$id:${s.cuts}", g.goal, GLIDE)
+    if !v.is_probe && at != g.done { p.slides.push((id.clone(), at, at == g.goal)) }
+}
+/// Whether a wheel was turned. Wayland does not say so of a touchpad, but only
+/// a wheel moves by whole notches, of 24 or 36 points.
+priv fn stepped(dy: f32, precise: bool) -> bool {
+    let notches = std.f32.abs(dy) / 12.0
+    !precise && notches >= 2.0 && notches == std.f32.round(notches)
+}
+/// Turns of a wheel come in steps, so they glide. Touchpads are smooth already.
+priv fn turn_wheel(mut s: State, id: str, dy: f32, precise: bool) needs { Wire } {
+    let g = s.glides.lookup(id) ?? Glide {}
+    if !stepped(dy, precise) {
+        if g.goal != g.done { still(mut s) }
+        slide(mut s, id, dy)
+        return
+    }
+    let step = dy * 2.8
+    if (g.goal - g.done) * step < 0.0 { g.goal = g.done }
+    g.goal += step
+    s.glides.insert(id.clone(), g)
+}
+/// A page the toolkit scrolls. It glides too: its steps are sent back to it.
+priv fn pane(mut v: ui.View<Msg>, win: str, key: str, b: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("pane:$key", ui.Box { w: b.w, h: b.h, max_h: b.max_h }) { mut v => v.scroll(key, b) { mut v => body(mut v) } }
+    v.on_input() { move e =>
+        match e.kind { .Wheel { dx: _, dy, precise } => if stepped(dy, precise) { .Send(.Scroll { id: "pane:$win", dy, precise }) } else { .Pass }, _ => .Pass }
+    }
+}
+/// Stops every list where it is.
+priv fn still(mut s: State) { s.cuts += 1; s.glides.clear() }
+priv fn slide(mut s: State, id: str, dy: f32) needs { Wire } {
+    if id.starts_with("run:") { s.set(id, "${number_of(s.var(id)) + dy}") }
+    else if s.lists.remove(id) is .Some(r) { r.scroll(dy); s.lists.insert(id.clone(), move r) }
+    if id.starts_with("talk:") { let k = id[5..id.len()].clone(); talk_page(mut s, k) }
+}
+priv fn reveal(mut s: State, id: str, i: i64) { s.serial += 1; s.set("show:$id", "$i ${s.serial}") }
+priv fn to_top(mut s: State, id: str) { s.serial += 1; s.set("off:$id", "0 ${s.serial}") }
+priv fn vlist(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, w: f32, h: f32, tall: Vec<f32>, body: |mut ui.View<Msg>, mut Pen, u64| -> ()) {
+    let list = list_of(tall)
+    list_view(s, mut v, mut p, id, w, h, mut list) { mut v, mut p, i => body(mut v, mut p, i) }
+}
+priv fn list_of(tall: Vec<f32>) -> ui.VList {
+    let units: Vec<i64> = [ui.engine.units(t) for t in tall]
+    let heads: Vec<bool> = [false for _ in tall]
+    ui.VList.from(tall.len(), 0, units, heads, 0.0, 160.0)
+}
+priv fn list_view(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, w: f32, h: f32, mut list: ui.VList, body: |mut ui.View<Msg>, mut Pen, u64| -> ()) {
+    let l = p.look
+    list.view = ui.engine.height_units(h)
+    let total = ui.engine.points(list.rows.total())
+    let most = max(0.0, total - h)
+    let at = p.places.lookup(id) ?? Spot {}
+    let moved = s.var("off:$id")
+    if moved != at.seen { at.seen = moved.clone(); let (n, _) = split_two(moved); at.off = decimal(n).to_f32() }
+    glide(s, mut v, mut p, "run:$id")
+    let ran = number_of(s.var("run:$id"))
+    if ran != at.ran { at.off += ran - at.ran; at.ran = ran }
+    let wanted = s.var("show:$id")
+    if wanted != at.shown {
+        at.shown = wanted.clone()
+        let (n, _) = split_two(wanted)
+        let i = number(n, -1)
+        if i >= 0 && i.to_u64() < list.len() {
+            let top = ui.engine.points(list.rows.top(i.to_u64()))
+            let bottom = top + ui.engine.points(list.rows.height(i.to_u64()))
+            if top < at.off { at.off = top } else if bottom > at.off + h { at.off = bottom - h }
+        }
+    }
+    let off = max(0.0, min(most, at.off))
+    at.off = off
+    p.places.insert(id.clone(), at)
+    list.scroll_to(ui.engine.units(off))
+    let shown = list.shown()
+    let outer = p.roll.clone()
+    p.roll = "run:$id"
+    let list_st = v.style(ui.Style { snap_children: true })
+    v.stack("list:$id", fixed(w, h)) { mut v =>
+        v.list("rows", ui.Box { style: list_st, ..fixed(w, h) }, shown) { mut v =>
+            for i in shown.first..shown.end {
+                if i < list.len() { v.col_ix(i, fixed(w, ui.engine.points(list.rows.height(i)))) { mut v => body(mut v, mut p, i) } }
+            }
+        }
+        if most > 0.0 {
+            let bar = max(28.0, h * h / total)
+            let y = (h - bar) * off / most
+            let span = most / max(1.0, h - bar)
+            place(mut v, "bar", w - 7.0, y, 7.0, bar) { mut v =>
+                v.stack("b", ui.Box { pad: ui.Insets { left: 1.0, right: 1.0 }, ..fixed(7.0, bar) }) { mut v =>
+                    v.rect("r", ui.Box { style: v.style(ui.Style { radius: 2.5, bg: .Some(wash(l.dim, 0.45)), hover_bg: .Some(wash(l.dim, 0.78)) }),
+                        ..fixed(5.0, bar) })
+                }
+                v.on_drag() { e => match e.kind { .Start => .Some(set("grab:$id", "$off")), .Move => .Some(act("dragBar", id, "${e.dy * span}")), _ => .None } }
+            }
+        }
+    }
+    p.roll = outer
+    wheel(mut v, "run:$id")
+}
+
+test "only whole notches of a wheel glide" {
+    for dy in [24.0f32, -36.0, 72.0] { assert stepped(dy, false) }
+    for dy in [3.5f32, -25.2, 12.0] { assert !stepped(dy, false) }
+    assert !stepped(24.0, true)
+}

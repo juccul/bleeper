@@ -1,0 +1,234 @@
+namespace bleeper
+
+// Finds phone numbers, addresses, dates and flights in message text.
+
+pub struct Found { phones: Vec<str> = [], emails: Vec<str> = [], flights: Vec<str> = [], address: str = "", at: i64 = 0 }
+priv const AIRLINES: str = "AA AC AF AI AS AT AY AZ B6 BA BR CA CI CM CX CZ DL DY EI EK ET EW EY F9 FI FR G3 HA HU IB JL JQ KE KL LA LH LO LX LY MH MS MU NH NK NZ OS OZ PC PR QF QR RJ SA SK SN SQ SU SV TG TK TP U2 UA UX VA VN VS VY W6 WN WS"
+priv const STREETS: str = "Street St Avenue Ave Road Rd Boulevard Blvd Lane Ln Drive Dr Court Ct Place Pl Square Sq Way Parkway Pkwy"
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn wordish(b: u8) -> bool { digit(b) || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+priv fn capital(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+/// The byte at `i`, or a space outside the text.
+priv fn at_byte(t: str, i: i64) -> u8 { if i < 0 || i >= t.len().to_i64() { ' ' } else { t.byte(i.to_u64()) } }
+priv fn add_three(mut list: Vec<str>, text: str) { if list.len() < 3 && !list.contains(text) { list.push(text.clone()) } }
+priv fn without_links(t: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let rest = t[i..t.len()]
+        if rest.starts_with("https://") || rest.starts_with("http://") { while i < t.len() && t.byte(i) > ' ' { i += 1 }; out.push(" "); continue }
+        let n = next_char(t, i)
+        out.push(t[i..n])
+        i = n
+    }
+    out
+}
+priv fn find_phones(t: str, mut list: Vec<str>) {
+    let i: u64 = 0
+    while i < t.len() {
+        let before = at_byte(t, i.to_i64() - 1)
+        let j = i
+        if t.byte(j) == '+' { j += 1 }
+        if j < t.len() && t.byte(j) == '(' { j += 1 }
+        if j >= t.len() || !digit(t.byte(j)) || wordish(before) || before == '@' || before == '.' { i += 1; continue }
+        let end = j + 1
+        let good: u64 = 0
+        while end < t.len() && end - j < 20 {
+            let b = t.byte(end)
+            if !digit(b) && !(b == ' ' || b == '(' || b == ')' || b == '.' || b == '-') { break }
+            end += 1
+            let after = at_byte(t, end.to_i64())
+            if digit(b) && end - j >= 8 && !wordish(after) && after != '@' { good = end }
+        }
+        if good == 0 { while i < t.len() && (digit(t.byte(i)) || i <= j) { i += 1 }; continue }
+        let text = t[i..good].clone()
+        let n = digits(text).replace("+", "").len()
+        let dated = text.len() >= 10 && at_byte(text, 4) == '-' && at_byte(text, 7) == '-' && digits(text[0..4].clone()).len() == 4
+        let decimal = std.text.split(text, ".").len() == 2 && digits(text).len() + 1 == text.len()
+        if n >= (if text.starts_with("+") { 8 } else { 9 }) && n <= 15 && !dated && !decimal { add_three(mut list, text) }
+        i = good
+    }
+}
+priv fn find_emails(t: str, mut list: Vec<str>) {
+    for i in 1..max(1, t.len()) {
+        if t.byte(i) != '@' { continue }
+        let a = i
+        while a > 0 && (wordish(t.byte(a - 1)) || t.byte(a - 1) == '.' || t.byte(a - 1) == '+' || t.byte(a - 1) == '-') { a -= 1 }
+        let z = i + 1
+        while z < t.len() && (wordish(t.byte(z)) || t.byte(z) == '-'
+                || t.byte(z) == '.' && z + 1 < t.len() && (wordish(t.byte(z + 1)) || t.byte(z + 1) == '-') && z > i + 1) {
+            z += 1
+        }
+        if a < i && spot(t[i..z].clone(), ".") is .Some(_) { add_three(mut list, t[a..z].clone()) }
+    }
+}
+priv fn find_flights(t: str, mut list: Vec<str>) {
+    if t.len() < 4 { return }
+    for i in 0..t.len() - 3 {
+        if wordish(at_byte(t, i.to_i64() - 1)) || !(capital(t.byte(i))) || t.byte(i + 1) >= 128 { continue }
+        let code = t[i..i + 2]
+        if !among(code, AIRLINES) { continue }
+        let j = i + 2
+        if t.byte(j) == ' ' { j += 1 }
+        let z = j
+        while z < t.len() && digit(t.byte(z)) { z += 1 }
+        if z - j >= 2 && z - j <= 4 && !wordish(at_byte(t, z.to_i64())) { add_three(mut list, "$code ${t[j..z]}") }
+    }
+}
+priv fn find_address(t: str) -> str {
+    let w: Vec<str> = [e.clone() for e in std.text.split(t.replace("\n", " "), " ") if !e.is_empty()]
+    for i in 0..w.len() {
+        let n: u64 = 0
+        while n < w[i].len() && digit(w[i].byte(n)) { n += 1 }
+        if n == 0 || n > 5 || w[i].len() > n + 1 || w[i].len() == n + 1 && !wordish(w[i].byte(n)) { continue }
+        let found: u64 = 0
+        for k in 1..6u64 {
+            if i + k >= w.len() || !capital(w[i + k].byte(0)) { break }
+            let bare = w[i + k].replace(",", "")
+            if bare.ends_with(".") { bare = bare[0..bare.len() - 1].clone() }
+            if k > 1 && among(bare, STREETS) { found = i + k }
+            if w[i + k].ends_with(",") { break }
+        }
+        if found == 0 { continue }
+        let out = std.text.join([w[k].clone() for k in i..found + 1], " ")
+        // Up to three more parts: a town, a state, a country.
+        let more: u64 = 0
+        let k = found + 1
+        while out.ends_with(",") && k < w.len() && capital(w[k].byte(0)) && more < 3 {
+            let part = w[k].clone()
+            k += 1
+            while !part.ends_with(",") && !part.ends_with(".") && k < w.len() && part.len() + w[k].len() < 40 && wordish(w[k].byte(0)) {
+                part = "$part ${w[k]}"
+                k += 1
+            }
+            out = "$out $part"
+            more += 1
+        }
+        while out.ends_with(",") { out = out[0..out.len() - 1].clone() }
+        return out
+    }
+    ""
+}
+priv fn month_of(w: str) -> i64 {
+    if w.len() < 3 { return 0 }
+    for i in 0..12u64 { let full = lower(MONTHS[i]); if full.starts_with(w) { return i.to_i64() + 1 } }
+    0
+}
+priv fn number_in(w: str) -> i64 {
+    let n: u64 = 0
+    while n < w.len() && digit(w.byte(n)) { n += 1 }
+    if n == 0 || n > 4 { return -1 }
+    let tail = w[n..w.len()]
+    if tail.is_empty() || among(tail, "st nd rd th") { number(w[0..n].clone(), -1) } else { -1 }
+}
+/// "14:30", "5pm", "5:30pm". The bare hour in "at 5" needs `spoken`.
+priv fn clock_in(w: str, next: str, spoken: bool) -> Option<(i64, i64)> {
+    let n: u64 = 0
+    while n < w.len() && digit(w.byte(n)) { n += 1 }
+    if n == 0 || n > 2 { return .None }
+    let hour = number(w[0..n].clone(), -1)
+    let minute: i64 = -1
+    let tail = w[n..w.len()].clone()
+    if tail.starts_with(":") && tail.len() >= 3 && digit(tail.byte(1)) && digit(tail.byte(2)) {
+        minute = number(tail[1..3].clone(), -1)
+        tail = tail[3..tail.len()].clone()
+    }
+    let half = if among(tail, "am pm") { tail.clone() } else if tail.is_empty() && among(next, "am pm") { next.clone() } else { "" }
+    if hour < 0 || hour > 23 || minute > 59 || !tail.is_empty() && half.is_empty() { return .None }
+    if !half.is_empty() { if hour < 1 || hour > 12 { return .None }; return .Some((hour % 12 + (if half == "pm" { 12 } else { 0 }), max(0, minute))) }
+    if minute >= 0 { return .Some((hour, minute)) }
+    if !spoken { return .None }
+    .Some((if hour < 8 { hour + 12 } else { hour }, 0))
+}
+priv fn find_moment(c: Clock, t: str, sent: i64) -> i64 {
+    let low = lower(t)
+    let text = ""
+    for i in 0..low.len() { let b = low.byte(i); text.push(if wordish(b) || b == ':' || b == '-' || b == '%' || b == '/' { low[i..i + 1] } else { " " }) }
+    let w: Vec<str> = [e.clone() for e in std.text.split(text, " ") if !e.is_empty()]
+    let base = date_of(sent, c.at(sent))
+    let y = base.y
+    let m = base.m
+    let d = base.d
+    let named = false
+    let time: Option<(i64, i64)> = .None
+    let best: u64 = 9
+    for i in 0..w.len() {
+        let next = if i + 1 < w.len() { w[i + 1].clone() } else { "" }
+        let spoken = i > 0 && w[i - 1] == "at"
+        if clock_in(w[i], next, spoken) is .Some(at) {
+            let rank: u64 = if w[i].ends_with("m") || among(next, "am pm") { 0 } else if spot(w[i], ":") is .Some(_) { 1 } else { 2 }
+            if rank < best { best = rank; time = .Some(at) }
+        }
+        if named { continue }
+        let day = number_in(w[i])
+        if w[i].len() == 10 && at_byte(w[i], 4) == '-' && at_byte(w[i], 7) == '-' {
+            let one = std.text.split(w[i], "-")
+            if one.len() == 3 { y = number(one[0], y); m = number(one[1], m); d = number(one[2], d); named = true }
+        } else if month_of(w[i]) > 0 && number_in(next) > 0
+            && number_in(next) < 32 { m = month_of(w[i]); d = number_in(next); named = true; if lean.days_from(y, m, d) < base.days - 30 { y += 1 } }
+        else if day > 0 && day < 32 {
+            let k = if next == "of" { i + 2 } else { i + 1 }
+            if k < w.len() && month_of(w[k]) > 0 { m = month_of(w[k]); d = day; named = true; if lean.days_from(y, m, d) < base.days - 30 { y += 1 } }
+        } else if w[i] == "tomorrow" { let n = date_of((base.days + 1) * 86400000, 0); y = n.y; m = n.m; d = n.d; named = true }
+        else if among(w[i], "today tonight") || w[i] == "evening" && i > 0 && w[i - 1] == "this" { named = true }
+        else { for k in 0..7u64 { if w[i] == lower(DAYS[k]) {
+            let ahead = floor_mod(k.to_i64() - base.week, 7)
+            let n = date_of((base.days + (if ahead == 0 { 7 } else { ahead })) * 86400000, 0)
+            y = n.y; m = n.m; d = n.d; named = true
+        } } }
+    }
+    let .Some(at) = time else { return 0 }
+    let ms = c.moment(y, m, d, at.0, at.1)
+    if !named && ms < sent { let n = date_of((base.days + 1) * 86400000, 0); return c.moment(n.y, n.m, n.d, at.0, at.1) }
+    ms
+}
+priv fn detect(c: Clock, text: str, sent: i64) -> Found {
+    let t = without_links(text[0..text.floor_char_boundary(min(4000, text.len()))].clone())
+    let f = Found { address: find_address(t), at: find_moment(c, t, sent) }
+    find_phones(t, mut f.phones)
+    find_emails(t, mut f.emails)
+    find_flights(t, mut f.flights)
+    f
+}
+priv fn utc_stamp(ms: i64) -> str { let d = date_of(ms, 0); "${d.y}${pad2(d.m)}${pad2(d.d)}T${pad2(d.h)}${pad2(d.min)}00Z" }
+priv fn detected(s: State, r: J, m: J) -> Vec<Entry> {
+    let body = m.s("body")
+    let f = detect(s.clock(), body, m.i("time"))
+    let list: Vec<Entry> = []
+    for e in f.phones {
+        let n = digits(e)
+        list.push(sub(e, [item("Start Chat", act("newChat", "{\"text\":${q(n)}}")), item("Call", act("link", "tel:$n")), item("Copy", act("copy", e))]))
+    }
+    for e in f.emails { list.push(sub(e, [item("Email…", act("link", "mailto:$e")), item("Copy", act("copy", e))])) }
+    if !f.address.is_empty() {
+        let a = percent(f.address)
+        list.push(sub(f.address, [item("Open in Google Maps", act("link", "https://www.google.com/maps/search/?api=1&query=$a")),
+            item("Open in OpenStreetMap", act("link", "https://www.openstreetmap.org/search?query=$a")), item("Copy", act("copy", f.address))]))
+    }
+    if f.at > 0 {
+        list.push(item("Add to Calendar · ${s.clock().when(f.at)}",
+            act("link", "https://www.google.com/calendar/render?action=TEMPLATE&text=${percent(r.s("title"))}&details=${percent(body)}&dates=${utc_stamp(f.at)}/${utc_stamp(f.at + 3600000)}")))
+    }
+    for e in f.flights { list.push(item("Track Flight $e", act("link", "https://www.google.com/search?q=${percent("flight $e")}"))) }
+    if list.is_empty() { return [] }
+    let all: Vec<Entry> = [line()]
+    for e in list { all.push(e.clone()) }
+    all
+}
+
+test "details are found in messages" {
+    let c = Clock { now: 1798207200000, off: 0 }
+    let sent: i64 = 1798207200000
+    let f = detect(c, "Land on BA 249 tomorrow at 5pm, call +1 415 555 0100 or ana@example.org. 12 Main Street, Springfield", sent)
+    assert detect(c, "Grüße 😀 aus São Paulo, 明日の会議は 15:00 です", sent).phones.is_empty()
+    assert f.phones.len() == 1 && f.phones[0] == "+1 415 555 0100"
+    assert f.emails.len() == 1 && f.emails[0] == "ana@example.org"
+    assert f.flights.len() == 1 && f.flights[0] == "BA 249"
+    assert f.address == "12 Main Street, Springfield"
+    let day = date_of(sent, 0)
+    let at = date_of(f.at, 0)
+    assert at.h == 17 && at.min == 0 && at.days == day.days + 1
+    let none = detect(c, "It cost 1234.5678 and we met 2026-12-25, see https://a.example/555-123-4567", sent)
+    assert none.phones.is_empty() && none.at == 0 && none.address.is_empty()
+    assert detect(c, "Dinner on 3 January 19:30?", sent).at == lean.days_from(day.y + (if day.m == 12 { 1 } else { 0 }), 1, 3) * 86400000 + 70200000
+}

@@ -1,0 +1,444 @@
+namespace engine
+
+// Threads, message reminders, private notes and messages removed only here.
+
+const FOLLOWS: str = "com.beeper.thread_follows"
+const REVISION: str = "com.beeper.revision_id"
+priv fn change_follow(old: V, root: str, mode: str) -> V {
+    let data = old.object()
+    if mode == "all" || mode == "some" { data.setb("follow_all", mode == "all"); return data }
+    for k in ["followed", "unfollowed"] {
+        let list: Vec<str> = [x.clone() for x in data.strs(k) if x != root]
+        if mode == "follow" && k == "followed" || mode == "unfollow" && k == "unfollowed" { list.push(root.clone()) }
+        data.set(k, texts(list))
+    }
+    data
+}
+pub fn Eng.follows_all(e: Eng, room: str) -> bool { e.mv(room, "threadFollows").bor("follow_all", e.mi(room, "members") <= 20) }
+pub fn Eng.update_threads(mut e: Eng) needs { All } {
+    if e.s.thread_updates.is_empty() { return }
+    let ids = std.mem.replace(mut e.s.thread_updates, Map.new())
+    let me = e.me()
+    for room in ids.keys() {
+        e.s.threads_by.remove(room)
+        let m = e.meta(room)
+        if m.is_empty() || m.b("space") || m.b("hidden") { continue }
+        let follows = m.get("threadFollows")
+        let all = e.follows_all(room)
+        let found: Map<str, V> = Map.new()
+        let root = ""
+        let passed = false
+        let unread: i64 = 0
+        let sum = obj()
+        let seen: i64 = 0
+        let pos: i64 = 0
+        // Walk only thread replies, newest first. The root and read marker
+        // are shared by every reply and need just one lookup per thread.
+        for r in e.h.db.rows("SELECT thread,id,sender,stamp,rowid,kind,body,content FROM events INDEXED BY thread WHERE room=? AND thread<>'' AND hidden=0 AND redacted=0 AND id NOT GLOB '~*' ORDER BY thread,stamp DESC,rowid DESC", [txt(room)]) {
+            let key = r[0].str()
+            let sender = r[2].str()
+            let mine = sender == me
+            let away = follows.lists("unfollowed", key)
+            if key != root {
+                if !root.is_empty() { found.insert(root.clone(), sum.clone().ki("unread", unread)) }
+                root = key.clone()
+                passed = false
+                unread = 0
+                seen = 0
+                pos = 0
+                let at: Vec<V> = [txt(room), txt(key)]
+                let first = e.h.db.row("SELECT sender,kind,body FROM events WHERE room=? AND id=? AND redacted=0", at) ?? [nil(), nil(), nil()]
+                if e.h.db.row("SELECT event,stamp FROM thread_reads WHERE room=? AND root=?", at) is .Some(read) {
+                    seen = read[1].int()
+                    if e.h.db.row("SELECT stamp,rowid FROM events WHERE room=? AND id=?", [txt(room), read[0].clone()]) is .Some(mark) {
+                        seen = mark[0].int()
+                        pos = mark[1].int()
+                    }
+                }
+                sum = obj().ks("room", room).ks("root", key).ki("time", r[3].int()).ks("id", r[1].str()).ks("sender", sender)
+                    .ks("first", or(preview_for(first[1].str(), first[2].str()), "Original message")).ks("body", preview_for(r[5].str(), r[6].str()))
+                    .kb("following", !away && (all || follows.lists("followed", key) || first[0].str() == me))
+            }
+            if !away && !sum.b("following") && (mine || mentions_user(parse(r[7].t), me)) { sum.setb("following", true) }
+            if mine || r[3].int() < seen || r[3].int() == seen && r[4].int() <= pos { passed = true }
+            if !passed { unread += 1 }
+        }
+        if !root.is_empty() { found.insert(move root, sum.clone().ki("unread", unread)) }
+        if !found.is_empty() { e.s.threads_by.insert(room.clone(), move found) }
+    }
+    let list: Vec<V> = []
+    for room in e.s.threads_by.keys() {
+        if e.mb(room, "request") { continue }
+        let items: Vec<V> = []
+        if e.s.threads_by.get_view(room) is .Some(t) {
+            for k in t.keys() { let x = t.get_cloned(k) ?? obj(); if x.b("following") && x.i("unread") > 0 { items.push(move x) } }
+        }
+        for x in items { let who = x.s("sender"); list.push(x.clone().ks("name", or(e.h.member(room, who).s("name"), localpart(who)))) }
+    }
+    list.sort_by() { a, b => if a.i("time") == b.i("time") { a.s("root").cmp(b.s("root")) } else { b.i("time").cmp(a.i("time")) } }
+    let next = list_of(move list)
+    if !next.same(e.s.unread_threads) { e.s.unread_threads = move next; e.touch("chat.unreadThreads") }
+}
+priv fn Eng.row_of(mut e: Eng, room: str, event: str) -> i64 needs { All } {
+    match e.h.db.row("SELECT rowid FROM events WHERE room=? AND id=?", [txt(room), txt(event)]) { .Some(r) => r[0].int(), .None => 0 }
+}
+pub fn Eng.thread_receipt(mut e: Eng, room: str, root: str, event: str, time: i64) needs { All } {
+    if root.is_empty() || event.is_empty() { return }
+    let m = e.h.find(room, event)
+    if !m.id.is_empty() && (relation(m.content) != "m.thread" || target(m.content) != root) { return }
+    let stamp = if m.id.is_empty() { time } else { m.time }
+    if e.h.db.row("SELECT event,stamp FROM thread_reads WHERE room=? AND root=?", [txt(room), txt(root)]) is .Some(old) {
+        if old[0].str() == event || old[1].int() > stamp || old[1].int() == stamp && e.row_of(room, event) <= e.row_of(room, old[0].str()) { return }
+    }
+    let changed = e.h.db.run("INSERT OR REPLACE INTO thread_reads VALUES(?,?,?,?)", [txt(room), txt(root), txt(event), num(stamp)])
+    if changed > 0 {
+        e.s.thread_updates.insert(room.clone(), true)
+        e.dirty(room, true)
+        e.later(job("notes.dismiss").ks("key", "$room\n$root"))
+    }
+}
+pub fn Eng.read_thread(mut e: Eng, room: str, root: str, asked: bool = false, through: V = V {}) needs { All } {
+    if !e.s.connected || !e.known(room) || root.is_empty() { return }
+    if !asked && e.secret(room) { return }
+    let t = if through.is_empty() { e.thread_info(room, root) } else { through.clone() }
+    let event = t.s("id")
+    if event.is_empty() || t.i("unread") == 0 { return }
+    let me = e.me()
+    e.record_read(room, me, event, now(), root)
+    e.thread_receipt(room, root, event, t.i("time"))
+    if (!asked || !through.is_empty()) && !e.prefs.bor("receipts", true) || !e.features(e.meta(room)).bor("read_receipts", true) { return }
+    e.call("sendThreadReadReceipt", [txt(room), txt(root), txt(event)], if asked { nil() } else { quiet() })
+}
+pub fn Eng.thread_draft(mut e: Eng, room: str, root: str, text: str) needs { All } {
+    if !e.known(room) || root.is_empty() { return }
+    if text.trim().is_empty() { let _ = e.h.db.run("DELETE FROM thread_drafts WHERE room=? AND root=?", [txt(room), txt(root)]) }
+    else { let _ = e.h.db.run("INSERT OR REPLACE INTO thread_drafts VALUES(?,?,?)", [txt(room), txt(root), txt(text)]) }
+    for f in e.s.feeds.clone() { if f.room == room && f.root == root { e.feed_refresh(f.key, false) } }
+}
+pub fn Eng.show_thread(mut e: Eng, room: str, root: str, event: str = "") needs { All } {
+    if e.known(room) && !root.is_empty() { e.chat("threadRequested", [txt(room), txt(root), txt(event)]) }
+}
+pub fn Eng.thread_action(mut e: Eng, action: str, room: str, root: str) needs { All } {
+    if !e.h.is_open() { return }
+    if action == "readAll" { for x in e.s.unread_threads.items() { e.read_thread(x.s("room"), x.s("root"), true) }; return }
+    if !e.known(room) { return }
+    if action == "read" { e.read_thread(room, root, true) }
+    else if action == "all" || action == "some" || !root.is_empty() && (action == "follow" || action == "unfollow") { e.change_follows(room, root, action) }
+}
+pub fn Eng.change_follows(mut e: Eng, room: str, root: str, mode: str) needs { All } {
+    if !e.s.connected || !e.known(room) { return }
+    let queue = e.s.follow_queue.get_cloned(room) ?? []
+    queue.push((root.clone(), mode.clone()))
+    e.s.follow_queue.insert(room.clone(), move queue)
+    if !e.s.writing_follows.contains(room) { e.flush_follows(room, 0) }
+}
+priv fn Eng.flush_follows(mut e: Eng, room: str, attempt: i64) needs { All } {
+    let queue = e.s.follow_queue.get_cloned(room) ?? []
+    if queue.is_empty() || !e.known(room) { return }
+    e.s.writing_follows.insert(room.clone(), true)
+    let (root, mode) = queue[0].clone()
+    let old = e.mv(room, "threadFollows")
+    let next = change_follow(old, root, mode).ks(REVISION, uuid())
+    e.call("setRoomAccountDataIfRevisionMatches", [txt(room), txt(FOLLOWS), txt(next.raw()), txt(old.s(REVISION))],
+        job("threads.follows").ks("room", room).kv("next", next.clone()).ki("attempt", attempt))
+}
+
+// Reminders.
+
+const REMINDERS: str = "!reminders:beeper.local"
+const REMINDER: str = "com.beeper.message_reminder"
+pub fn Eng.restore_managed(mut e: Eng) needs { All } {
+    // These private rooms can arrive before the chats they are about, and may
+    // need older pages when the normal sync has finished.
+    for name in ["reminders", "removed-messages", "bookmarks", "transcriptions", "blasts"] {
+        if e.h.value("managed/$name").b("ready") { continue }
+        e.call("backfillManagedRoomToStart", [txt(name), txt("resume")], job("threads.managed").ks("name", name))
+    }
+}
+/// The message "Remind me" is about: the oldest unread one of the chat, or
+/// the newest if everything is read.
+pub fn Eng.reminder_target(mut e: Eng, room: str) -> V needs { All } {
+    let ids = e.sources(room)
+    for r in e.s.reminders.items() { if among(ids, r.s("room")) { return r.clone() } }
+    let me = e.me()
+    let oldest = obj()
+    let newest = obj()
+    let sql = "SELECT id FROM events WHERE room=? AND hidden=0 AND redacted=0 AND kind NOT IN ('locked','membership') AND id NOT GLOB '~*' "
+    for id in ids {
+        let read = e.h.find(id, or(e.ms(id, "read"), e.ms(id, "marker")))
+        let unread = e.mi(id, "unread")
+        if e.h.db.row("${sql}ORDER BY stamp DESC,rowid DESC LIMIT 1", [txt(id)]) is .Some(r) {
+            let m = e.message(id, r[0].str())
+            if m.i("time") > newest.i("time") { newest = move m }
+        }
+        if unread <= 0 { continue }
+        let first = if read.id.is_empty() {
+            e.h.db.row("${sql}AND sender<>? ORDER BY stamp DESC,rowid DESC LIMIT 1 OFFSET ?", [txt(id), txt(me), num(unread - 1)])
+        }
+            else {
+                e.h.db.row("${sql}AND sender<>? AND CASE WHEN ?<>0 AND ord<>0 THEN ord>? ELSE (stamp,rowid)>(?,(SELECT rowid FROM events WHERE room=? AND id=?)) END ORDER BY stamp,rowid LIMIT 1", [txt(id), txt(me), num(read.order), num(read.order), num(read.time), txt(id), txt(read.id)])
+            }
+        if first is .Some(r) { let m = e.message(id, r[0].str()); if oldest.is_empty() || m.i("time") < oldest.i("time") { oldest = move m } }
+    }
+    if oldest.is_empty() { newest } else { oldest }
+}
+pub fn Eng.apply_reminder(mut e: Eng, event: V) needs { All } {
+    let m = Msg.parse(REMINDERS, event)
+    if m.sender != e.h.me || m.id.is_empty() || m.redacted { return }
+    let link = m.content.get("com.beeper.relates_to")
+    let room = link.s("room_id")
+    let id = link.s("event_id")
+    let clear = m.ty == "m.room.redaction"
+    let ref_ = if clear { m.content.s("redacts") } else { m.id.clone() }
+    if ref_.is_empty() { return }
+    // A redaction can arrive without its relation. Remember its victim, so
+    // that an older page arriving later can't bring the alarm back.
+    if clear {
+        e.h.db.run("INSERT OR IGNORE INTO cleared_reminders(ref) VALUES(?)", [txt(ref_)])
+        match e.h.db.row("SELECT room,id FROM reminders WHERE ref=?", [txt(ref_)]) { .Some(r) => { room = r[0].str(); id = r[1].str() }, .None => return }
+    } else if link.s("rel_type") != REMINDER || m.ty != REMINDER || e.h.db.any("SELECT 1 FROM cleared_reminders WHERE ref=?", [txt(ref_)]) { return }
+    let due = if clear { 0 } else { m.content.i("remind_at_ms") }
+    if room.is_empty() || id.is_empty() || !clear && due <= 0 { return }
+    let changed = e.h.db.run("INSERT INTO reminders(room,id,ref,due,stamp,ord) VALUES(?,?,?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET ref=excluded.ref,due=excluded.due,stamp=excluded.stamp,ord=excluded.ord,notified=CASE WHEN due=excluded.due THEN notified ELSE 0 END WHERE CASE WHEN excluded.due=0 THEN ref=excluded.ref AND due<>0 WHEN ref=excluded.ref THEN due<>0 AND (excluded.ord>ord OR (excluded.ord=ord AND excluded.stamp<stamp)) WHEN excluded.ord<>0 AND ord<>0 THEN excluded.ord>ord ELSE (excluded.stamp,excluded.ref)>(stamp,ref) END",
+        [txt(room), txt(id), txt(ref_), num(due), num(m.time), num(m.order)])
+    if changed <= 0 { return }
+    e.s.refresh_reminders = true
+    e.dirty(room, true)
+}
+pub fn Eng.update_reminders(mut e: Eng) needs { All } {
+    e.s.refresh_reminders = false
+    e.s.next_reminder = 0
+    e.s.reminders_by.clear()
+    let items = arr()
+    for r in e.h.db.rows("SELECT r.room,r.id,ref,due,notified,e.body,e.kind,e.stamp FROM reminders r LEFT JOIN events e ON e.room=r.room AND e.id=r.id WHERE due>0 AND coalesce(e.redacted,0)=0 ORDER BY due,r.id") {
+        let room = r[0].str()
+        let id = r[1].str()
+        if e.h.db.any("SELECT 1 FROM removals WHERE room=? AND id=?", [txt(room), txt(id)]) { continue }
+        let noted = r[4].int() != 0
+        let item = obj().ks("room", room).ks("id", id).ks("ref", r[2].str()).ki("due", r[3].int()).ki("time", r[7].int())
+            .ks("body", or(preview_for(r[6].str(), r[5].str()), "Message")).kb("notified", noted)
+        if e.known(room) {
+            let shown = e.h.display(e.h.find(room, id), false)
+            for k in ["name", "avatar", "sender", "kind"] { if !shown.s(k).is_empty() { item.sets(k, shown.s(k)) } }
+            if shown.b("mine") { item.setb("mine", true) }
+        }
+        let of = e.s.reminders_by.remove(room) ?? Map.new()
+        of.insert(id, item.clone())
+        e.s.reminders_by.insert(room.clone(), move of)
+        if !e.known(room) { continue }
+        if e.s.next_reminder == 0 && !noted { e.s.next_reminder = r[3].int() }
+        items.add(move item)
+    }
+    if !items.same(e.s.reminders) { e.s.reminders = move items; e.touch("chat.reminders") }
+}
+pub fn Eng.save_reminder(mut e: Eng, room: str, asked: V) needs { All } {
+    let request = asked.clone()
+    let content = request.get("content")
+    let link = content.get("com.beeper.relates_to")
+    let id = link.s("event_id")
+    let due = content.i("remind_at_ms")
+    let clear = request.s("type") == "m.room.redaction"
+    let had = match e.s.reminders_by.get_view(room) { .Some(m) => m.get_cloned(id) ?? obj(), .None => obj() }
+    if room != link.s("room_id") || id.is_empty() || link.s("rel_type") != REMINDER || !clear && request.s("type") != REMINDER { return }
+    if clear && (had.is_empty() || had.s("ref") != content.s("redacts")) { e.error("This reminder has changed. Open it again to clear it."); return }
+    if !clear && due <= now() { e.error("Choose a time in the future."); return }
+    if e.s.saving_reminders.contains(id) { e.error("This reminder is still syncing."); return }
+    if !e.s.connected { e.error("Reconnect to update your reminders."); return }
+    if !clear && had.is_empty() {
+        if !e.can_remind() { e.error(NO_REMINDER); return }
+        e.count_reminder()
+    }
+    let archive = request.drop("archive").bool()
+    request.sets("room_id", REMINDERS)
+    e.s.saving_reminders.insert(id.clone(), true)
+    e.call("send", [request.clone(), txt("")],
+        job("threads.reminded").ks("room", room).ks("id", id).ki("due", due).ki("old", had.i("due")).kb("clear", clear).kb("archive", archive)
+            .kv("request", request.clone()))
+}
+pub fn Eng.wake_reminders(mut e: Eng, time: i64) needs { All } {
+    if e.s.refresh_reminders { e.update_reminders() }
+    for x in e.s.reminders.items() {
+        let due = x.i("due")
+        if due > time { break }
+        let id = x.s("room")
+        let event = x.s("id")
+        if x.b("notified") || !e.known(id) { continue }
+        if e.h.db.run("UPDATE reminders SET notified=1 WHERE room=? AND id=? AND due=? AND notified=0", [txt(id), txt(event), num(due)]) != 1 { continue }
+        let m = e.meta(id)
+        if m.i("reminder") == due { m.setb("reminded", true) }
+        m.setb("marked", true); m.setb("archived", false); m.seti("archivedAt", 0); m.seti("archiveOrder", 0)
+        e.set_room(id, m, true)
+        let title = "Reminder · ${e.room(id).s("title")}"
+        e.show_note(id, e.t(title), x.s("body"), event)
+        e.notice(title)
+    }
+    e.update_reminders()
+}
+pub fn Eng.apply_removal(mut e: Eng, id: str, event: str) needs { All } {
+    if id.is_empty() || event.is_empty() || event.starts_with("~") { return }
+    if e.h.db.run("INSERT OR IGNORE INTO removals(room,id) VALUES(?,?)", [txt(id), txt(event)]) != 1 { return }
+    e.h.clear_relations(id, event)
+    e.h.discard(id, event)
+    if e.s.reminders_by.contains(id) { e.s.refresh_reminders = true }
+    if e.s.threads_by.contains(id) { e.s.thread_updates.insert(id.clone(), true) }
+    e.dirty(id, true)
+    e.later(job("threads.gone").ks("room", id).ks("event", event))
+}
+pub fn Eng.remove_for_me(mut e: Eng, room: str, event: str) needs { All } {
+    if !e.h.has(room, event) || event.starts_with("~") { return }
+    e.call("removeForMe", [txt(room), txt(event)], job("threads.hidden").ks("room", room).ks("event", event))
+}
+
+// Notebooks.
+
+pub fn Eng.feature(e: Eng, name: str, fallback: bool = true) -> bool {
+    let on = fallback
+    for k in ["userFeatures", "features"] {
+        for scope_of in ["*", "appType:desktop"] {
+            let v = e.s.globals.get(k).get2(scope_of, name)
+            if v.kind == 'b' {
+                on = v.bool()
+            } else if v.is("use", 'b') {
+                on = v.b("use")
+            } else if v.str() == "true" {
+                on = true
+            } else if v.str() == "false" {
+                on = false
+            }
+        }
+    }
+    on
+}
+pub fn Eng.can_notebook(e: Eng) -> bool { e.h.is_open() && e.feature("desktop-notebooks") }
+priv fn Eng.notebook(mut e: Eng, room: str, issue: str) needs { All } { e.chat("notebookCreated", [txt(room), txt(issue)]) }
+pub fn Eng.create_notebook(mut e: Eng, request: V) needs { All } {
+    if e.s.creating_notebook { return }
+    if !e.s.connected || !e.can_notebook() { e.notebook("", "Reconnect to Beeper to create a notebook."); return }
+    e.s.creating_notebook = true
+    e.call("createRoom", [txt(request.raw())], job("threads.notebook").kv("request", request.clone()))
+}
+pub fn Eng.note_draft(mut e: Eng, room: str, id: str) -> V needs { All } {
+    if !e.mb(room, "notebook") || !e.h.is_open() { return obj() }
+    match e.h.db.row("SELECT body,previous FROM note_drafts WHERE room=? AND id=?", [txt(room), txt(id)]) {
+        .Some(r) => obj().ks("body", r[0].str()).ks("previous", r[1].str()).kb("pending", e.s.editing_notes.contains("$room\n$id"))
+        .None => obj()
+    }
+}
+pub fn Eng.store_note_draft(mut e: Eng, room: str, id: str, body: str, previous: str) needs { All } {
+    if !e.h.is_open() || !e.mb(room, "notebook") || id.starts_with("~") { return }
+    if body == previous || body.is_empty() { let _ = e.h.db.run("DELETE FROM note_drafts WHERE room=? AND id=?", [txt(room), txt(id)]) }
+    else {
+        let m = e.h.find(room, id)
+        if m.sender != e.h.me || m.redacted || body.len() > 180000 || m.kind() != "text" { return }
+        let _ = e.h.db.run("INSERT INTO note_drafts VALUES(?,?,?,?) ON CONFLICT(room,id) DO UPDATE SET body=excluded.body,previous=excluded.previous",
+            [txt(room), txt(id), txt(body), txt(previous)])
+    }
+    e.chat("noteChanged", [txt(room), txt(id)])
+}
+pub fn Eng.edit_note(mut e: Eng, room: str, data: V) needs { All } {
+    let content = data.get("content")
+    let id = target(content)
+    let key = "$room\n$id"
+    let body = message_body(content.get("m.new_content"))
+    if body.is_empty() || !e.mb(room, "notebook") { return }
+    let m = e.h.find(room, id)
+    if m.sender != e.h.me || m.redacted || m.kind() != "text" || id.starts_with("~") { return }
+    let current = e.h.display(m, false).s("body")
+    let editing = e.s.editing_notes.contains(key)
+    if current == body && !editing { e.store_note_draft(room, id, "", ""); return }
+    // Several quick changes need one last write. The newest draft stays even
+    // if the write under way is refused.
+    if editing {
+        e.s.editing_notes.insert(key, data.clone())
+        let base = e.note_draft(room, id)
+        e.store_note_draft(room, id, body, if base.has("previous") { base.s("previous") } else { current })
+        return
+    }
+    let previous = data.s("previous")
+    e.store_note_draft(room, id, body, previous)
+    if current != previous { e.error("This note changed on another device. Reopen it to review both versions."); return }
+    if !e.s.connected { e.error("Your note edits are saved here. Reopen the note to retry when online."); return }
+    e.s.editing_notes.insert(key, obj())
+    e.chat("noteChanged", [txt(room), txt(id)])
+    if e.send_text(room, content, false, obj().ks("note", id)).is_empty() { e.note_result(room, id, body, false) }
+}
+pub fn Eng.note_result(mut e: Eng, room: str, id: str, body: str, sent: bool) needs { All } {
+    let queued = e.s.editing_notes.remove("$room\n$id") ?? obj()
+    if sent {
+        e.h.db.run("DELETE FROM note_drafts WHERE room=? AND id=? AND body=?", [txt(room), txt(id), txt(body)])
+        if !queued.is_empty() { e.edit_note(room, queued.ks("previous", body)) }
+    }
+    e.chat("noteChanged", [txt(room), txt(id)])
+}
+
+pub fn Eng.threads_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    let room = j.s("room")
+    let event = j.s("event")
+    match after(j.s("do"), ".") {
+        "follows" => {
+            let queue = e.s.follow_queue.get_cloned(room) ?? []
+            if queue.is_empty() || !e.known(room) { e.s.writing_follows.remove(room); e.s.follow_queue.remove(room); return }
+            if why.is_empty() {
+                let clash = v.kind == 'o' && !v.is_empty()
+                let m = e.meta(room)
+                m.set("threadFollows", if clash { v.clone() } else { j.get("next") })
+                e.set_room(room, m, true)
+                if clash && j.i("attempt") < 2 { e.flush_follows(room, j.i("attempt") + 1); return }
+                if clash { e.error("Thread settings changed on another device. Try again.") }
+            } else { e.error(why) }
+            e.s.writing_follows.remove(room)
+            let rest = e.s.follow_queue.get_cloned(room) ?? []
+            rest = [rest[k].clone() for k in 1..rest.len()]
+            if rest.is_empty() { let _ = e.s.follow_queue.remove(room) } else { e.s.follow_queue.insert(room.clone(), move rest); e.flush_follows(room, 0) }
+        }
+        "managed" => if why.is_empty() { e.h.put("managed/${j.s("name")}", obj().kb("ready", true)) }
+        "reminded" => {
+            e.s.saving_reminders.remove(j.s("id"))
+            if !why.is_empty() { e.error(why); return }
+            if !e.known(room) { return }
+            let result = v.get("event")
+            let ref_ = result.s("event_id")
+            let clear = j.b("clear")
+            if !ref_.is_empty() && !ref_.starts_with("~") {
+                let made = j.get("request").ks("event_id", ref_).ks("sender", e.h.me)
+                    .ki("origin_server_ts", if result.has("origin_server_ts") { result.i("origin_server_ts") } else { now() })
+                if result.has("com.beeper.hs.order") { made.set("com.beeper.hs.order", result.get("com.beeper.hs.order")) }
+                e.apply_reminder(made)
+                e.repaint()
+            }
+            let old = j.i("old")
+            if old != 0 && old == e.mi(room, "reminder") {
+                e.room_action("remind", room, obj().ki("value", j.i("due")).kv("dismiss", e.mv(room, "dismissOnIncoming")))
+            }
+            if !clear && j.b("archive") { e.room_action("archive", room, obj().kb("value", true)) }
+            e.notice(if clear { "Reminder cleared" } else if old != 0 { "Reminder updated" } else { "Reminder set" })
+        }
+        "gone" => { e.update_bookmarks(); e.chat("messageRemoved", [txt(room), txt(event)]); e.history_changed(room, event) }
+        "hidden" => {
+            if !why.is_empty() { e.error(why); return }
+            if !e.known(room) { return }
+            e.apply_removal(room, event)
+            e.notice("Removed from Beeper")
+        }
+        "notebook" => {
+            e.s.creating_notebook = false
+            let id = made_room(v)
+            if !why.is_empty() || !id.starts_with("!") { e.notebook("", or(why, "Couldn’t create this notebook.")); return }
+            let m = e.meta(id)
+            if m.i("members") > 1 || !m.s("creator").is_empty() && m.s("creator") != e.h.me || m.b("space") || m.has("bridge") {
+                e.notebook("", "The server didn’t return a private notebook.")
+                return
+            }
+            m.sets("creator", e.h.me)
+            m.setb("group", false)
+            m.setb("direct", false)
+            let me = e.me()
+            // The chat stays read-only until sync confirms its encryption.
+            for x in j.get("request").list("initial_state") { if x.s("type") != "m.room.encryption" { e.parse_state(id, mut m, x.clone().ks("sender", me)) } }
+            e.set_room(id, m)
+            e.flush()
+            e.notebook(id, "")
+        }
+        _ => {}
+    }
+}

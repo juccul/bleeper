@@ -1,0 +1,419 @@
+namespace bleeper
+
+// Form pieces every dialog and settings page is made of. A form's text lives
+// in `edits` and its choices in `vars`, both under the form's name, so closing
+// a form forgets all of it at once.
+
+/// Forgets a form.
+priv fn form_clear(mut s: State, name: str) {
+    let start = "$name:"
+    let old: Vec<str> = [k.clone() for k in s.vars.keys_view() if k.starts_with(start)]
+    for k in old { let _ = s.vars.remove(k) }
+    let texts: Vec<str> = [k.clone() for k in s.edits.keys_view() if k.starts_with(start)]
+    for k in texts { let _ = s.edits.remove(k) }
+    let rolls: Vec<str> = [k.clone() for k in s.lists.keys_view() if k.starts_with(start)]
+    for k in rolls { let _ = s.lists.remove(k) }
+}
+/// Fills a field, with the caret at its end or everything selected.
+priv fn put(mut s: State, id: str, text: str, all: bool = false) {
+    let e = Edit {}
+    e.text = text.clone()
+    e.caret = text.len()
+    e.anchor = if all { 0 } else { text.len() }
+    s.edits.insert(id.clone(), move e)
+}
+
+pub struct FieldBox { w: f32 = 200.0, hint: str = "", glyph: str = "", h: f32 = 36.0, size: f32 = 14.0, round: f32 = -1.0, fill: ui.Color = CLEAR,
+    bare: bool = false, clear: bool = false, secret: bool = false, center: bool = false, off: bool = false, outline: bool = false }
+/// A one-line field with its box.
+priv fn input(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, o: FieldBox) {
+    let l = p.look
+    let text = s.edit(id)
+    let shown = s.on("$id.shown")
+    let tail = o.secret || o.clear && !text.is_empty()
+    let left: f32 = if o.glyph.is_empty() { 12.0 } else { 33.0 }
+    let right: f32 = if o.secret || o.clear { 36.0 } else { 12.0 }
+    let back = if o.bare { CLEAR } else if o.fill.a > 0.0 { o.fill } else { l.soft }
+    let st = v.style(ui.Style { radius: if o.round >= 0.0 { o.round } else { o.h / 2.0 }, bg: .Some(back),
+        border_w: if o.outline || s.focus == id && !o.bare { 1.0 } else { 0.0 }, border: .Some(if s.focus == id { l.blue } else { l.outline }),
+        opacity: faint(p.look, o.off, 0.5), transition: .Curve(M_QUICK) })
+    v.stack("box:$id", ui.Box { style: st, ..fixed(o.w, o.h) }) { mut v =>
+        v.on_click(act("focus", id))
+        if !o.glyph.is_empty() { place(mut v, "g", 10.0, std.f32.round((o.h - 16.0) / 2.0), 16.0, 16.0) { mut v => glyph(mut v, "g", o.glyph, 16.0, l.hint) } }
+        let line = std.f32.ceil(o.size * 1.21)
+        place(mut v, "e", left, std.f32.round((o.h - line) / 2.0), o.w - left - right, line) { mut v =>
+            let _ = editor(s, mut v, mut p, id,
+                FieldLook { size: o.size, w: o.w - left - right, hint: o.hint.clone(), secret: o.secret && !shown, center: o.center })
+        }
+        if tail {
+            let side = min(30.0, o.h - 2.0)
+            place(mut v, "x", o.w - side - 3.0, std.f32.round((o.h - side) / 2.0), side, side) { mut v =>
+                icon_button(s, mut v, mut p, "b", if !o.secret { "circle-x" } else if shown { "eye-off" } else { "eye" },
+                    IconLook { size: side, round: side / 2.0, icon: 16.0, ink: l.hint,
+                        hint: if !o.secret { "Clear" } else if shown { "Hide password" } else { "Show password" } },
+                    if o.secret { set("$id.shown", if shown { "" } else { "1" }) } else { act("clear", id) })
+            }
+        }
+    }
+}
+/// A field for several lines. Returns its height.
+priv fn memo(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, w: f32, least: f32, most: f32, hint: str, size: f32 = 14.0) {
+    let l = p.look
+    let line = std.f32.ceil(size * 1.21)
+    let st = v.style(ui.Style { radius: 11.0, bg: .Some(if id.starts_with("chatNotes:") { l.slot } else { l.input }), border_w: 1.0,
+        border: .Some(if s.focus == id { l.blue } else { l.rule }), clip_children: true, transition: .Curve(M_QUICK) })
+    let rows = max(1, std.f32.floor((most - 22.0) / line).to_u64())
+    let used = p.tops.lookup("$id") ?? least
+    let h = max(least, min(most, used))
+    let real: f32 = 0.0
+    v.stack("box:$id", ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+        v.on_click(act("focus", id))
+        place(mut v, "e", 11.0, 11.0, w - 22.0, h - 22.0) { mut v =>
+            real = editor(s, mut v, mut p, id, FieldLook { size, w: w - 22.0, hint: hint.clone(), lines: rows })
+        }
+    }
+    if real + 22.0 != used { p.tops.insert(id.clone(), real + 22.0); if max(least, min(most, real + 22.0)) != h { p.unsettled = true } }
+}
+
+pub struct RowLook { label: str = "", detail: str = "", hint: str = "", glyph: str = "", network: str = "", face: str = "", avatar: str = "",
+    group: bool = false, member: str = "", chosen: bool = false, picked: bool = false, danger: bool = false, arrow: bool = false, check: bool = false,
+    still: bool = false, side: f32 = 0.0, size: f32 = 13.0, weight: u8 = MEDIUM, ink: ui.Color = CLEAR, inset: f32 = 9.0, h: f32 = 0.0, off: bool = false,
+    flip: u8 = 0 }
+/// A row that can carry a picture, two lines, a check mark or a switch.
+priv fn item_row(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, o: RowLook, move msg: Msg) {
+    let l = p.look
+    let h = if o.h > 0.0 { o.h } else if o.detail.is_empty() { 36.0 } else { 52.0 }
+    let color = if o.ink.a > 0.0 { o.ink } else if o.danger { l.danger } else { l.ink }
+    let side = if o.side > 0.0 { o.side } else if o.detail.is_empty() { 26.0 } else { 34.0 }
+    let back = if o.picked { l.soft } else if o.chosen { wash(l.blue, 0.12) } else { CLEAR }
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(back), hover_bg: if o.still || o.off || o.picked || o.chosen { .None } else { .Some(l.hover) },
+        opacity: faint(p.look, o.off, 0.45), transition: .Curve(M_QUICK) })
+    if !o.still && !o.off { hand(mut v, mut p, key) }
+    v.row(key, ui.Box { style: st, w: .Fixed(w), h: .Fixed(h), align: .Center, pad: ui.Insets.xy(o.inset, 0.0) }) { mut v =>
+        if !o.still && !o.off { v.on_click(msg.clone()) }
+        let lead: f32 = 0.0
+        if !o.face.is_empty() {
+            avatar(s, mut v, mut p, "a", Face { label: o.face.clone(), url: o.avatar.clone(), size: side, service: o.network.clone(), group: o.group,
+                member: o.member.clone(), back: l.paper })
+            lead = side
+        }
+        else if !o.glyph.is_empty() { lead = max(20.0, o.side); v.col("g", centred(lead, 20.0)) { mut v => glyph(mut v, "g", o.glyph, 18.0, color) } }
+        else if !o.network.is_empty() { network(s, mut v, mut p, "n", o.network, 24.0); lead = 24.0 }
+        if lead > 0.0 { v.spacer("s", .Fixed(9.0), .Fixed(1.0)); lead += 9.0 }
+        let tail: f32 = 0.0
+        if !o.hint.is_empty() { tail += min(std.f32.ceil(words_w(s, mut v, mut p, o.hint, 12.0, REGULAR)) + 2.0, w * 0.5) }
+        if o.arrow || o.check { tail += (if o.check { 17.0 } else { 14.0 }) + (if o.hint.is_empty() { 0.0 } else { 6.0 }) }
+        if o.flip > 0 { tail += 34.0 }
+        let room = max(10.0, w - o.inset * 2.0 - lead - tail - 6.0)
+        v.col("t", ui.Box { w: .Fixed(room), h: .Hug, gap: 3.0 }) { mut v =>
+            let label = if o.face.is_empty() { tr(s, mut p, o.label) } else { o.label.clone() }
+            say_own(s, mut v, mut p, "l", label, o.size, o.weight, color, room)
+            if !o.detail.is_empty() { say(s, mut v, mut p, "d", o.detail, 12.0, REGULAR, l.hint, room) }
+        }
+        v.space()
+        if !o.hint.is_empty() { say(s, mut v, mut p, "h", o.hint, 12.0, REGULAR, l.hint, w * 0.5) }
+        if o.arrow || o.check {
+            if !o.hint.is_empty() { v.spacer("s2", .Fixed(6.0), .Fixed(1.0)) }
+            glyph(mut v, "c", if o.check { if o.chosen { "circle-check" } else { "circle-small" } } else { "chevron-right" }, if o.check { 17.0 } else { 14.0 },
+                if o.chosen { l.blue } else { l.hint })
+        }
+        if o.flip > 0 { toggle(mut v, p, "f", o.flip == 2, msg.clone()) }
+    }
+}
+priv fn flip_of(on: bool) -> u8 { if on { 2 } else { 1 } }
+
+/// The data of a menu of choices: picking one runs `op` with `a` and its key.
+priv fn choices(now: str, op: str, a: str, list: Vec<(str, str)>, w: f32 = 216.0) -> str {
+    let rows: Vec<str> = ["[${q(e.0)},${q(e.1)}]" for e in list]
+    "{\"now\":${q(now)},\"op\":${q(op)},\"a\":${q(a)},\"w\":$w,\"list\":[${std.text.join(rows, ",")}]}"
+}
+priv fn label_in(list: Vec<(str, str)>, now: str, otherwise: str) -> str { for e in list { if e.0 == now { return e.1.clone() } }; otherwise.clone() }
+pub struct ChoiceLook { w: f32 = 0.0, h: f32 = 26.0, size: f32 = 13.0, weight: u8 = SEMIBOLD, chosen: bool = false, most: f32 = 260.0, off: bool = false,
+    fill: ui.Color = CLEAR }
+/// A pill that opens a menu of choices. Returns its width.
+priv fn choice(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, label: str, data: str, o: ChoiceLook) {
+    let l = p.look
+    let color = if o.chosen { WHITE } else { l.ink }
+    let back = if o.chosen { l.accent } else if o.fill.a > 0.0 { o.fill } else { l.soft }
+    let wide = max(70.0, std.f32.ceil(words_w(s, mut v, mut p, label, o.size, o.weight)) + 43.0)
+    let w = if o.w > 0.0 { o.w } else { min(o.most, wide) }
+    let st = v.style(ui.Style { radius: o.h / 2.0, bg: .Some(back), hover_bg: .Some(tint(back, l.hover)), opacity: faint(p.look, o.off, 0.45),
+        transition: .Curve(M_QUICK) })
+    v.row(key, ui.Box { style: st, align: .Center, pad: ui.Insets { left: 12.0, right: 10.0 }, ..fixed(w, o.h) }) { mut v =>
+        say(s, mut v, mut p, "t", label, o.size, o.weight, color, w - 36.0)
+        v.space()
+        glyph(mut v, "g", "chevron-down", 13.0, color)
+    }
+    if !o.off { opens(mut v, p.roll, "pick", data) }
+}
+priv fn pick_menu(mut s: State, data: str, x: f32, y: f32, w: f32, h: f32) {
+    let j = json(data)
+    let now = j.s("now")
+    let list: Vec<Entry> = []
+    if j.has("many") {
+        let on = s.pref().strs(j.s("many"))
+        for t in j.strs("list") { list.push(option(t, on.contains(t), act("prefMany", j.s("many"), t))) }
+    } else { for e in j.list("list") {
+        let t = e.texts()
+        if t.len() < 2 { continue }
+        if t[1].is_empty() {
+            list.push(line())
+        } else if t[0] == "#" {
+            list.push(heading(t[1]))
+        } else {
+            list.push(option(t[1], t[0] == now, act(j.s("op"), j.s("a"), t[0])))
+        }
+    } }
+    show_menu(mut s, move list, x, y + h + 3.0, max(w, j.f("w").to_f32()), y)
+}
+
+priv fn caption(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, w: f32) { say(s, mut v, mut p, key, text, 12.0, MEDIUM, p.look.sub, w) }
+priv fn switch_line(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, w: f32, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { align: .Center, ..fixed(w, 30.0) }) { mut v =>
+        say(s, mut v, mut p, "t", text, 13.0, REGULAR, p.look.ink, w - 45.0)
+        v.space()
+        toggle(mut v, p, "f", on, move msg)
+    }
+}
+priv fn flip_var(s: State, key: str) -> Msg { set(key, if s.on(key) { "" } else { "1" }) }
+
+priv const COLORS: [str; 10] = ["#0c4dff", "#007aba", "#6656eb", "#a439c9", "#ce286b", "#dc382e", "#c96206", "#00886f", "#177f43", "#36363a"]
+priv const WALLS: [str; 8] = ["#f2efd8", "#ebf6f7", "#ffe3e5", "#e2e8fa", "#e5f4e3", "#312a43", "#172a36", "#1c2921"]
+/// Colour circles. Picking one runs `op` with `a` and the colour.
+priv fn swatches(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, value: str, op: str, a: str, walls: bool = false, reset: bool = true,
+        custom: bool = true) {
+    let l = p.look
+    let list: Vec<str> = []
+    if reset { list.push("") }
+    if walls { for c in WALLS { list.push(c.clone()) } } else { for c in COLORS { list.push(c.clone()) } }
+    if custom { list.push("custom") }
+    if walls { list.push("image") }
+    let cols = max(1, ((w + 9.0) / 35.0).to_u64())
+    v.col(key, ui.Box { w: .Fixed(w), gap: 9.0 }) { mut v =>
+        for r in 0..(list.len() + cols - 1) / cols {
+            v.row_ix(r, ui.Box { w: .Fixed(w), h: .Fixed(26.0), gap: 9.0 }) { mut v =>
+                for i in r * cols..min(list.len(), (r + 1) * cols) {
+                    let c = list[i]
+                    let tool = c == "custom" || c == "image"
+                    let color = if tool || c.is_empty() { l.input } else { parse_color(c, l.input) }
+                    let st = v.style(ui.Style { radius: 13.0, bg: .Some(color),
+                        border_w: if tool { 0.0 } else if c == value && !c.is_empty() { 2.0 } else { 1.0 },
+                        border: .Some(if c == value && !c.is_empty() { l.blue } else { l.outline }), hover_bg: .Some(tint(color, l.hover)),
+                        transition: .Curve(M_QUICK) })
+                    let light = (max(color.r, max(color.g, color.b)) + min(color.r, min(color.g, color.b))) / 2.0 > 0.67
+                    v.row_ix(i, ui.Box { style: st, ..centred(26.0, 26.0) }) { mut v =>
+                        v.on_click(if tool { act("swatch", c, "{\"op\":${q(op)},\"a\":${q(a)},\"now\":${q(value)}}") } else { act(op, a, c) })
+                        if tool { glyph(mut v, "g", if c == "custom" { "palette" } else { "image-plus" }, 16.0, l.ink) }
+                        else if c.is_empty() {
+                            glyph(mut v, "g", "rotate-ccw", 15.0, l.hint)
+                        } else if c == value {
+                            glyph(mut v, "g", "check", 15.0, if light { hex(0x333333) } else { WHITE })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The dimmed layer a card stands on. A press outside runs `away`.
+/// The dimming fades on its own while the card rises a little into place.
+priv fn veil(mut v: ui.View<Msg>, mut p: Pen, key: str, dim: ui.Color, move away: Msg, body: |mut ui.View<Msg>, mut Pen| -> ()) {
+    veil_lift(mut v, mut p, key, dim, 10.0, move away, body)
+}
+priv fn veil_lift(mut v: ui.View<Msg>, mut p: Pen, key: str, dim: ui.Color, lift: f32, move away: Msg, body: |mut ui.View<Msg>, mut Pen| -> ()) {
+    if dim.a > 0.0 {
+        let shade = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(dim), fade_enter: true, fade_exit: true, transition: .Curve(M_QUICK) })
+        v.rect("veil:$key", ui.Box { h: .Fill, style: shade })
+    }
+    let st = v.style(ui.Style { overlay: true, fade_enter: true, fade_exit: true, enter_dy: lift,
+        transition: .Curve(if lift > 0.0 { M_POP } else { M_SMOOTH }) })
+    v.stack(key, ui.Box { style: st, h: .Fill }) { mut v =>
+        v.stack("away", ui.Box { h: .Fill }) { mut _v => {} }
+        v.on_input() { move e => match e.kind {
+            .Down { button: _, clicks: _ } => .Send(away.clone())
+            .Wheel { .. } => .Take
+            .Move => .Take
+            _ => .Pass
+        } }
+        layer(mut p, key, v.scope_id())
+        body(mut v, mut p)
+    }
+    root_keys(mut v, key)
+}
+/// A card in the middle of the window.
+priv fn card(mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, h: f32, round: f32, body: |mut ui.View<Msg>, mut Pen| -> ()) {
+    card_at(mut v, mut p, std.f32.round((p.h - h) / 2.0), key, w, h, round, body)
+}
+/// The same on a layer of its own.
+priv fn popup(mut v: ui.View<Msg>, mut p: Pen, key: str, dim: ui.Color, move away: Msg, w: f32, h: f32, round: f32, body: |mut ui.View<Msg>, mut Pen| -> ()) {
+    veil(mut v, mut p, key, dim, move away) { mut v, mut p => card(mut v, mut p, "c", w, h, round, body) }
+}
+priv fn card_at(mut v: ui.View<Msg>, mut p: Pen, y: f32, key: str, w: f32, h: f32, round: f32, body: |mut ui.View<Msg>, mut Pen| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.look.paper), radius: round, border_w: 1.0, border: .Some(p.look.rule), clip_children: true,
+        ..shadowed(p.look, 28.0) })
+    let x = std.f32.round((p.w - w) / 2.0)
+    v.col(key, corner(x, y, w, h)) { mut v =>
+        v.stack("card", ui.Box { style: st, ..fixed(w, h) }) { mut v => body(mut v, mut p) }
+        v.on_input() { move e => match e.kind { .Down { button: _, clicks: _ } => .Take, _ => .Pass } }
+    }
+}
+
+// Dates people type and pick.
+
+/// "tomorrow", "in 2 hours", "8pm today". Zero when it is not one of those.
+priv fn suggested(c: Clock, label: str) -> i64 {
+    let t = lower(label.trim())
+    let named: [(str, str); 6] = [("in an hour", "in 1 hour"), ("in two hours", "in 2 hours"), ("next week", "in 7 days"), ("this evening", "8pm today"),
+        ("tomorrow", "9am tomorrow"), ("next weekend", "this weekend")]
+    for n in named { if t == n.0 { t = n.1.clone() } }
+    let d = date_of(c.now, c.at(c.now))
+    let words = words_of(t)
+    if words.len() == 3 && words[0] == "in" {
+        let n = number(words[1])
+        if n <= 0 || n > 999 { return 0 }
+        let u = words[2]
+        let at = if u.starts_with("min") { c.now + n * 60000 } else if u.starts_with("hour") { c.now + n * 3600000 }
+            else if u.starts_with("day") || u.starts_with("week") {
+                let e = date_of((d.days + n * (if u.starts_with("w") { 7 } else { 1 })) * 86400000, 0)
+                c.moment(e.y, e.m, e.d, d.h, d.min)
+            } else {
+                return 0
+            }
+        return (at + 59999) / 60000 * 60000
+    }
+    let hour: i64 = 9
+    let min: i64 = 0
+    let days: [str; 7] = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+    let word = if t.ends_with("this weekend") { "this weekend" } else if words.is_empty() { return 0 } else { words[words.len() - 1].clone() }
+    let lead = t[0..t.len() - word.len()].trim()
+    if lead.ends_with("next") { lead = lead[0..lead.len() - 4].trim() }
+    if !lead.is_empty() {
+        let half: i64 = if lead.ends_with("am") { 1 } else if lead.ends_with("pm") { 2 } else { 0 }
+        if half > 0 { lead = lead[0..lead.len() - 2].trim() }
+        let (a, b) = match spot(lead, ":") { .Some(i) => (lead[0..i].clone(), lead[i + 1..lead.len()].clone()), .None => (lead.clone(), "0") }
+        hour = number(a, -1)
+        min = number(b, -1)
+        if hour < 0 || hour > 23 || min < 0 || min > 59 || half > 0 && (hour < 1 || hour > 12) { return 0 }
+        if half > 0 { hour = hour % 12 + (if half == 2 { 12 } else { 0 }) }
+    }
+    let ahead: i64 = -1
+    if word == "today" { ahead = 0 } else if word == "tomorrow" { ahead = 1 } else {
+        let n: i64 = if word == "this weekend" { 6 } else { -1 }
+        for i in 0..7u64 { if days[i] == word { n = i.to_i64() } }
+        if n < 0 { return 0 }
+        ahead = floor_mod(n + 7 - d.week, 7)
+        if ahead == 0 { ahead = 7 }
+    }
+    let e = date_of((d.days + ahead) * 86400000, 0)
+    let at = c.moment(e.y, e.m, e.d, hour, min)
+    if at <= c.now { 0 } else { at }
+}
+priv fn when_put(mut s: State, form: str, ms: i64) {
+    let c = s.clock()
+    let at = (ms + 59999) / 60000 * 60000
+    let d = date_of(at, c.at(at))
+    put(mut s, "$form:day", "${d.y}-${pad2(d.m)}-${pad2(d.d)}")
+    put(mut s, "$form:time", "${pad2(d.h)}:${pad2(d.min)}")
+}
+/// The time a form's date fields name, or zero.
+priv fn when_of(s: State, form: str) -> i64 {
+    let day = std.text.split(s.edit("$form:day").trim(), "-")
+    let time = std.text.split(s.edit("$form:time").trim(), ":")
+    if day.len() != 3 || time.len() != 2 || day[0].len() != 4 || day[1].len() != 2 || day[2].len() != 2 || time[1].len() != 2 { return 0 }
+    let n: Vec<i64> = [number(t, -1) for t in day]
+    let h = number(time[0], -1)
+    let m = number(time[1], -1)
+    if n[0] < 0 || n[1] < 1 || n[1] > 12 || n[2] < 1 || h < 0 || h > 23 || m < 0 || m > 59 { return 0 }
+    if n[2] > month_days(n[0], n[1]) { return 0 }
+    s.clock().moment(n[0], n[1], n[2], h, m)
+}
+priv fn month_days(y: i64, m: i64) -> i64 { lean.days_from(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1) - lean.days_from(y, m, 1) }
+priv fn quick_times(s: State) -> Vec<(str, i64)> {
+    let c = s.clock()
+    let out: Vec<(str, i64)> = []
+    for t in s.pref().strs("timeSuggestions") { let at = suggested(c, t); if at > c.now { out.push((t.clone(), at)) } }
+    out
+}
+/// Suggested times and the date and time fields.
+priv fn when_picker(s: State, mut v: ui.View<Msg>, mut p: Pen, form: str, w: f32) {
+    let l = p.look
+    let now = when_of(s, form)
+    let quick = quick_times(s)
+    v.col("when", ui.Box { w: .Fixed(w), gap: 9.0 }) { mut v =>
+        if !quick.is_empty() {
+            let st = v.style(ui.Style { radius: 12.0, bg: .Some(l.input) })
+            v.col("quick", ui.Box { w: .Fixed(w), style: st }) { mut v =>
+                for t in quick {
+                    item_row(s, mut v, mut p, "q:${t.0}", w,
+                        RowLook { label: t.0.clone(), hint: s.clock().when(t.1), h: 38.0, check: true, chosen: now == t.1 }, act("whenPut", form, "${t.1}"))
+                }
+            }
+        }
+        v.row("fields", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+            input(s, mut v, mut p, "$form:day", FieldBox { w: w - 143.0, round: 10.0, hint: "YYYY-MM-DD", glyph: "calendar" })
+            icon_button(s, mut v, mut p, "cal", "chevron-down", IconLook { size: 31.0, h: 36.0, fill: l.input, hint: "Calendar" }, act("calendar", form))
+            input(s, mut v, mut p, "$form:time", FieldBox { w: 96.0, round: 10.0, hint: "HH:MM", glyph: "clock" })
+        }
+    }
+}
+priv fn month_step(y: i64, m: i64, by: i64) -> str { let n = y * 12 + m - 1 + by; "${std.i64.div_floor(n, 12)} ${floor_mod(n, 12) + 1}" }
+/// A month to pick a day from, while a form asks for it.
+priv fn calendar(s: State, mut v: ui.View<Msg>, mut p: Pen, form: str) {
+    let at = s.var("$form:month")
+    if at.is_empty() { return }
+    let l = p.look
+    let (ys, ms) = split_two(at)
+    let y = number(ys, 2000)
+    let m = number(ms, 1)
+    let day = s.edit("$form:day")
+    let first = lean.days_from(y, m, 1)
+    let start = first - floor_mod(first + 4, 7)
+    let before = month_step(y, m, -1)
+    let after = month_step(y, m, 1)
+    veil(mut v, mut p, "calendar", hex(0, 0.2), set("$form:month", "")) { mut v, mut p =>
+        card(mut v, mut p, "month", 302.0, 305.0, 16.0) { mut v, mut p =>
+            v.col("c", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0 }) { mut v =>
+                v.row("top", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+                    icon_button(s, mut v, mut p, "l", "chevron-left", IconLook {}, set("$form:month", before))
+                    v.space()
+                    say(s, mut v, mut p, "t", s.clock().month_year(y, m), 13.0, SEMIBOLD, l.ink)
+                    v.space()
+                    icon_button(s, mut v, mut p, "r", "chevron-right", IconLook {}, set("$form:month", after))
+                }
+                v.row("names", ui.Box { h: .Fixed(24.0) }) { mut v =>
+                    for i in 0..7u64 {
+                        v.row_ix(i, centred(40.0, 24.0)) { mut v => say(s, mut v, mut p, "t", s.clock().weekday(i.to_i64(), true), 11.0, REGULAR, l.hint) }
+                    }
+                }
+                for r in 0..6i64 {
+                    v.row_at("week", r.to_u64(), ui.Box { h: .Fixed(35.0) }) { mut v =>
+                        for i in 0..7i64 {
+                            let d = date_of((start + r * 7 + i) * 86400000, 0)
+                            let text = "${d.y}-${pad2(d.m)}-${pad2(d.d)}"
+                            let on = text == day
+                            let st = v.style(ui.Style { radius: 16.0, bg: .Some(if on { l.blue } else { CLEAR }),
+                                hover_bg: if on { .None } else { .Some(l.hover) }, transition: .Curve(M_QUICK) })
+                            v.row_ix(i.to_u64(), ui.Box { style: st, ..centred(40.0, 35.0) }) { mut v =>
+                                v.on_click(act("day", form, text))
+                                say(s, mut v, mut p, "t", "${d.d}", 13.0, REGULAR, if on { WHITE } else if d.m != m { l.dim } else { l.ink })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "suggested times" {
+    // Friday, 25 December 2026, 14:00 UTC.
+    let c = Clock { now: 1798207200000 }
+    assert suggested(c, "in 2 hours") == 1798207200000 + 7200000
+    assert suggested(c, "Tomorrow") == 1798207200000 + 19 * 3600000
+    assert suggested(c, "8pm today") == 1798207200000 + 6 * 3600000
+    assert suggested(c, "9am today") == 0
+    assert suggested(c, "this weekend") == 1798207200000 + 19 * 3600000
+    assert suggested(c, "monday") == 1798207200000 + 67 * 3600000
+    assert suggested(c, "soon") == 0
+}

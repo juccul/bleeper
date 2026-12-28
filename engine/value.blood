@@ -1,0 +1,379 @@
+namespace engine
+
+@inline
+priv fn min<T: std.Ord>(move a: T, move b: T) -> T { std.num.min(a, b) }
+@inline
+priv fn max<T: std.Ord>(move a: T, move b: T) -> T { std.num.max(a, b) }
+@inline
+priv fn clamp<T: std.Ord + Copy>(x: T, lo: T, hi: T) -> T { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// One JSON value. `kind` is one of the letters below; members keep the order
+/// they were written in.
+pub struct V {
+    kind: u8 = 'z'
+    n: i64 = 0
+    f: f64 = 0.0
+    t: str = ""
+    keys: Vec<str> = []
+    vals: Vec<V> = []
+}
+// z null, b boolean, i integer, f real, s text, a list, o object
+
+pub fn nil() -> V { V {} }
+pub fn obj() -> V { V { kind: 'o' } }
+pub fn arr() -> V { V { kind: 'a' } }
+pub fn txt(s: str) -> V { V { kind: 's', t: s.clone() } }
+pub fn num(n: i64) -> V { V { kind: 'i', n } }
+pub fn real(f: f64) -> V { V { kind: 'f', f } }
+pub fn yes(b: bool) -> V { V { kind: 'b', n: if b { 1 } else { 0 } } }
+pub fn texts(items: [str]) -> V {
+    let out = arr()
+    for s in items { out.vals.push(txt(s)) }
+    out
+}
+pub fn list_of(move items: Vec<V>) -> V { V { kind: 'a', vals: move items } }
+
+pub fn V.at(v: V, key: str) -> Option<u64> {
+    if v.kind != 'o' { return .None }
+    for i in 0..v.keys.len() { if v.keys[i] == key { return .Some(i) } }
+    .None
+}
+pub fn V.look(v: V, key: str) -> Option<view V> {
+    match v.at(key) { .Some(i) => v.vals.get_view(i), .None => .None }
+}
+pub fn V.has(v: V, key: str) -> bool { v.at(key).is_some() }
+pub fn V.get(v: V, key: str) -> V {
+    match v.at(key) { .Some(i) => v.vals[i].clone(), .None => nil() }
+}
+pub fn V.str(v: V) -> str { if v.kind == 's' { v.t.clone() } else { "" } }
+pub fn V.int(v: V) -> i64 {
+    match v.kind {
+        'i' => v.n
+        'f' => if v.f > -9.0e18 && v.f < 9.0e18 { v.f.to_i64() } else { 0 }
+        _ => 0
+    }
+}
+pub fn V.float(v: V) -> f64 { match v.kind { 'i' => v.n.to_f64(), 'f' => v.f, _ => 0.0 } }
+pub fn V.bool(v: V) -> bool { v.kind == 'b' && v.n == 1 }
+/// Text, a number or a flag that is not empty.
+pub fn V.some(v: V) -> bool {
+    match v.kind { 'z' => false, 'b' => v.n == 1, 'i' => v.n != 0, 'f' => v.f != 0.0, 's' => !v.t.is_empty(), _ => !v.vals.is_empty() }
+}
+pub fn V.is_empty(v: V) -> bool { match v.kind { 'z' => true, 'a' | 'o' => v.vals.is_empty(), 's' => v.t.is_empty(), _ => false } }
+/// The value itself when it is an object, and an empty object otherwise.
+pub fn V.object(v: V) -> V { if v.kind == 'o' { v.clone() } else { obj() } }
+pub fn V.len(v: V) -> u64 { v.vals.len() }
+
+pub fn V.s(v: V, key: str) -> str { match v.at(key) { .Some(i) => v.vals[i].str(), .None => "" } }
+pub fn V.i(v: V, key: str) -> i64 { match v.at(key) { .Some(i) => v.vals[i].int(), .None => 0 } }
+pub fn V.ior(v: V, key: str, other: i64) -> i64 {
+    match v.at(key) { .Some(i) => if v.vals[i].kind == 'i' || v.vals[i].kind == 'f' { v.vals[i].int() } else { other }, .None => other }
+}
+pub fn V.r(v: V, key: str) -> f64 { match v.at(key) { .Some(i) => v.vals[i].float(), .None => 0.0 } }
+pub fn V.b(v: V, key: str) -> bool { match v.at(key) { .Some(i) => v.vals[i].bool(), .None => false } }
+pub fn V.bor(v: V, key: str, other: bool) -> bool {
+    match v.at(key) { .Some(i) => if v.vals[i].kind == 'b' { v.vals[i].n == 1 } else { other }, .None => other }
+}
+/// Whether a member holds an object or a list.
+pub fn V.is(v: V, key: str, kind: u8) -> bool { match v.at(key) { .Some(i) => v.vals[i].kind == kind, .None => false } }
+/// A member of a member, and text or a flag inside it.
+pub fn V.get2(v: V, a: str, b: str) -> V { match v.at(a) { .Some(i) => v.vals[i].get(b), .None => nil() } }
+pub fn V.s2(v: V, a: str, b: str) -> str { match v.at(a) { .Some(i) => v.vals[i].s(b), .None => "" } }
+pub fn V.b2(v: V, a: str, b: str) -> bool { match v.at(a) { .Some(i) => v.vals[i].b(b), .None => false } }
+pub fn V.s3(v: V, a: str, b: str, c: str) -> str { match v.at(a) { .Some(i) => v.vals[i].s2(b, c), .None => "" } }
+pub fn V.strs(v: V, key: str) -> Vec<str> { match v.at(key) { .Some(i) => v.vals[i].texts(), .None => [] } }
+pub fn V.texts(v: V) -> Vec<str> { if v.kind == 'a' { [e.str() for e in v.vals] } else { [] } }
+pub fn V.list(v: V, key: str) -> Vec<V> { match v.at(key) { .Some(i) => v.vals[i].items(), .None => [] } }
+pub fn V.items(v: V) -> Vec<V> { if v.kind == 'a' { v.vals.clone() } else { [] } }
+pub fn V.holds(v: V, text: str) -> bool {
+    if v.kind != 'a' { return false }
+    for e in v.vals { if e.kind == 's' && e.t == text { return true } }
+    false
+}
+pub fn V.lists(v: V, key: str, text: str) -> bool { match v.at(key) { .Some(i) => v.vals[i].holds(text), .None => false } }
+
+pub fn V.set(mut v: V, key: str, move x: V) {
+    if v.kind != 'o' { v = obj() }
+    match v.at(key) {
+        .Some(i) => { v.vals[i] = move x }
+        .None => { v.keys.push(key.clone()); v.vals.push(move x) }
+    }
+}
+pub fn V.sets(mut v: V, key: str, x: str) { v.set(key, txt(x)) }
+pub fn V.seti(mut v: V, key: str, x: i64) { v.set(key, num(x)) }
+pub fn V.setb(mut v: V, key: str, x: bool) { v.set(key, yes(x)) }
+pub fn V.drop(mut v: V, key: str) -> V {
+    match v.at(key) {
+        .Some(i) => { let _ = v.keys.remove(i) ?? ""; v.vals.remove(i) ?? nil() }
+        .None => nil()
+    }
+}
+pub fn V.add(mut v: V, move x: V) { if v.kind != 'a' { v = arr() }; v.vals.push(move x) }
+/// Builders.
+pub fn V.ks(move v: V, key: str, x: str) -> V { v.sets(key, x); v }
+pub fn V.ki(move v: V, key: str, x: i64) -> V { v.seti(key, x); v }
+pub fn V.kb(move v: V, key: str, x: bool) -> V { v.setb(key, x); v }
+pub fn V.kv(move v: V, key: str, move x: V) -> V { v.set(key, move x); v }
+pub fn V.kr(move v: V, key: str, x: f64) -> V { v.set(key, real(x)); v }
+
+/// Equal as JSON: members may come in any order.
+pub fn V.same(a: V, b: V) -> bool {
+    if a.kind != b.kind {
+        return (a.kind == 'i' && b.kind == 'f' || a.kind == 'f' && b.kind == 'i') && a.float() == b.float()
+    }
+    match a.kind {
+        'b' | 'i' => a.n == b.n
+        'f' => a.f == b.f
+        's' => a.t == b.t
+        'a' => {
+            if a.vals.len() != b.vals.len() { return false }
+            for i in 0..a.vals.len() { if !a.vals[i].same(b.vals[i]) { return false } }
+            true
+        }
+        'o' => {
+            if a.vals.len() != b.vals.len() { return false }
+            for i in 0..a.vals.len() {
+                if i < b.keys.len() && b.keys[i] == a.keys[i] {
+                    if !a.vals[i].same(b.vals[i]) { return false }
+                } else {
+                    let .Some(j) = b.at(a.keys[i]) else { return false }
+                    if !a.vals[i].same(b.vals[j]) { return false }
+                }
+            }
+            true
+        }
+        _ => true
+    }
+}
+pub fn V.same_at(a: V, b: V, key: str) -> bool {
+    match a.at(key) {
+        .Some(i) => match b.at(key) { .Some(j) => a.vals[i].same(b.vals[j]), .None => a.vals[i].kind == 'z' }
+        .None => match b.at(key) { .Some(j) => b.vals[j].kind == 'z', .None => true }
+    }
+}
+
+priv fn hex_char(d: u8) -> u8 { if d < 10 { '0' + d } else { 'a' + d - 10 } }
+priv fn push_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        if i > from { out.push_str(s[from..i]) }
+        from = i + 1
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => { out.push_str("\\u00"); out.push_byte(hex_char(c / 16)); out.push_byte(hex_char(c % 16)) }
+        }
+    }
+    if from == 0 { out.push_str(s) } else if from < n { out.push_str(s[from..n]) }
+    out.push_byte('"')
+}
+priv fn write_value(v: V, mut out: std.bytes.Bytes) {
+    match v.kind {
+        'b' => out.push_str(if v.n == 1 { "true" } else { "false" })
+        'i' => out.push_i64(v.n)
+        'f' => if v.f == std.f64.floor(v.f) && v.f < 9.0e15 && v.f > -9.0e15 { out.push_i64(v.f.to_i64()) } else { out.push_str("${v.f}") }
+        's' => push_text(mut out, v.t)
+        'a' => {
+            out.push_byte('[')
+            for i in 0..v.vals.len() { if i > 0 { out.push_byte(',') }; write_value(v.vals[i], mut out) }
+            out.push_byte(']')
+        }
+        'o' => {
+            out.push_byte('{')
+            for i in 0..v.vals.len() {
+                if i > 0 { out.push_byte(',') }
+                push_text(mut out, v.keys[i])
+                out.push_byte(':')
+                write_value(v.vals[i], mut out)
+            }
+            out.push_byte('}')
+        }
+        _ => out.push_str("null")
+    }
+}
+pub fn V.raw(v: V) -> str {
+    let out = std.bytes.Bytes.new()
+    write_value(v, mut out)
+    out.to_str() ?? ""
+}
+/// The same with the members of every object in the order of their names.
+pub fn V.sorted(v: V) -> V {
+    if v.kind == 'a' { return list_of([x.sorted() for x in v.vals]) }
+    if v.kind != 'o' { return v.clone() }
+    let names = v.keys.clone()
+    names.sort()
+    let out = obj()
+    for k in names { if v.look(k) is .Some(x) { out.set(k, x.sorted()) } }
+    out
+}
+/// The same with ready text in place of one member's value.
+pub fn V.raw_with(v: V, key: str, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..v.vals.len() {
+        if i > 0 { out.push_byte(',') }
+        push_text(mut out, v.keys[i])
+        out.push_byte(':')
+        if v.keys[i] == key { out.push_str(text) } else { write_value(v.vals[i], mut out) }
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+pub fn quoted(s: str) -> str { let b = std.bytes.Bytes.new(); push_text(mut b, s); b.to_str() ?? "\"\"" }
+
+priv struct Scan { at: u64 = 0, bad: bool = false }
+priv fn skip(s: [u8], mut p: Scan) {
+    while p.at < s.len() && (s[p.at] == ' ' || s[p.at] == '\n' || s[p.at] == '\r' || s[p.at] == '\t') { p.at += 1 }
+}
+priv fn hex4(s: [u8], mut p: Scan) -> u32 {
+    let n: u32 = 0
+    for _k in 0..4 {
+        if p.at >= s.len() { p.bad = true; return 0 }
+        let c = s[p.at]
+        p.at += 1
+        let d = nibble(c)
+        if d > 15 { p.bad = true }
+        n = n * 16 + (d & 15).to_u32()
+    }
+    n
+}
+pub fn push_rune(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 { out.push_byte((0xc0 + c / 64).to_u8()); out.push_byte((0x80 + c % 64).to_u8()) }
+    else if c < 0x10000 {
+        out.push_byte((0xe0 + c / 4096).to_u8()); out.push_byte((0x80 + c / 64 % 64).to_u8()); out.push_byte((0x80 + c % 64).to_u8())
+    } else {
+        out.push_byte((0xf0 + c / 262144).to_u8()); out.push_byte((0x80 + c / 4096 % 64).to_u8())
+        out.push_byte((0x80 + c / 64 % 64).to_u8()); out.push_byte((0x80 + c % 64).to_u8())
+    }
+}
+priv fn scan_text(s: [u8], mut p: Scan) -> str {
+    // The opening quote has been read.
+    let from = p.at
+    while p.at < s.len() && s[p.at] != '"' && s[p.at] != '\\' { p.at += 1 }
+    if p.at < s.len() && s[p.at] == '"' {
+        let got = try std.text.from_utf8_slice(s[from..p.at])
+        p.at += 1
+        return if move got is .Ok(t) { move t } else { "" }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(s[from..p.at])
+    loop {
+        if p.at >= s.len() { p.bad = true; return "" }
+        let c = s[p.at]
+        p.at += 1
+        if c == '"' { return out.to_str() ?? "" }
+        if c != '\\' {
+            let start = p.at - 1
+            while p.at < s.len() && s[p.at] != '"' && s[p.at] != '\\' { p.at += 1 }
+            out.push_bytes(s[start..p.at])
+            continue
+        }
+        if p.at >= s.len() { p.bad = true; return "" }
+        let e = s[p.at]
+        p.at += 1
+        match e {
+            'n' => out.push_byte('\n')
+            't' => out.push_byte('\t')
+            'r' => out.push_byte('\r')
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'u' => {
+                let a = hex4(s, mut p)
+                if a >= 0xd800 && a < 0xdc00 && p.at + 1 < s.len() && s[p.at] == '\\' && s[p.at + 1] == 'u' {
+                    p.at += 2
+                    let b = hex4(s, mut p)
+                    if b >= 0xdc00 && b < 0xe000 { push_rune(mut out, 0x10000 + (a - 0xd800) * 1024 + (b - 0xdc00)) } else { push_rune(mut out, 0xfffd) }
+                } else if a >= 0xd800 && a < 0xe000 { push_rune(mut out, 0xfffd) } else { push_rune(mut out, a) }
+            }
+            _ => out.push_byte(e)
+        }
+    }
+}
+priv fn scan_value(s: [u8], mut p: Scan, depth: u64) -> V {
+    skip(s, mut p)
+    if p.at >= s.len() || depth > 200 { p.bad = true; return nil() }
+    let c = s[p.at]
+    if c == '"' { p.at += 1; return V { kind: 's', t: scan_text(s, mut p) } }
+    if c == '{' {
+        p.at += 1
+        let out = obj()
+        skip(s, mut p)
+        if p.at < s.len() && s[p.at] == '}' { p.at += 1; return out }
+        loop {
+            skip(s, mut p)
+            if p.at >= s.len() || s[p.at] != '"' { p.bad = true; return out }
+            p.at += 1
+            let key = scan_text(s, mut p)
+            skip(s, mut p)
+            if p.at >= s.len() || s[p.at] != ':' { p.bad = true; return out }
+            p.at += 1
+            let x = scan_value(s, mut p, depth + 1)
+            if p.bad { return out }
+            out.keys.push(move key)
+            out.vals.push(move x)
+            skip(s, mut p)
+            if p.at >= s.len() { p.bad = true; return out }
+            let d = s[p.at]
+            p.at += 1
+            if d == '}' { return out }
+            if d != ',' { p.bad = true; return out }
+        }
+    }
+    if c == '[' {
+        p.at += 1
+        let out = arr()
+        skip(s, mut p)
+        if p.at < s.len() && s[p.at] == ']' { p.at += 1; return out }
+        loop {
+            let x = scan_value(s, mut p, depth + 1)
+            if p.bad { return out }
+            out.vals.push(move x)
+            skip(s, mut p)
+            if p.at >= s.len() { p.bad = true; return out }
+            let d = s[p.at]
+            p.at += 1
+            if d == ']' { return out }
+            if d != ',' { p.bad = true; return out }
+        }
+    }
+    let from = p.at
+    while p.at < s.len() && s[p.at] != ',' && s[p.at] != '}' && s[p.at] != ']' && s[p.at] > 32 { p.at += 1 }
+    let word = std.text.from_utf8_slice(s[from..p.at]) ?? ""
+    if word == "null" { return nil() }
+    if word == "true" { return yes(true) }
+    if word == "false" { return yes(false) }
+    if !(word.contains(".") || word.contains("e") || word.contains("E")) {
+        let n: Option<i64> = try std.num.parse_i64(word)
+        if n is .Some(x) { return num(x) }
+    }
+    let f = try std.num.parse_f64(word)
+    if f is .Ok(x) { real(x) } else { p.bad = true; nil() }
+}
+/// A value from its text; anything malformed reads as nothing.
+pub fn parse_bytes(s: [u8]) -> V {
+    let p = Scan {}
+    let v = scan_value(s, mut p, 0)
+    if p.bad { return nil() }
+    skip(s, mut p)
+    if p.at != s.len() { nil() } else { v }
+}
+pub fn parse(s: str) -> V { parse_bytes(std.bytes.of_str(s)) }
+
+test "values survive a round trip" {
+    let t = "{\"a\":\"x\\ny\\u00e9\\ud83d\\ude00\",\"n\":-4,\"big\":1766690000000123456,\"r\":1.5,\"l\":[1,\"b\",[]],\"t\":true,\"o\":{\"k\":null}}"
+    let v = parse(t)
+    assert v.s("a") == "x\nyé😀" && v.i("n") == -4 && v.i("big") == 1766690000000123456
+    assert v.same(parse(v.raw()))
+    assert parse("{\"a\":1,\"b\":2}").same(parse("{\"b\":2,\"a\":1}"))
+    assert parse("{\"a\":1").kind == 'z' && parse("[1,]").kind == 'z'
+    v.sets("a", "z")
+    assert v.drop("n").int() == -4 && v.s("a") == "z" && !v.has("n")
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+# Tests run from a temporary folder, so they need the library's full path.
+here=$(dirname "$(readlink -f "$0")")
+exec "$here/cc" -Wl,-rpath,"$here/../.build/wgpu/lib" "$@"

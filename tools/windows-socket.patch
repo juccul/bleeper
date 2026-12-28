@@ -1,0 +1,86 @@
+--- a/win/shell_win.c
++++ b/win/shell_win.c
+@@ -3914,22 +3914,74 @@
+     return n;
+ }
+ 
+-// 44. blood_ui_watch_fd (unsupported on Windows; returns 0 cleanly)
++// 44. blood_ui_watch_fd: `fd` is a Winsock handle.
++// Asking for a socket's events again also reports what is waiting already, so
++// each arming is one shot that cannot miss anything.
++__declspec(dllimport) int __stdcall WSAEventSelect(UINT_PTR socket, HANDLE event, long events);
++typedef struct { uint64_t host; int32_t fd; uint32_t kind, gen; HANDLE event, wait; } WinFdWatch;
++static WinFdWatch g_fd_watches[8];
++static SRWLOCK g_fd_mu = SRWLOCK_INIT;
++
++static void CALLBACK fd_ready(void *ctx, BOOLEAN timed_out) {
++    (void)timed_out;
++    WinFdWatch *w = ctx;
++    for (int i = 0; i < 100; i++) {
++        BORROW_SHELL(s, w->host);
++        if (!s) return;
++        if (push_event_shell(s, (HostEvent){ .kind = w->kind, .a = w->fd, .t_ns = mono_ns() })) { signal_wake(s); return; }
++        Sleep(10); // its queue is full
++    }
++}
++static bool fd_arm(WinFdWatch *w) {
++    if (w->wait) (void)UnregisterWaitEx(w->wait, INVALID_HANDLE_VALUE);
++    w->wait = NULL;
++    (void)ResetEvent(w->event);
++    if (WSAEventSelect((UINT_PTR)w->fd, w->event, 1 | 8 | 32)) return false; // read, accept, close
++    return RegisterWaitForSingleObject(&w->wait, w->event, fd_ready, w, INFINITE, WT_EXECUTEONLYONCE);
++}
++static void fd_drop(WinFdWatch *w) {
++    if (w->wait) (void)UnregisterWaitEx(w->wait, INVALID_HANDLE_VALUE);
++    (void)WSAEventSelect((UINT_PTR)w->fd, NULL, 0);
++    (void)CloseHandle(w->event);
++    *w = (WinFdWatch){ .gen = w->gen };
++}
++static WinFdWatch *fd_watch_locked(uint64_t watch) {
++    uint64_t i = (watch & 0xFFFFu) - 1u;
++    return i < 8u && g_fd_watches[i].event && g_fd_watches[i].gen == (uint32_t)(watch >> 16) ? &g_fd_watches[i] : NULL;
++}
+ uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+-    (void)host; (void)fd; (void)event_kind;
+-    return 0uLL;
++    BORROW_SHELL(s, host);
++    if (!s || fd <= 0) return 0uLL;
++    uint64_t handle = 0;
++    AcquireSRWLockExclusive(&g_fd_mu);
++    for (uint32_t i = 0; i < 8u; i++) {
++        WinFdWatch *w = &g_fd_watches[i];
++        if (w->event) continue;
++        *w = (WinFdWatch){ .host = host, .fd = fd, .kind = event_kind, .gen = w->gen + 1u, .event = CreateEventW(NULL, TRUE, FALSE, NULL) };
++        if (w->event && !fd_arm(w)) fd_drop(w);
++        else if (w->event) handle = ((uint64_t)w->gen << 16) | (i + 1u);
++        break;
++    }
++    ReleaseSRWLockExclusive(&g_fd_mu);
++    return handle;
+ }
+ 
+-// 45. blood_ui_rearm_fd (unsupported on Windows; returns 0 cleanly)
++// 45. blood_ui_rearm_fd
+ uint64_t blood_ui_rearm_fd(uint64_t watch) {
+-    (void)watch;
+-    return 0uLL;
++    AcquireSRWLockExclusive(&g_fd_mu);
++    WinFdWatch *w = fd_watch_locked(watch);
++    bool ok = w && fd_arm(w);
++    ReleaseSRWLockExclusive(&g_fd_mu);
++    return ok;
+ }
+ 
+-// 46. blood_ui_unwatch_fd (unsupported on Windows; returns 0 cleanly)
++// 46. blood_ui_unwatch_fd
+ uint64_t blood_ui_unwatch_fd(uint64_t watch) {
+-    (void)watch;
+-    return 0uLL;
++    AcquireSRWLockExclusive(&g_fd_mu);
++    WinFdWatch *w = fd_watch_locked(watch);
++    if (w) fd_drop(w);
++    ReleaseSRWLockExclusive(&g_fd_mu);
++    return w != NULL;
+ }
+ 
+ // 47. blood_ui_font_features (unsupported on Windows; returns 0 cleanly)

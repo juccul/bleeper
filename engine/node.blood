@@ -1,0 +1,177 @@
+namespace engine
+
+/// Beeper's client library, hosted by Node in a process of its own. It
+/// answers calls and delivers events in batches, each of which waits until
+/// it has been saved.
+pub struct Host {
+    pipe: Pipe = Pipe {}
+    pending: Map<str, V> = Map.new()
+    next: i64 = 0
+    lines: Vec<Vec<u8>> = []
+    held: V = V {}
+    wait: i64 = 900
+    id: i64 = 0
+}
+pub fn Host.live(n: Host) -> bool { n.pipe.live() }
+
+/// The module that lets the library's process give memory back.
+priv fn lean_module() -> str needs { All } {
+    let here = app_folder()
+    for p in ["$here/../lib/bleeper/lean.node", "$here/.build/lean.node"] { if file_info(p).regular { return real_path(p) } }
+    ""
+}
+pub const VERSION: str = "0.4.0"
+
+pub fn home() -> str needs { std.sys.Host } {
+    if std.os.target() is .Windows { return (std.sys.Env.var("USERPROFILE") ?? "C:/").replace("\\", "/") }
+    std.sys.Env.var("HOME") ?? "/"
+}
+pub fn sdk_library() -> str needs { All } {
+    let inside = "/resources/app/node_modules/@beeper/beeper-client-sdk/node/lib/napi-v8/beeper_client_sdk_napi_binding.node"
+    let here = app_folder()
+    let home = home()
+    for p in [std.sys.Env.var("BLEEPER_CLIENT_SDK") ?? "", "$here/../lib/bleeper/beeper_client_sdk_napi_binding.node", "$here/../extra/beeper_client_sdk_napi_binding.node", "$here/../../sdk/4.3.462/beeper_client_sdk_napi_binding.node",
+            "$here/.build/4.3.462/beeper_client_sdk_napi_binding.node", "$home/.local/lib/bleeper/beeper_client_sdk_napi_binding.node",
+            "$home/.local/share/beeper-glass$inside", "$home/.local/share/beeper$inside", "/opt/Beeper$inside", "/opt/beeper$inside",
+            "/usr/lib/beeper$inside"] {
+        let at = file_info(p)
+        if at.regular && (std.os.target() is .Windows || at.mode & 2 == 0) { return real_path(p) }
+    }
+    ""
+}
+/// Finds a program the way a shell would.
+pub fn program(name: str) -> str needs { std.sys.Host, Sys } {
+    if std.os.target() is .Windows {
+        // Everything comes with Bleeper there, and nothing else is looked for.
+        let p = "${app_folder()}/$name.exe"
+        return if std.sys.Fs.exists(p) ?? false { p } else { "" }
+    }
+    for dir in (std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":") {
+        let p = "$dir/$name"
+        if dir.starts_with("/") && (std.sys.Fs.exists(p) ?? false) { return p }
+    }
+    ""
+}
+/// The environment without some variables.
+pub fn environment(without: [str]) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if !among(without, k) { out.push("$k=$v") } }
+    out
+}
+pub fn sdk_available() -> bool needs { All } { !sdk_library().is_empty() && !program("node").is_empty() }
+
+/// Starts the library with a profile folder. `done` gets the session's state.
+pub fn Eng.sdk_open(mut e: Eng, profile: str, move done: V) needs { All } {
+    let library = sdk_library()
+    let node = program("node")
+    let script = asset("sdk.cjs")
+    if library.is_empty() || node.is_empty() || script.is_empty() || !private_folder(profile) {
+        e.resume(done, nil(), "The Beeper client library and Node.js are required for this session.")
+        return
+    }
+    let settings = environment(["GOGC", "MALLOC_ARENA_MAX", "NODE_OPTIONS", "NODE_PATH", "NODE_DEBUG", "ELECTRON_RUN_AS_NODE"])
+    // Dozens of threads share one arena, and the library collects its garbage a little sooner.
+    for x in ["GOGC=50", "MALLOC_ARENA_MAX=1"] { settings.push(x.clone()) }
+    let id = e.next()
+    e.node = Host { pipe: start([node, "--title=bleeper-sdk", "--expose-gc", "--max-semi-space-size=1", "--v8-pool-size=1", script, library, profile.clone(),
+        VERSION, lean_module()], settings, profile), id }
+    e.call("open", [], done)
+}
+/// Asks the library for something; the job goes on with the answer. Without
+/// a job a failure is reported, and `quiet()` ignores the outcome.
+pub fn Eng.call(mut e: Eng, method: str, args: Vec<V>, move done: V = V {}) needs { All } {
+    if !e.node.live() { e.answer(done, nil(), "This action needs the Beeper client library."); return }
+    e.node.next += 1
+    let id = e.node.next
+    e.node.pending.insert("$id", move done)
+    e.node.pipe.line(obj().ki("id", id).ks("method", method).kv("args", list_of(args.clone())).raw())
+}
+pub fn quiet() -> V { obj().ks("do", "") }
+pub fn Eng.answer(mut e: Eng, done: V, value: V, why: str) needs { All } {
+    if done.kind == 'z' { if !why.is_empty() { e.error(why) }; return }
+    if done.s("do").is_empty() { return }
+    e.resume(done, value, why)
+}
+/// Handles what the library sent: any number of answers and events, but one
+/// batch at a time so that the interface is never kept waiting.
+pub fn Eng.sdk_work(mut e: Eng) needs { All } {
+    if e.node.pipe.fd < 0 { return }
+    e.node.pipe.fill()
+    let host = e.node.id
+    for l in e.node.pipe.lines() { e.node.lines.push(l.clone()) }
+    let taken: u64 = 0
+    let batch = false
+    let todo = std.mem.replace(mut e.node.lines, [])
+    while taken < todo.len() && !batch && !e.node.held.some() {
+        let msg = parse_bytes(todo[taken].view_of())
+        taken += 1
+        let id = msg.i("id")
+        if id > 0 {
+            let done = e.node.pending.remove("$id") ?? quiet()
+            e.answer(done, msg.get("value"), msg.s("error"))
+        } else if msg.i("seq") > 0 {
+            batch = true
+            if e.store_batch(msg.s("type"), msg.get("value")) { e.node.pipe.line(obj().kv("ack", msg.get("seq")).raw()) }
+            else { e.node.held = msg.clone(); e.node.wait = 900; e.after(900, job("sdk.retry"), "sdk.retry", true); e.storage_changed(true) }
+        } else if msg.has("type") { e.sdk_event(msg.s("type"), msg.get("value")) }
+        if e.node.id != host || !e.node.live() && e.node.pipe.fd < 0 { return }
+    }
+    let rest: Vec<Vec<u8>> = [todo[k].clone() for k in taken..todo.len()]
+    for l in e.node.lines { rest.push(l.clone()) }
+    e.node.lines = move rest
+    // A paused batch cannot be acknowledged after EOF. Waiting on the dead
+    // descriptor would spin forever while the unacknowledged lines piled up.
+    if e.node.pipe.ended && (e.node.lines.is_empty() || e.node.held.some()) { e.sdk_failed() }
+}
+/// Work remains that needs no further input.
+pub fn Eng.sdk_busy(e: Eng) -> bool { !e.node.lines.is_empty() && !e.node.held.some() }
+pub fn Eng.sdk_paused(e: Eng) -> bool { e.node.held.some() }
+pub fn Eng.sdk_retry(mut e: Eng) needs { All } {
+    if !e.node.held.some() || !e.node.live() { return }
+    e.cancel("sdk.retry")
+    let msg = e.node.held.clone()
+    if !e.store_batch(msg.s("type"), msg.get("value")) {
+        e.node.wait = clamp(e.node.wait * 2, 1000, 30000)
+        let ms = e.node.wait
+        e.after(ms, job("sdk.retry"), "sdk.retry", true)
+        return
+    }
+    e.node.held = nil()
+    e.node.pipe.line(obj().kv("ack", msg.get("seq")).raw())
+    e.storage_changed(false)
+}
+priv fn Eng.sdk_failed(mut e: Eng) needs { All } {
+    let waiting = std.mem.replace(mut e.node.pending, Map.new())
+    let pid = e.node.pipe.pid
+    e.node.pipe.shut()
+    // Error callbacks can start more media work. Keep it queued until reconnection.
+    e.set_online(false)
+    e.bury(pid)
+    e.cancel("sdk.retry")
+    e.node.held = nil()
+    e.node.lines.clear()
+    for k in waiting.keys() { e.answer(waiting.get_cloned(k) ?? quiet(), nil(), "The connection stopped before this operation could be confirmed.") }
+    e.connection_lost()
+}
+/// Collects a child that is ending on its own.
+pub fn Eng.bury(mut e: Eng, pid: i32) needs { All } { if !reaped(pid) { e.after(400, job("bury").ki("pid", pid.to_i64()), "", true) } }
+/// Lets the library save its state and stops it.
+pub fn Eng.sdk_close(mut e: Eng) needs { All } {
+    e.cancel("sdk.retry")
+    let p = std.mem.replace(mut e.node.pipe, Pipe {})
+    let next = e.next()
+    e.node = Host { id: next }
+    if p.fd < 0 { return }
+    Sys.shutdown(p.fd, 1)
+    let end = now() + 2800
+    // Its output has to be read, or it would wait for room to write.
+    while now() < end && !p.ended { wait_for([(p.fd, false)], 100); p.fill(); p.inbox.clear() }
+    let gone = reaped(p.pid)
+    for signal in [0i32, 15, 9] {
+        if gone { break }
+        if signal > 0 { let _ = Sys.kill(p.pid, signal) }
+        let until = now() + if signal == 0 { 300 } else { 1000 }
+        while !gone && now() < until { wait_for([], 20); gone = reaped(p.pid) }
+    }
+    p.shut()
+}

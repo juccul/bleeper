@@ -1,0 +1,237 @@
+namespace bleeper
+
+@derive(std.Json)
+priv struct LabelSpan {
+    start_minute: i64
+    end_minute: i64
+    days: Vec<str>
+}
+
+@derive(std.Json)
+priv struct LabelHours {
+    timezone_id: str = ""
+    is_paused: bool = false
+    away_inbox_visibility: str = "none"
+    away_mute: bool = true
+    schedules: Vec<LabelSpan> = []
+}
+
+@derive(std.Json)
+priv struct LabelEdit {
+    op: str
+    id: str = ""
+    name: str = ""
+    color: str = ""
+    icon: str = ""
+    visibility: str = "all"
+    muted: bool = false
+    until: i64 = 0
+    rooms: Vec<str> = []
+    manageRooms: bool = false
+    hours: LabelHours = LabelHours {}
+}
+
+priv fn visibility_mode(value: str) -> bool {
+    value == "all" || value == "dm_only" || value == "none"
+}
+
+priv fn valid_hours(hours: LabelHours) -> bool {
+    if hours.schedules.is_empty() { return true }
+    if hours.timezone_id.trim().is_empty() || !visibility_mode(hours.away_inbox_visibility) { return false }
+    let weekdays: Vec<str> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    for span in hours.schedules {
+        // Equal times are an all-day span. A smaller end crosses midnight.
+        if span.days.is_empty() || span.start_minute < 0 || span.start_minute >= 1440 ||
+           span.end_minute < 0 || span.end_minute >= 1440 { return false }
+        for day in span.days { if !weekdays.contains(day) { return false } }
+    }
+    true
+}
+
+priv fn label_command(edit: LabelEdit) -> Option<str> {
+    if edit.op != "create" && edit.id.is_empty() { return .None }
+    match edit.op {
+        "create" | "edit" => {
+            if edit.name.trim().is_empty() || !visibility_mode(edit.visibility) ||
+               !valid_hours(edit.hours) { return .None }
+        }
+        "remove" | "assign" | "snooze" => {}
+        _ => { return .None }
+    }
+    .Some(std.json.encode(edit))
+}
+@derive(std.Json)
+priv struct PinMove {
+    target: str
+    visible: Vec<str>
+}
+
+// Reorder only the pins in the active filter. The transport preserves the
+// positions of all other chats in the account's shared favourites list.
+priv fn move_pin(room: str, edit: PinMove) -> Option<str> {
+    if room.is_empty() || room == edit.target || !edit.visible.contains(room) || !edit.visible.contains(edit.target) { return .None }
+    let ordered: Vec<str> = []
+    let down = false
+    for id in edit.visible {
+        if id == room {
+            if down { return .None }
+            down = true
+            continue
+        }
+        if id.is_empty() || ordered.contains(id) { return .None }
+        if id == edit.target && !down { ordered.push(room.clone()) }
+        ordered.push(id.clone())
+        if id == edit.target && down { ordered.push(room.clone()) }
+    }
+    let original = std.json.encode(edit.visible)
+    let moved = std.json.encode(ordered)
+    .Some("{\"original\":$original,\"ordered\":$moved}")
+}
+@derive(std.Json)
+priv struct MergeEdit {
+    op: str
+    title: str = ""
+    rooms: Vec<str> = []
+    primary: str = ""
+    deriveNames: bool = false
+}
+
+priv fn merge_command(owner: str, edit: MergeEdit) -> Option<str> {
+    if edit.op == "create" {
+        if !owner.is_empty() { return .None }
+    } else {
+        if !owner.starts_with("!") || !owner.contains(":") { return .None }
+        if edit.op == "remove" { return .Some("{\"op\":\"remove\"}") }
+        if edit.op != "edit" { return .None }
+    }
+    let ids: Vec<str> = []
+    for id in edit.rooms {
+        if !id.starts_with("!") || !id.contains(":") || id == owner || ids.contains(id) { return .None }
+        ids.push(id.clone())
+    }
+    if ids.len() < 2 || !ids.contains(edit.primary) { return .None }
+    let title = edit.title.trim()
+    let state: Vec<str> = []
+    if !title.is_empty() {
+        let name = std.json.encode(title)
+        state.push("{\"type\":\"m.room.name\",\"state_key\":\"\",\"content\":{\"name\":$name}}")
+    }
+    // A union is a private index. Only the original chats receive messages.
+    for id in ids {
+        let key = std.json.encode(id)
+        state.push("{\"type\":\"m.space.child\",\"state_key\":$key,\"content\":{\"via\":[\"beeper.com\"]}}")
+    }
+    if edit.deriveNames {
+        state.push("{\"type\":\"com.beeper.derive_dm_sender_names\",\"state_key\":\"\",\"content\":{\"enabled\":true}}")
+    }
+    let events = ""
+    for entry in state {
+        if !events.is_empty() { events.push(",") }
+        events.push(entry)
+    }
+    let request = "{\"preset\":\"private_chat\",\"visibility\":\"private\",\"creation_content\":{\"type\":\"com.beeper.union\",\"com.beeper.union\":true},\"initial_state\":[$events]}"
+    let change = std.json.encode(edit)
+    .Some("{\"edit\":$change,\"room\":$request}")
+}
+@derive(std.Json)
+priv struct ChatAccess {
+    op: str
+    target: str = ""
+    report: bool = false
+    confirmed: bool = false
+}
+
+priv fn access_command(room: str, action: ChatAccess) -> Option<str> {
+    if room.is_empty() || (action.report && action.op != "block") { return .None }
+    let member = action.op == "admin" || action.op == "regular" || action.op == "ban" ||
+        action.op == "unban" || action.op == "kick" || action.op == "withdraw"
+    if member {
+        if action.target.trim().is_empty() { return .None }
+    } else {
+        if !action.target.is_empty() { return .None }
+        let operations: Vec<str> = ["accept","reject","leave","deleteChat","deleteEveryone","block","unblock"]
+        if !operations.contains(action.op) { return .None }
+    }
+    if action.op != "accept" && !action.confirmed { return .None }
+    .Some(std.json.encode(action))
+}
+@derive(std.Json)
+priv struct ChatPhoto {
+    target: str
+    file: str = ""
+    remove: bool = false
+    color: str = ""
+    x: i64 = 5000
+    y: i64 = 5000
+    zoom: i64 = 100
+}
+
+priv fn photo_command(room: str, edit: ChatPhoto) -> Option<str> {
+    if room.is_empty() || (edit.target != "personal" && edit.target != "shared") { return .None }
+    if edit.remove {
+        if !edit.file.is_empty() || !edit.color.is_empty() { return .None }
+    } else if !edit.color.is_empty() {
+        let covers: Vec<str> = ["#F1F3F4","#FFF4B8","#FFD6C9","#D3F2DD","#D0E8FF","#E5D9FF","#FFD9EC"]
+        if edit.target != "shared" || !edit.file.is_empty() || !covers.contains(edit.color) { return .None }
+    } else {
+        if edit.file.is_empty() || edit.zoom < 100 || edit.zoom > 400 ||
+           edit.x < 0 || edit.x > 10000 || edit.y < 0 || edit.y > 10000 { return .None }
+    }
+    .Some(std.json.encode(edit))
+}
+priv fn notebook_command(title: str) -> Option<str> {
+    let name = title.trim()
+    if name.is_empty() || name.len() > 1024 { return .None }
+    let quoted = std.json.encode(name)
+    let create = "{\"preset\":\"private_chat\",\"visibility\":\"private\",\"initial_state\":["
+    create.push("{\"type\":\"m.room.name\",\"state_key\":\"\",\"content\":{\"name\":$quoted}},")
+    create.push("{\"type\":\"com.beeper.rooms.notebook\",\"state_key\":\"\",\"content\":{}},")
+    create.push("{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}]}")
+    .Some(create)
+}
+
+@derive(std.Json)
+priv struct NoteChange {
+    id: str
+    body: str
+    previous: str
+    mentions: Vec<str> = []
+}
+
+priv fn note_change(room: str, edit: NoteChange) -> Option<str> {
+    if room.is_empty() || !edit.id.starts_with("$") || edit.body.trim().is_empty() ||
+       edit.body.len() > 60000 || edit.previous == edit.body { return .None }
+    let previous = std.json.encode(edit.previous)
+    let content = content_for(Compose { body:edit.body.clone(), edit:edit.id.clone(), mentions:edit.mentions.clone() })
+    .Some("{\"previous\":$previous,\"content\":$content}")
+}
+@derive(std.Json)
+priv struct StickerRequest {
+    op: str
+    request: str
+    key: str = ""
+    account: str = ""
+    url: str = ""
+    enabled: bool = false
+    confirmed: bool = false
+}
+
+// A remote lookup is read-only. Neither opening a link nor loading a
+// preview can install a pack or clear room state.
+priv fn sticker_command(raw: str) -> Option<str> {
+    let .Ok(edit) = try std.json.decode<StickerRequest>(raw) else { return .None }
+    if edit.request.is_empty() || edit.request.len() > 100 { return .None }
+    match edit.op {
+        "visibility" => { if edit.key.is_empty() { return .None } }
+        "uninstall" => { if edit.key.is_empty() || !edit.confirmed { return .None } }
+        "list" => { if edit.account.is_empty() { return .None } }
+        "import" | "preview" => {
+            if edit.op == "import" && !edit.confirmed { return .None }
+            if edit.account.is_empty() || edit.url.len() > 4096 || edit.url.contains("\n") || edit.url.contains("\r") { return .None }
+            let .Ok(url) = try std.url.parse(edit.url) else { return .None }
+            if url.scheme != "https" || url.host.is_empty() || !url.userinfo.is_empty() || !url.port.is_none() { return .None }
+        }
+        _ => { return .None }
+    }
+    .Some(std.json.encode(edit))
+}

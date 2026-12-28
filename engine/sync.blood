@@ -1,0 +1,616 @@
+namespace engine
+
+// What arrives from Beeper: chats, messages, receipts and account settings.
+
+priv fn protocol(mut m: V, c: V) {
+    let p = c.get("protocol")
+    let channel = c.get("channel")
+    let network = or(p.s("id"), p.s("displayname"))
+    if !network.is_empty() { m.sets("network", network_id(network)) }
+    let account = or(or(c.s("com.beeper.bridge_name"), c.s("bridge_id")), c.s("bridgebot"))
+    if !account.is_empty() { m.sets("account", account) }
+    if c.has("network") {
+        let parent = c.get("network")
+        let community = parent.s("id")
+        m.sets("community", if community.is_empty() || community == p.s("id") { "" } else { "$account|$community" })
+        m.sets("communityAvatar", or(parent.s("avatar_url"), parent.s("avatar")))
+        m.sets("networkTitle", parent.s("displayname"))
+    }
+    m.setb("request", channel.b("com.beeper.message_request"))
+    m.setb("networkBlocked", channel.b("com.beeper.user_blocked"))
+    let kind = or(or(c.s("com.beeper.room_type.v2"), c.s("com.beeper.room_type")),
+        or(or(channel.s("com.beeper.room_type.v2"), channel.s("com.beeper.room_type")), channel.s("type")))
+    if !kind.is_empty() {
+        let direct = kind == "dm" || kind == "direct" || kind == "note_to_self"
+        m.setb("direct", direct)
+        m.setb("group", !direct)
+        m.setb("note", kind == "note_to_self")
+    }
+    m.set("bridge", c.clone())
+}
+pub fn Eng.parse_state(mut e: Eng, id: str, mut m: V, event: V) needs { All } {
+    let kind = event.s("type")
+    let key = event.s("state_key")
+    let c = event.get("content")
+    match kind {
+        "m.room.name" => m.sets("title", c.s("name"))
+        "m.room.topic" => m.sets("topic", c.s("topic"))
+        "m.room.avatar" => m.sets("avatar", c.s("url"))
+        "m.room.canonical_alias" => m.sets("canonicalAlias", c.s("alias"))
+        "m.room.encryption" => m.setb("encrypted", true)
+        "com.beeper.rooms.notebook" => if key.is_empty() { m.setb("notebookEvent", event.s("sender") == e.h.me) }
+        "m.room.pinned_events" => m.set("pinnedEvents", texts(c.strs("pinned")))
+        "m.room.image_pack" | "m.image_pack" | "im.ponies.room_emotes" => e.store_pack(id, event)
+        "m.room.create" => {
+            let what = c.s("type")
+            m.setb("space", what == "m.space" || what == "com.beeper.label" || what == "com.beeper.union")
+            m.sets("roomType", what)
+            if what == "com.beeper.union" { m.set("createdAt", event.get("origin_server_ts")) }
+            if c.b("com.beeper.label") || what == "com.beeper.label" { m.setb("label", true); m.setb("space", true) }
+            m.sets("creator", or(c.s("creator"), event.s("sender")))
+        }
+        "m.room.power_levels" => m.set("powers", move c)
+        "m.bridge" | "uk.half-shot.bridge" => protocol(mut m, c)
+        "com.beeper.room_features" => { let shared = e.share(c); m.sets("features", shared) }
+        "com.beeper.disappearing_timer" => m.set("expire", move c)
+        "m.room.tombstone" => m.setb("hidden", true)
+        "m.room.member" => {
+            if key.is_empty() { return }
+            let bot = is_bot(key) || c.b("com.beeper.bridge.is_bridge_bot") || c.b("com.beeper.bridge.is_network_bot") || key == m.get("bridge").s("bridgebot")
+            if bot {
+                let hidden = c.clone()
+                if among(["join", "invite"], c.s("membership")) { hidden.sets("membership", "bot") }
+                e.h.set_member(id, key, hidden)
+                return
+            }
+            e.h.set_member(id, key, c)
+            let state = c.s("membership")
+            if key == e.h.me {
+                if state == "invite" { m.setb("invited", true) }
+                if state == "join" { m.setb("invited", false) }
+                return
+            }
+            if (state == "join" || state == "invite") && (m.s("peer").is_empty() || m.s("peer") == key) {
+                m.sets("peer", key)
+                m.sets("peerName", or(c.s("displayname"), localpart(key)))
+                m.sets("peerAvatar", c.s("avatar_url"))
+                let contact = obj()
+                for v in c.strs("com.beeper.bridge.identifiers") {
+                    for (prefix, name) in [("tel:", "phone"), ("mailto:", "email"), ("username:", "username")] {
+                        if v.starts_with(prefix) { contact.sets(name, skip_start(v, prefix.len())) }
+                    }
+                }
+                m.set("contact", move contact)
+            }
+        }
+        "com.beeper.derive_dm_sender_names" => m.setb("deriveNames", c.b("enabled"))
+        "m.space.child" => {
+            let list: Vec<str> = [x.clone() for x in m.strs("children") if x != key]
+            let had = m.strs("children")
+            if !c.list("via").is_empty() { if among(had, key) { list = move had } else { list.push(key.clone()) } }
+            m.set("children", texts(list))
+        }
+        "com.beeper.muted" => m.setb("labelMuted", c.b("muted"))
+        _ => if kind.starts_with("com.beeper.label.") {
+            if m.b("space") { m.setb("label", true) }
+            match after_last(kind, ".") {
+                "icon" => m.sets("icon", or(c.s("emoji"), c.s("icon")))
+                "color" => m.seti("colorIndex", c.ior("color_index", -1))
+                "inbox_visibility" => m.sets("labelVisibility", c.s("visibility"))
+                "active_hours" => m.set("hours", move c)
+                "snoozed" => m.seti("labelUntil", c.i("snoozed_until_ms"))
+                _ => {}
+            }
+        }
+    }
+}
+/// A number that some clients write as text.
+priv fn loose(v: V) -> i64 { if v.kind == 's' { to_int(v.t) } else { v.int() } }
+pub fn parse_room_account(mut m: V, kind: str, data: V) {
+    match kind {
+        "m.tag" => {
+            let tags = data.get("tags")
+            m.setb("pinned", tags.has("m.favourite"))
+            m.setb("low", tags.has("m.lowpriority"))
+            let stamp = tags.get("m.favourite").i("ts")
+            if stamp != 0 { m.seti("pinStamp", stamp) }
+            if !m.b("pinned") { let _ = m.drop("pinStamp") }
+            m.set("tags", move tags)
+        }
+        "com.beeper.thread_follows" => m.set("threadFollows", data.clone())
+        "m.marked_unread" | "com.famedly.marked_unread" => m.setb("marked", data.b("unread"))
+        "m.fully_read" => m.sets("marker", data.s("event_id"))
+        "com.beeper.inbox.done" => {
+            m.seti("archivedAt", data.i("updated_ts"))
+            m.seti("archiveOrder", loose(data.get("at_order")))
+            m.sets("archivedEvent", data.s("event_id"))
+            m.setb("archived", !data.is_empty())
+        }
+        "com.beeper.chats.reminder" => {
+            if m.i("reminder") != data.i("remind_at_ms") { m.setb("reminded", false) }
+            m.seti("reminder", data.i("remind_at_ms"))
+            m.setb("dismissOnIncoming", data.bor("dismiss_on_incoming_message", true))
+        }
+        "com.beeper.chats.snoozed" => m.seti("snooze", data.i("snoozed_until_ms"))
+        "com.beeper.chats.auto_archive" => {
+            m.seti("automatic", data.i("archive_at_ms"))
+            let rule = data.s2("trigger", "kind")
+            m.sets("automaticRule", if rule == "after_read" || rule == "after_reply" { rule } else { "" })
+        }
+        "com.beeper.muted" => m.setb("muted", data.b("muted"))
+        "com.beeper.draft" => {
+            if data.has("encrypted") { return }
+            let at = if data.has("timestamp") { data.i("timestamp") } else { data.i("ts") }
+            if at != 0 && at < m.i("draftAt") { return }
+            let text = or(data.s("text"), or(data.s2("draft", "text"), data.s("body")))
+            for part in data.list("contents") {
+                if part.s("msgtype") == "m.text" && part.s("format") != "com.beeper.prosemirror" { text = part.s("body"); break }
+            }
+            if m.s("draft") != text { m.sets("draft", text); m.seti("draftAt", if text.is_empty() && m.s("draftSummary").is_empty() { 0 } else { at }) }
+            m.sets("draftRevision", data.s(REVISION))
+        }
+        "de.gematik.msc4431.room.name.private" => m.sets("alias", data.s("name"))
+        "de.gematik.msc4431.room.avatar.private" => {
+            m.sets("customAvatar", media_url(data))
+            if data.is("file", 'o') { m.set("customAvatarFile", data.get("file")) } else { let _ = m.drop("customAvatarFile") }
+        }
+        "com.bleeper.preferences" => for k in ["notes", "wallpaper", "accent", "fontSize", "autoDelete", "customSound", "hidden", "incognito", "translation"] {
+            if data.has(k) { m.set(k, data.get(k)) }
+        }
+        "com.bleeper.bookmarks" => m.set("bookmarks", texts(data.strs("events")))
+        _ => {}
+    }
+}
+priv fn silent(rule: V) -> bool { let acts = rule.get("actions"); rule.bor("enabled", true) && (acts.is_empty() || acts.holds("dont_notify")) }
+/// Chats are muted by a list of their own or by a notification rule. `old`
+/// holds those that one of the two used to mute.
+priv fn Eng.apply_mutes(mut e: Eng, old: Vec<str>) needs { All } {
+    let on = e.s.globals.strs("muted")
+    for x in e.s.globals.strs("mutedRooms") { insert_text(mut on, x) }
+    let all = old.clone()
+    for x in on { insert_text(mut all, x) }
+    for id in all { if e.known(id) { e.mark(id, "muted", yes(among(on, id))) } }
+}
+/// Whether an account only connects a network, like "@whatsappbot:beeper.local".
+pub fn is_bot(user: str) -> bool {
+    let host = after(user, ":")
+    if user.starts_with("@_bridgebot:") || user.starts_with("@_bridgebot_") { return host.contains("beeper.local") || host.ends_with(".localhost") }
+    if !user.starts_with("@") || host != "beeper.local" { return false }
+    let name = skip_start(before(user, ":"), 1)
+    if !name.ends_with("bot") || name.len() < 4 || name.len() > 35 { return false }
+    for i in 0..name.len() { let c = name.byte(i); if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false } }
+    true
+}
+/// Counts the people of a chat and names it after them when it has no name.
+/// `again` also repairs what was worked out while bots still counted.
+priv fn Eng.count_people(mut e: Eng, id: str, mut m: V, again: bool) needs { All } {
+    if e.h.db.row("SELECT count(*) FROM members WHERE room=? AND role IN ('join','invite')", [txt(id)]) is .Some(r) { m.seti("members", r[0].int()) }
+    let named = !m.s("title").is_empty()
+    if !m.has("group") || again && !named && !m.has("direct") { m.setb("group", !m.b("direct") && (m.i("members") > 2 || named)) }
+    if named { return }
+    let me = e.me()
+    let others: Vec<V> = [x.clone() for x in e.h.members(id, 5) if x.s("id") != me]
+    if m.b("group") {
+        m.sets("fallback", names_of([x.s("name") for x in others], m.i("members") - 1))
+        return
+    }
+    m.drop("fallback")
+    if (m.s("peerName").is_empty() || is_bot(m.s("peer"))) && !others.is_empty() {
+        m.sets("peer", others[0].s("id"))
+        m.sets("peerName", others[0].s("name"))
+        m.sets("peerAvatar", others[0].s("avatar"))
+    }
+}
+/// "Ann, Ben & Cleo", or "Ann, Ben, Cleo & 4 others".
+priv fn names_of(all: Vec<str>, count: i64) -> str {
+    if all.len() == 1 && count <= 1 { return all[0].clone() }
+    let few: Vec<str> = [before(simplified(all[i]), " ") for i in 0..min(all.len(), 3)]
+    if few.is_empty() { return "" }
+    let more = count - few.len().to_i64()
+    if more > 0 { return "${std.text.join(few, ", ")} & ${if more == 1 { "1 other" } else { "$more others" }}" }
+    let last = few.pop() ?? ""
+    if few.is_empty() { last } else { "${std.text.join(few, ", ")} & $last" }
+}
+/// Chats saved by earlier versions counted the networks' bots as members.
+pub fn Eng.drop_bots(mut e: Eng) needs { All } {
+    if e.h.value("bots").bool() { return }
+    let bots: Vec<str> = []
+    for r in e.h.db.rows("SELECT DISTINCT person FROM members WHERE person LIKE '%bot:beeper.local' OR person LIKE '@_bridgebot%'") {
+        if is_bot(r[0].str()) { bots.push(r[0].str()) }
+    }
+    if !e.h.db.begin() { return }
+    for b in bots { let _ = e.h.db.run("UPDATE members SET role='bot' WHERE person=? AND role IN ('join','invite')", [txt(b)]) }
+    e.h.people = Map.new()
+    for id in e.s.rooms.keys() {
+        let m = e.meta(id)
+        if m.b("space") || !m.has("members") { continue }
+        e.count_people(id, mut m, true)
+        e.set_room(id, m)
+    }
+    e.h.put("bots", yes(true))
+    let _ = e.h.commit()
+}
+pub fn Eng.parse_account(mut e: Eng, kind: str, data: V) needs { All } {
+    match kind {
+        "m.direct" => {
+            let pairs = obj()
+            for person in data.keys { for room in data.strs(person) { pairs.sets(room, person) } }
+            e.s.globals.set("direct", pairs.clone())
+            for room in pairs.keys {
+                if e.known(room) { let m = e.meta(room); m.setb("direct", true); m.sets("peer", pairs.s(room)); m.setb("group", false); e.set_room(room, m) }
+            }
+        }
+        "com.beeper.favourites_order" => {
+            let order = if data.has("Inbox") { data.strs("Inbox") } else { data.strs("order") }
+            e.s.globals.set("pinOrder", texts(order))
+            if !e.s.saving_pins { e.index_pins(order) }
+        }
+        "com.beeper.muted" => {
+            let old = e.s.globals.strs("mutedRooms")
+            e.s.globals.set("mutedRooms", texts(data.strs("room_ids")))
+            e.apply_mutes(old)
+        }
+        "com.beeper.chat_list_rules" => {
+            e.s.globals.set("listRules", if data.is("visibility", 'o') { data.get("visibility") } else { obj() })
+            e.read_rules()
+            for id in e.s.rooms.keys() { e.dirty(id) }
+            e.spaces_changed()
+        }
+        "m.push_rules" => {
+            let rules = data.get("global")
+            let muted: Vec<str> = []
+            for r in rules.list("room") { if silent(r) { insert_text(mut muted, r.s("rule_id")) } }
+            for r in rules.list("override") {
+                if silent(r) { for c in r.list("conditions") { if c.s("key") == "room_id" { insert_text(mut muted, c.s("pattern")) } } }
+            }
+            let old = e.s.globals.strs("muted")
+            e.s.globals.set("muted", texts(muted))
+            e.apply_mutes(old)
+        }
+        "m.image_pack" | "m.image_pack.rooms" | "im.ponies.user_emotes" => { e.s.globals.set(kind, data.clone()); e.packs_updated() }
+        "com.bleeper.labels" => { e.s.labels_dirty = true; e.h.put("labels", data); for id in e.s.rooms.keys() { e.dirty(id) }; e.spaces_changed() }
+        "com.beeper.labs.wa_communities_as_spaces" | "com.beeper.labs.tg_topics_as_spaces" => {
+            e.s.globals.set(kind, data.clone())
+            e.update_spaces()
+            e.profile_changed()
+        }
+        "com.beeper.auto_archive_settings" => e.apply_archive_rule(data)
+        "m.ignored_user_list" => {
+            let old = e.s.globals.get("ignored")
+            let next = if data.is("ignored_users", 'o') { data.get("ignored_users") } else { obj() }
+            e.s.globals.set("ignored", next.clone())
+            for id in e.s.rooms.keys() { let peer = e.ms(id, "peer"); if old.has(peer) != next.has(peer) { let m = e.meta(id); e.set_room(id, m) } }
+        }
+        "localhost.com.beeper.feature_flags" => { e.s.globals.set("features", data.get("features")); e.settle_plan(); e.profile_changed(); e.s.merges_dirty = true; e.repaint() }
+        "com.beeper.whoami.user_info" => {
+            let info = if data.has("userInfo") { data.get("userInfo") } else { data.clone() }
+            for k in ["email", "username", "subscription", "plan", "displayName", "avatarURL"] { if info.has(k) { e.s.person.set(k, info.get(k)) } }
+            if info.is("features", 'o') {
+                let flags = info.get("features")
+                for k in ["*", "appType:desktop"] {
+                    let x = flags.get2(k, "max-merge-chats")
+                    if x.kind == 'i' || x.kind == 'f' || x.kind == 's' { e.s.person.set("maxMergeChats", move x) }
+                }
+                e.s.globals.set("userFeatures", move flags)
+                e.s.merges_dirty = true
+                e.repaint()
+            }
+            let p = e.s.person.clone()
+            e.h.put("profile", p)
+            e.settle_plan()
+            e.profile_changed()
+        }
+        "com.beeper.bridge_account_summary" | "com.beeper.bridge_state" => { e.s.globals.set(kind, data.clone()); if e.s.connected { e.refresh_accounts() } }
+        _ => return
+    }
+    e.save_globals()
+}
+pub fn Eng.set_typing(mut e: Eng, id: str, names: Vec<str>) needs { All } {
+    let old = e.s.typing.get_cloned(id) ?? []
+    if names == old { return }
+    e.s.typing.insert(id.clone(), names.clone())
+    if !names.is_empty() && old.is_empty() && e.on("typingAlerts") && e.on("notifications") && !e.mb(id, "muted") && e.s.selected != id {
+        let title = e.room(id).s("title")
+        e.notify(id, title, e.t("${std.text.join(names, ", ")} is typing…"))
+    }
+    e.dirty(id)
+    if !names.is_empty() { e.after(32000, job("sync.typed").ks("id", id).kv("names", texts(names))) }
+}
+priv fn trusted(sender: str) -> bool { sender.ends_with(":beeper.local") || sender.ends_with(".localhost") }
+
+/// Saves one message or change and marks what it affects. True if anything
+/// was new.
+pub fn Eng.ingest(mut e: Eng, id: str, event: V, live: bool = false) -> bool needs { All } {
+    let m = Msg.parse(id, event)
+    if m.id.is_empty() { return false }
+    let kind = m.kind()
+    let mine = m.sender == e.h.me
+    if m.ty == "com.beeper.view_limited" && !m.redacted {
+        let left_ = m.content.ior("remaining_count", -1)
+        if left_ >= 0 && !m.sender.is_empty() && (trusted(m.sender) || mine || m.sender == e.mv(id, "bridge").s("bridgebot")) {
+            e.limit_update(id, target(m.content), left_)
+        }
+        return false
+    }
+    if kind.is_empty() { return false }
+    if kind == "status" { return e.receive_report(m) }
+    if kind == "sticker" { e.packs_updated() }
+    if mine && !m.redacted && m.content.has("com.beeper.message_send_retry") && e.h.retry_echo(m) {
+        let key = m.content.s2("com.beeper.message_send_retry", "original_event_id")
+        if e.s.deferred.contains(id) { e.resolve_reads(id, m.id) }
+        e.dirty(id, true)
+        e.later(job("sync.changed").ks("id", id).ks("event", key))
+        return false
+    }
+    let aside = among(["edit", "redaction", "vote", "endpoll", "membership"], kind)
+    let incoming = live && !mine && !m.redacted && !aside
+    if kind == "redaction" {
+        let victim = m.content.s("redacts")
+        let old = if victim.is_empty() { Msg.parse(id, obj()) } else { e.h.find(id, victim) }
+        if !old.id.is_empty() && (m.sender == old.sender || trusted(m.sender))
+                && (m.txn.starts_with("com.beeper.disappearing_timer.")
+                    || m.content.s("reason") == "Message expired" && e.h.db.any("SELECT 1 FROM countdowns WHERE room=? AND id=?", [txt(id), txt(victim)])) {
+            if e.h.db.run("UPDATE countdowns SET due=? WHERE room=? AND id=?", [num(now()), txt(id), txt(victim)]) > 0 { e.arm_expiry(); return true }
+        }
+    }
+    if !e.h.ingest(m) { return false }
+    if e.s.limited.some() && (kind == "redaction" || m.redacted) {
+        e.later(job("extras.limit").ks("room", id).ks("event", if kind == "redaction" { m.content.s("redacts") } else { m.id.clone() }))
+    }
+    if e.s.deferred.contains(id) { e.resolve_reads(id, m.id) }
+    if kind == "edit" { let of = target(m.content); if e.s.resolving.contains(of) { e.later(job("media.replaced").ks("room", id).ks("id", of)) } }
+    if !m.redacted {
+        let edited = m.content.get("m.new_content")
+        if kind == "edit" && edited.has(EXPIRY) {
+            let first = e.h.find(id, target(m.content))
+            if first.sender == m.sender { e.track_expiry(first, edited.get(EXPIRY), m.order) }
+        } else if m.content.has(EXPIRY) { e.track_expiry(m, m.content.get(EXPIRY), m.order) }
+    }
+    if mine && !m.redacted && e.h.waiting_report(id, m.id) {
+        let report = e.h.delivery(id, m.id)
+        e.h.set_status(id, m.id, report.s("state"))
+        if report.has("timer") { e.track_expiry(m, report.get("timer"), report.i("order")) }
+    }
+    if mine && m.txn.starts_with("~blast-v2-") && m.id.starts_with("$") { e.blast_result(m.room, m.txn, m.id, true) }
+    let root = if relation(m.content) == "m.thread" { target(m.content) } else { "" }
+    let threaded = match e.s.threads_by.get_view(id) { .Some(t) => kind == "redaction" || kind == "edit" || t.contains(m.id), .None => false }
+    if !root.is_empty() || threaded { e.s.thread_updates.insert(id.clone(), true) }
+    if !root.is_empty() && live && (mine || mentions_user(m.content, e.h.me)) && e.mv(id, "threadFollows").lists("unfollowed", root) {
+        e.later(job("sync.refollow").ks("id", id).ks("root", root))
+    }
+    let recalled = match e.s.reminders_by.get_view(id) { .Some(t) => t.contains(m.id) || kind == "edit" || kind == "redaction", .None => false }
+    if recalled { e.s.refresh_reminders = true }
+    let changed = if kind == "redaction" {
+        m.content.s("redacts")
+    } else if among(["reaction", "edit", "vote", "endpoll"], kind) {
+        target(m.content)
+    } else {
+        m.id.clone()
+    }
+    e.later(job("sync.changed").ks("id", id).ks("event", changed))
+    if incoming && m.time > now() - 120000 {
+        e.later(job("sync.soon").ks("id", id).ks("event", m.id).ki("time", m.time).kv("content", m.content.clone()).ks("sender", m.sender).ks("type", m.ty))
+    }
+    e.dirty(id, true)
+    true
+}
+priv fn managed(id: str) -> bool {
+    among(["!transcriptions:beeper.local", "!bookmarks:beeper.local", "!reminders:beeper.local", "!removed-messages:beeper.local", "!blasts:beeper.local"], id)
+}
+priv fn Eng.sync_managed(mut e: Eng, id: str, list: Vec<V>) needs { All } {
+    if list.is_empty() { return }
+    let me = e.me()
+    match id {
+        "!blasts:beeper.local" => e.apply_blasts(list)
+        "!reminders:beeper.local" => for x in list { e.apply_reminder(x) }
+        "!removed-messages:beeper.local" => for x in list {
+            if x.s("sender") != me || x.s("type") != "com.beeper.removed_message" || x.get("unsigned").has("redacted_because") { continue }
+            let link = x.get("content").get("com.beeper.relates_to")
+            if link.s("rel_type") == "com.beeper.removed_message" { e.apply_removal(link.s("room_id"), link.s("event_id")) }
+        }
+        "!transcriptions:beeper.local" => for x in list { let _ = e.sync_transcript(x) }
+        _ => {
+            let refs = e.h.value("bookmarkIDs")
+            let parents = e.h.value("bookmarkRooms")
+            if refs.kind != 'o' { refs = obj() }
+            if parents.kind != 'o' { parents = obj() }
+            for x in list {
+                if x.s("sender") != me { continue }
+                let link = x.get("content").get("com.beeper.relates_to")
+                let removed = x.s("type") == "m.room.redaction"
+                let event = link.s("event_id")
+                let room = link.s("room_id")
+                if removed {
+                    let victim = or(x.s("redacts"), x.s2("content", "redacts"))
+                    if victim.is_empty() { continue }
+                    for k in refs.keys { if refs.s(k) == victim { event = k.clone(); break } }
+                    room = parents.s(event)
+                } else if x.s("type") != "com.beeper.bookmark" { continue }
+                if event.is_empty() || room.is_empty() { continue }
+                let marks_ = e.mv(room, "bookmarks").texts()
+                if removed { refs.drop(event); parents.drop(event); marks_ = [b.clone() for b in marks_ if b != event] }
+                else { refs.sets(event, x.s("event_id")); parents.sets(event, room); insert_text(mut marks_, event) }
+                if e.known(room) { e.mark(room, "bookmarks", texts(marks_)) }
+            }
+            e.h.put("bookmarkIDs", refs)
+            e.h.put("bookmarkRooms", parents)
+            e.update_bookmarks()
+        }
+    }
+}
+priv fn Eng.sync_room(mut e: Eng, data: V, initial: bool) needs { All } {
+    let id = data.s("room_id")
+    if id.is_empty() { return }
+    if managed(id) { e.sync_managed(id, data.list("timeline")); return }
+    let kind = data.i("type")
+    if kind == 2 { e.forget(id); return }
+    let m = e.meta(id)
+    if !e.known(id) {
+        if e.s.reminders_by.contains(id) { e.s.refresh_reminders = true }
+        let entries = e.h.value("bookmarkRooms")
+        let ids: Vec<str> = [k.clone() for k in entries.keys if entries.s(k) == id]
+        if !ids.is_empty() { m.set("bookmarks", texts(ids)) }
+    }
+    m.setb("invited", kind == 1)
+    let direct = e.s.globals.get("direct")
+    if direct.has(id) { m.setb("direct", true); m.sets("peer", direct.s(id)); m.setb("group", false) }
+    if e.s.globals.lists("muted", id) || e.s.globals.lists("mutedRooms", id) { m.setb("muted", true) }
+    let people = false
+    let me = e.me()
+    for part in ["state", "timeline"] {
+        for x in data.list(part) {
+            let ty = x.s("type")
+            if ty == "m.room.redaction" { e.redact_pack(id, x) }
+            if x.has("state_key") {
+                e.parse_state(id, mut m, x)
+                if ty == "m.room.member" { people = true; if part == "timeline" && !m.b("space") && !is_bot(x.s("state_key")) { let _ = e.ingest(id, x) } }
+            } else if !m.b("space") {
+                if e.ingest(id, x, !initial) && x.s("sender") != me && !initial && !in_thread_only(x.get("content"))
+                        && (ty == "m.room.message" || ty == "m.room.encrypted") {
+                    m.seti("unread", m.i("unread") + 1)
+                }
+            }
+        }
+    }
+    if people { e.count_people(id, mut m, false) }
+    for x in data.list("account_data") {
+        if x.s("type") == "com.beeper.draft" && e.s.unsent.contains(id) { continue }
+        parse_room_account(mut m, x.s("type"), x.get("content"))
+    }
+    if m.b("incognito") && !e.may("stealth-mode") { m.setb("incognito", false) }
+    if data.has("unread_count") { m.seti("unread", data.i("unread_count")) }
+    if data.is("unread_notifications", 'o') {
+        let n = data.get("unread_notifications")
+        m.seti("unread", n.i("notification_count"))
+        m.seti("mentions", n.i("highlight_count"))
+    }
+    let marker = m.s("marker")
+    let moved = !marker.is_empty() && (initial || marker != e.ms(id, "marker"))
+    if moved {
+        e.record_read(id, me, marker, now())
+        if !data.b("partial") && initial { m.seti("unread", e.h.unread_since(id, marker)) }
+    }
+    e.set_room(id, m)
+    if moved && !data.b("partial") { e.settle_read(id) }
+    for x in data.list("ephemeral") {
+        let c = x.get("content")
+        if x.s("type") == "m.typing" {
+            let names: Vec<str> = []
+            for who in c.strs("user_ids") { if who != me { names.push(e.h.member(id, who).s("name")) } }
+            e.set_typing(id, names)
+        } else if x.s("type") == "m.receipt" {
+            for event in c.keys {
+                let of = c.get(event)
+                for k in ["m.read", "m.read.private"] {
+                    let users = of.get(k)
+                    if users.kind != 'o' { continue }
+                    for who in users.keys {
+                        if k == "m.read.private" && who != me { continue }
+                        let at = users.get(who)
+                        let root = at.s("thread_id")
+                        e.read_receipt(id, who, event, at.i("ts"), if root == "main" { "" } else { root })
+                    }
+                }
+            }
+        }
+    }
+}
+/// What the library tells about, apart from batches to save.
+pub fn Eng.chat_event(mut e: Eng, kind: str, value: V) needs { All } {
+    if !e.h.is_open() { return }
+    match kind {
+        "Synced" => {
+            if e.s.first_sync { e.update_bookmarks() }
+            if !e.s.connected { e.s.sought.clear(); e.s.seeking_read = false; e.s.seek_reads = true; e.set_online(true); e.push("online") }
+            e.seek_reads()
+        }
+        "OnBackfillState" => { e.s.paginating.clear(); for id in value.texts() { e.s.paginating.insert(id.clone(), true) }; e.active_changed() }
+        "TransferUpdate" => e.chat("progress", [txt(value.s("mxc")), num(value.i("processed_bytes")), num(value.i("expected_bytes"))])
+        "AccountsChanged" => e.refresh_accounts()
+        _ => {}
+    }
+}
+/// Saves a batch as a whole. The library repeats it when that fails.
+pub fn Eng.store_batch(mut e: Eng, kind: str, value: V) -> bool needs { All } {
+    if !e.h.is_open() || !e.h.db.begin() { return false }
+    e.s.batching = true
+    let id = value.s("room_id")
+    match kind {
+        "OnDecryptedEvents" => for x in value.items() {
+            let room = x.s("room_id")
+            if managed(room) { e.sync_managed(room, [x.clone()]) } else { let _ = e.ingest(room, x) }
+        }
+        "Rooms" => for x in value.list("rooms") { e.sync_room(x, value.b("initial")) }
+        "OnBackfill" => {
+            let list = value.list("backfill")
+            if managed(id) { e.sync_managed(id, list) } else { for x in list { let _ = e.ingest(id, x) } }
+            if !value.b("partial") {
+                e.s.paginating.remove(id)
+                if list.is_empty() { e.s.ended.insert(id.clone(), true) }
+                if e.s.filling.contains(id) { e.later(job("ahead.filled").ks("id", id)) }
+            }
+            e.dirty(id, true)
+        }
+        _ => for x in value.items() { e.parse_account(x.s("type"), x.get("content")) }
+    }
+    e.s.batching = false
+    let after_ = std.mem.replace(mut e.s.after, [])
+    if !e.h.commit() { e.reload(); return false }
+    if e.s.next_expiry != 0 && e.s.next_expiry <= now() { e.expire_messages() }
+    for j in after_ { e.resume(j, nil(), "") }
+    true
+}
+// The batch that couldn't be saved comes again. Forget what was worked out
+// from it, so that an unread count is never raised twice.
+priv fn Eng.reload(mut e: Eng) needs { All } {
+    let old = std.mem.replace(mut e.s.rooms, Map.new())
+    e.load_rooms()
+    e.s.globals = e.h.object("globals")
+    if !e.s.saving_pins { let order = e.s.globals.strs("pinOrder"); e.index_pins(order) }
+    e.restore_unions()
+    e.s.label_rooms.clear()
+    e.s.labels_dirty = true
+    e.s.timed.clear()
+    for id in old.keys() { if !e.known(id) { e.forget_row(id) } }
+    for id in e.s.rooms.keys() {
+        let m = e.meta(id)
+        if m.b("label") { e.s.label_rooms.insert(id.clone(), true) }
+        e.track_timers(id, m)
+        if !m.same(old.get_cloned(id) ?? nil()) { e.dirty(id, true) }
+    }
+    e.update_bookmarks()
+    e.update_reminders()
+    e.update_threads()
+    e.update_queue()
+    e.s.deferred.clear()
+    e.restore_receipts()
+    e.arm_expiry()
+}
+pub fn Eng.sync_job(mut e: Eng, j: V, _v: V, _why: str) needs { All } {
+    let id = j.s("id")
+    match after(j.s("do"), ".") {
+        "typed" => if texts(e.s.typing.get_cloned(id) ?? []).same(j.get("names")) { e.set_typing(id, []) }
+        "changed" => e.history_changed(id, j.s("event"))
+        "refollow" => e.change_follows(id, j.s("root"), "reset")
+        "soon" => { let next = j.clone().ks("do", "sync.announce"); e.after(40, move next) }
+        "announce" => {
+            let m = Msg { room: id.clone(), id: j.s("event"), ty: j.s("type"), sender: j.s("sender"), txn: "", time: j.i("time"), order: 0,
+                content: j.get("content"), redacted: false, status: "" }
+            if !e.known(id) || m.content.has(EXPIRY) && !e.h.has(id, m.id) { return }
+            let owner = or(e.parent_chat(id), id)
+            if m.kind() != "reaction" {
+                if e.mi(id, "reminder") != 0 && e.meta(id).bor("dismissOnIncoming", true) { e.room_action("remind", id, obj()) }
+                if m.sender != e.h.me { for x in e.s.scheduled.clone().items() { if x.s("room") == id && x.b("ifQuiet") {
+                    e.schedule_action("cancel", x)
+                    e.notice("${e.room(owner).s("title")} replied, so your scheduled message was cancelled.")
+                } } }
+                if !e.ms(owner, "automaticRule").is_empty() { e.room_action("autoArchive", owner, obj()) }
+            }
+            if m.content.b("com.beeper.nudge") && m.time > now() - 15000 && e.on("nudges") && e.room(id).s("network") == "beeper" {
+                e.chat("nudged", [txt(id), yes(false)])
+            }
+            e.notify_incoming(id, m)
+        }
+        _ => {}
+    }
+}

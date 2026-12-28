@@ -1,0 +1,282 @@
+namespace bleeper
+
+// Signing in, and verifying this device afterwards.
+
+priv fn sign_in(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let l = p.look
+    let view = s.app.view
+    let page = view.page
+    let intro = page == "email" && !s.on("in:started") && view.notice.is_empty()
+    let w = p.w - 16.0
+    let h = p.h - 16.0
+    let busy = view.busy
+    let code = page == "code"
+    let make = page == "register"
+    let title = match page { "email" => "Enter your Email", "code" => "Check your Email", "register" => "Your Profile", _ => "" }
+    let note = match page {
+        "code" => "Enter the six-digit code sent to ${s.var("in:address")}.", "register" => "Choose a username and display name for Beeper.", _ => ""
+    }
+    let out = v.style(ui.Style { bg: .Some(l.sidebar) })
+    let paper = v.style(ui.Style { bg: .Some(l.paper), radius: 8.0, clip_children: true })
+    let stage_key = "$page:${if intro { "0" } else { "1" }}"
+    let stage_st = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, transition: .Curve(M_SMOOTH) })
+    v.stack("sign", ui.Box { h: .Fill, style: out, pad: ui.Insets.all(8.0) }) { mut v =>
+        v.stack("paper", ui.Box { style: paper, ..fixed(w, h) }) { mut v =>
+            v.stack("stage:$stage_key", ui.Box { style: stage_st, ..fixed(w, h) }) { mut v =>
+            let top: f32 = min(74.0, h * 0.12)
+            let foot: f32 = 24.0 + (p.tops.lookup("sign") ?? 120.0)
+            if intro {
+                let side = min(132.0, h - 158.0)
+                if side > 20.0 { drawing(s, mut v, mut p, "logo", "bleeper.svg", (w - side) / 2.0, std.f32.round((h - 90.0 - side) / 2.0) - 14.0, side, side) }
+            } else {
+                // The headline shrinks to stay on one line.
+                let title = tr(s, mut p, title)
+                let size: f32 = 35.0
+                let tight = 1.1 * (title.len().to_f32() - 1.0)
+                while size > 23.0 && span_of(mut v, p, title, size, SEMIBOLD) - tight > w - 20.0 { size -= 1.0 }
+                // Set tighter than the font spaces it, letter by letter.
+                let purple = if l.dark { hex(0xae96ff) } else { hex(0x805bfa) }
+                let left = std.f32.round((w - span_of(mut v, p, title, size, SEMIBOLD) + tight) / 2.0)
+                let big = v.style(ink(size, SEMIBOLD, purple))
+                if !s.tongue.name.is_empty() {
+                    // Set as one piece: letters outside ASCII can't be cut byte by byte.
+                    let wide = span_of(mut v, p, title, size, SEMIBOLD)
+                    place(mut v, "h", std.f32.round((w - wide) / 2.0), top, wide + 2.0, 43.0) { mut v => v.text_box("t", title, .Fixed(wide + 2.0), .Hug, big) }
+                } else { for i in 0..title.len() {
+                    let one = title[i..i + 1].clone()
+                    let x = left + v.measure_text(title[0..i + 1], font(size, SEMIBOLD)) - v.measure_text(one, font(size, SEMIBOLD)) - 1.1 * i.to_f32()
+                    if one != " " { place(mut v, "h$i", x, top, size, 43.0) { mut v => v.text_box("t", one, .Fixed(size), .Hug, big) } }
+                } }
+                let y = top + 43.0
+                if !note.is_empty() {
+                    place(mut v, "note", 19.0, y + 13.0, w - 38.0, 40.0) { mut v =>
+                        let used = para_h(s, mut v, mut p, "t", s.t(note), 13.0, REGULAR, l.sub, w - 38.0, 0, .Center)
+                        y += 13.0 + used + 12.0
+                    }
+                } else { y += 32.0 }
+                let room = h - foot - y - 8.0
+                if room > 60.0 { drawing(s, mut v, mut p, "logo", "bleeper.svg", (w - 88.0) / 2.0, y + std.f32.round((room - min(88.0, room)) / 2.0), 88.0, min(88.0, room)) }
+                icon_button(s, mut v, mut p, "back", "chevron-left", IconLook { hint: "Back", off: busy },
+                    act("signGo", if page == "email" { "home" } else { "email" }))
+            }
+            place(mut v, "more", w - 32.0, 0.0, 32.0, 32.0) { mut v =>
+                menu_button(s, mut v, mut p, "b", "chevron-down", IconLook { icon: 14.0, hint: "Sign-in options" }, "signMenu")
+            }
+            v.col("low", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 18.0, right: 18.0, bottom: 24.0 } }) { mut v =>
+                v.col("form", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                    p.ids.push(("tall:sign", v.scope_id()))
+                    let fw = w - 36.0
+                    if intro {
+                        let spans: Vec<Span> = [Span { text: "${s.t("By continuing, you agree to Beeper’s")} ", face: REGULAR, color: l.ink },
+                            Span { text: if s.tongue.name.is_empty() { "terms\nof use" } else { s.t("terms of use") }, face: REGULAR, color: l.blue,
+                                link: "https://www.beeper.com/terms", under: true }
+                            Span { text: " ${s.t("and have read its")} ", face: REGULAR, color: l.ink }, Span { text: s.t("privacy policy"), face: REGULAR,
+                                color: l.blue, link: "https://www.beeper.com/privacy", under: true }, Span { text: ".", face: REGULAR, color: l.ink }]
+                        let b = p.block(mut v, "terms", spans, 11.0, fw)
+                        paint(s, mut v, mut p, "terms", b, spans, .Center, fw)
+                        v.spacer("t2", .Fill, .Fixed(4.0))
+                    }
+                    if !view.notice.is_empty() { para(s, mut v, mut p, "notice", view.notice, 12.0, REGULAR, l.danger, fw, 0, .Center) }
+                    if !intro && !code {
+                        input(s, mut v, mut p, "in:id", FieldBox { w: fw, h: 38.0, hint: if make { "Username" } else { "Email" }, off: busy })
+                    }
+                    if code || make {
+                        input(s, mut v, mut p, "in:pw",
+                            FieldBox { w: fw, h: 38.0, center: code, hint: if code { "6-digit code" } else { "Display name" }, off: busy })
+                    }
+                    button(s, mut v, mut p, "go", if busy { "Please wait…" } else if intro { "Continue with Email" } else { match page { "email" => "Next",
+                                "code" => "Verify Code", "register" => "Create Account", _ => "" } },
+                        ButtonLook { kind: .Gradient, w: fw, h: 36.0, glyph: if intro { "mail" } else { "" }, off: busy }, act("signSubmit"))
+                    if code {
+                        v.row("extra", ui.Box { justify: .Center }) { mut v =>
+                            button(s, mut v, mut p, "b", "Resend code", ButtonLook { kind: .Subtle, h: 24.0, off: busy }, act("signResend"))
+                        }
+                    }
+                }
+            }
+            }
+        }
+        menus(s, mut v, mut p)
+        toasts(s, mut v, mut p)
+    }
+    // The welcome page has no field, so nothing has the focus to hear Return.
+    if intro { v.key(.Enter, ui.Mods {}, act("signKey", "Return")) }
+    v.on_input() { move e =>
+        match e.kind {
+            .Key { key, repeat: _ } => { let name = key_name(key, e.mods); if name.is_empty() { .Pass } else { .Send(act("signKey", name)) } }
+            _ => .Pass
+        }
+    }
+}
+/// A drawing from the app's own assets, fitted into a box.
+priv fn drawing(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, file: str, x: f32, y: f32, w: f32, h: f32) {
+    let a = px(s, w)
+    let b = px(s, h)
+    if picture(s, mut p, "d|$a|$b|$file", "\"file\":\"asset:$file\",\"w\":$a,\"h\":$b") is .Some(im) {
+        let dw = im.1 / s.scale
+        let dh = im.2 / s.scale
+        place(mut v, key, x + (w - dw) / 2.0, y + (h - dh) / 2.0, dw, dh) { mut v => v.image("p", ui.Size { w: dw, h: dh }, im.0) }
+    }
+}
+priv fn sign_focus(mut s: State) {
+    let page = s.app.view.page.clone()
+    if page == "email" && !s.on("in:started") { return }
+    s.want_focus = if page == "code" { "in:pw" } else { "in:id" }
+}
+priv fn sign_submit(mut s: State) needs { Wire } {
+    if s.app.view.busy { return }
+    let page = s.app.view.page.clone()
+    if page == "email" && !s.on("in:started") && s.app.view.notice.is_empty() { s.set("in:started", "1"); sign_focus(mut s); return }
+    if page == "email" { let t = s.edit("in:id").trim(); s.set("in:address", t) }
+    let id = s.edit("in:id")
+    let word = s.edit("in:pw")
+    session_event(mut s, Event { kind: "submit", a: id, b: word, c: "" })
+    if page == "code" { put(mut s, "in:pw", "") }
+}
+priv fn sign_go(mut s: State, to: str) needs { Wire } {
+    if s.app.view.busy { return }
+    s.set("in:started", if to == "home" { "" } else { "1" })
+    session_push(mut s, "back")
+    let t = s.var("in:address")
+    put(mut s, "in:id", t)
+    sign_focus(mut s)
+}
+priv fn sign_act(mut s: State, op: str, a: str) -> bool needs { Wire } {
+    match op {
+        "signGo" => sign_go(mut s, a)
+        "signSubmit" => sign_submit(mut s)
+        "signResend" => { sign_go(mut s, "email"); let t = s.var("in:address"); session_push(mut s, "submit", t) }
+        "signKey" => {
+            if menu_key(mut s, a) { return true }
+            if a == "Esc" { sign_go(mut s, if s.app.view.page == "email" { "home" } else { "email" }) }
+            else if a == "Return" { sign_submit(mut s) } else if a == "Ctrl+Q" { perform(mut s, "quit", "", "") }
+        }
+        "verifyClose" => { form_clear(mut s, "key"); session_push(mut s, "hideUnlock", a) }
+        "verifyEnter" => { if s.app.view.verification == "choose" { session_push(mut s, "showUnlock") }; s.set("key:entered", "1"); s.want_focus = "key:code" }
+        "verifyBack" => { form_clear(mut s, "key"); session_push(mut s, "showUnlock") }
+        "verifyKey" => {
+            let t = s.edit("key:code")
+            if t.is_empty() || !s.app.view.online { return true }
+            session_push(mut s, "unlock", t)
+            put(mut s, "key:code", "")
+        }
+        "verifyCopy" => { let t = s.link.ask("nativeApp", "recovery").text(); s.jobs.push(.Copy { text: t }); s.set("key:copied", "1") }
+        _ => return false
+    }
+    true
+}
+
+/// Restoring messages, comparing devices and saving a recovery code.
+priv fn verification(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    let view = s.app.view
+    let stage = view.verification
+    if stage.is_empty() || !p.win.is_empty() { return }
+    let l = p.look
+    let unlock = among(stage, "unlock key")
+    let entered = unlock && (stage == "key" || s.on("key:entered"))
+    let fresh = stage == "newKey"
+    let w = min(458.0, p.w - 30.0)
+    let iw = w - 48.0
+    let tall = p.tops.lookup("verify") ?? 330.0
+    let h = min(p.h - 22.0, tall + 48.0)
+    let title = match stage {
+        "qr" => "Scan to Verify"
+        "scanned" => "Did You Scan the Code?"
+        "newKey" => "Save Your Recovery Code"
+        "compare" => "Compare Emoji"
+        "waiting" => "Check Your Other Device"
+        "incoming" => "Verify This Device?"
+        "choose" => "Choose a Device"
+        _ => if entered { "Enter Your Recovery Code" } else { "Restore Your Messages" }
+    }
+    let text = match stage {
+        "newKey" => "Keep this code somewhere safe. You’ll need it to recover encrypted messages if you lose access to your other devices."
+        "qr" => "Scan this QR code from the verification screen on your other Beeper device."
+        "scanned" => "Only confirm if you just scanned this QR code with your own trusted device."
+        "compare" => "Check all seven emoji on both devices. Continue only if they appear in exactly the same order."
+        "waiting" => "Accept the verification request on ${or(view.device, "your other device")}. Keep Bleeper open."
+        "incoming" => "A verification request arrived from ${or(view.device, "another device")}. Only accept if you started it."
+        "choose" => "Choose a signed-in device you have with you."
+        _ => if entered {
+            "Paste the 48-character recovery code you saved when you set up Beeper."
+        } else {
+            "Verify with a trusted Beeper device or use your recovery code to read encrypted chat history."
+        }
+    }
+    popup(mut v, mut p, "verify", hex(0, 0.38), .Tick, w, h, 19.0) { mut v, mut p =>
+        let vst = v.style(ui.Style { fade_enter: true, enter_dy: 6.0, transition: .Curve(M_QUICK) })
+        pane(mut v, p.win.clone(), "s", ui.Box { h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.col("c:$stage:${if entered { "1" } else { "0" }}", ui.Box { w: .Fixed(iw), gap: 16.0, style: vst }) { mut v =>
+                p.ids.push(("tall:verify", v.scope_id()))
+                let ring = v.style(ui.Style { radius: 27.0, bg: .Some(wash(l.blue, 0.1)) })
+                v.row("icon", ui.Box { justify: .Center }) { mut v =>
+                    v.row("i", ui.Box { style: ring, ..centred(54.0, 54.0) }) { mut v =>
+                        glyph(mut v, "g", if fresh || entered { "key-round" } else if stage == "waiting" { "smartphone" } else { "shield-check" }, 28.0, l.blue)
+                    }
+                }
+                para(s, mut v, mut p, "t", title, 22.0, SEMIBOLD, l.ink, iw, 0, .Center)
+                para(s, mut v, mut p, "x", text, 13.0, REGULAR, l.sub, iw, 0, .Center, 1.26)
+                if stage == "qr" {
+                    let file = ask(s, mut p, "nativeApp.verificationQr", "").text()
+                    let side = min(256.0, iw)
+                    let n = px(s, side)
+                    if !file.is_empty() {
+                        if picture(s, mut p, "qr|$n|${hash_of(file)}", "\"file\":${q(file)},\"w\":$n,\"h\":$n") is .Some(im) {
+                            v.row("qr", ui.Box { justify: .Center }) { mut v => v.image("p", ui.Size { w: side, h: side }, im.0) }
+                        }
+                    }
+                }
+                if stage == "compare" {
+                    let size: f32 = 35.0
+                    while size > 22.0 && std.text.char_count(view.emojis).to_f32() * size * 0.75 > iw { size -= 1.0 }
+                    para_own(s, mut v, mut p, "e", view.emojis, size, REGULAR, l.ink, iw, 0, .Center)
+                    if !view.numbers.is_empty() { para_own(s, mut v, mut p, "n", view.numbers, 16.0, MONO, l.sub, iw, 0, .Center) }
+                }
+                if stage == "choose" {
+                    let list = s.prop("devices").texts()
+                    pane(mut v, p.win.clone(), "list", ui.Box { w: .Fixed(iw), h: .Fixed(min(180.0, list.len().to_f32() * 42.0)), gap: 3.0 }) { mut v =>
+                        for d in list { button(s, mut v, mut p, "d:$d", d, ButtonLook { own: true, w: iw, h: 39.0, glyph: "laptop" }, push("verify", d)) }
+                    }
+                }
+                if fresh {
+                    let code = ask(s, mut p, "nativeApp.recovery", "").text()
+                    let box = v.style(ui.Style { radius: 12.0, bg: .Some(l.soft) })
+                    v.col("code", ui.Box { style: box, pad: ui.Insets.xy(12.0, 14.0) }) { mut v =>
+                        para_own(s, mut v, mut p, "t", code, 17.0, MONO, l.ink, iw - 24.0, 0, .Center)
+                    }
+                }
+                if entered { input(s, mut v, mut p, "key:code", FieldBox { w: iw, h: 42.0, secret: true, hint: "Recovery code" }) }
+                if !view.notice.is_empty() { para(s, mut v, mut p, "bad", view.notice, 13.0, REGULAR, l.danger, iw, 0, .Center) }
+                v.col("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                    if fresh {
+                        button(s, mut v, mut p, "copy", if s.on("key:copied") { "Copied" } else { "Copy Recovery Code" },
+                            ButtonLook { own: true, w: iw, h: 36.0, glyph: "copy" }, act("verifyCopy"))
+                    }
+                    if stage != "waiting" && stage != "choose" && (stage != "qr" || view.sas_available) {
+                        let (label, msg) = match stage {
+                            "qr" => ("Compare Emoji Instead", push("selectSAS")), "scanned" => ("Yes, I Scanned It",
+                                push("qrConfirm")), "compare" => ("They Match", push("match")), "incoming" => ("Accept Request", push("verify", view.device))
+                            "newKey" => ("I’ve Saved My Code", push("savedRecovery")), _ => if entered {
+                                ("Restore Messages", act("verifyKey"))
+                            } else {
+                                ("Verify with Another Device", push("verify"))
+                            }
+                        }
+                        button(s, mut v, mut p, "go", label,
+                            ButtonLook { kind: .Primary, w: iw, h: 38.0, off: !view.online || entered && s.edit("key:code").is_empty() }, msg)
+                    }
+                    if unlock && !entered || stage == "choose" {
+                        button(s, mut v, mut p, "key", "Use Recovery Code", ButtonLook { own: true, w: iw, h: 36.0 }, act("verifyEnter"))
+                    }
+                    if !fresh {
+                        let safety = stage == "compare"
+                        button(s, mut v, mut p, "no", if safety { "They Don’t Match" } else if stage == "incoming" { "Decline" } else if among(stage,
+                                "waiting choose qr scanned") { "Cancel" } else if entered { "Back" } else { "Not Now" },
+                            ButtonLook { kind: .Subtle, w: iw, h: 32.0, ink: if safety { l.danger } else { CLEAR } },
+                            if entered { act("verifyBack") } else { act("verifyClose", if safety { "mismatch" } else { "" }) })
+                    }
+                }
+            }
+        }
+    }
+}

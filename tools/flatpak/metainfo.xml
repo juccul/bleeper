@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.juccul.bleeper</id>
+  <name>Bleeper</name>
+  <summary>Chat with your Beeper account</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <developer id="io.github.juccul"><name>juccul</name></developer>
+  <description><p>An independent desktop client for existing Beeper accounts. Bleeper is not affiliated with, endorsed by or sponsored by Beeper or Automattic Inc. Beeper is a trademark of Automattic Inc.</p></description>
+  <launchable type="desktop-id">io.github.juccul.bleeper.desktop</launchable>
+  <url type="homepage">https://github.com/juccul/bleeper</url>
+  <content_rating type="oars-1.1"><content_attribute id="social-chat">intense</content_attribute></content_rating>
+  <releases><release version="@VERSION@" date="@DATE@"/></releases>
+</component>

@@ -1,0 +1,387 @@
+namespace bleeper
+
+// A notebook shown as a board of cards, and the editor for one note. The
+// editor's form is `note`; the text of a note that can't be changed is `ro:note`.
+
+/// Where the board is, for loading more and for marking it read.
+pub struct Board { k: str = "", room: str = "", keep: str = "", gap: f32 = 0.0, off: f32 = 0.0, most: f32 = 0.0, slots: Map<str, u64> = Map.new() }
+
+priv fn can_edit(s: State, k: str, m: J) -> bool {
+    m.s("kind") == "text" && m.b("mine") && !m.b("redacted") && !m.s("id").starts_with("~") && available(s, room_in(s, k), m, "edit")
+}
+priv fn note_draft(s: State, mut p: Pen, m: J) -> J { ask(s, mut p, "noteDraft", "${q(m.s("room"))},${q(m.s("id"))}") }
+/// A task's mark: 0 when the line is not a task, 1 when open, 2 when done.
+priv fn task_of(line: str) -> (u64, str) {
+    let t = line.trim_start()
+    if t.len() < 5 || !(t.byte(0) == '-' || t.byte(0) == '*' || t.byte(0) == '+') || t.byte(1) != ' ' || t.byte(2) != '[' || t.byte(4) != ']' {
+        return (0, line.clone())
+    }
+    let b = t.byte(3)
+    if b != ' ' && b != 'x' && b != 'X' { return (0, line.clone()) }
+    let rest = t[5..t.len()].clone()
+    if rest.starts_with(" ") { rest = rest[1..rest.len()].clone() }
+    (if b == ' ' { 1 } else { 2 }, rest)
+}
+priv fn note_plain(m: J, held: J) -> str {
+    if m.has("spoiler") && m.get("spoiler").raw != "false" && m.get("spoiler").raw != "\"\"" { return "Spoiler" }
+    if among(m.s("kind"), "image video sticker") && !m.s("src").is_empty() { return m.s("caption") }
+    or(or(if held.b("pending") { held.s("body") } else { "" }, m.s("body")), m.s("preview"))
+}
+priv fn note_shown(m: J) -> bool { m.has("id") && !m.b("redacted") && !among(m.s("kind"), "state member membership action") }
+priv fn note_key(m: J) -> str { or(m.s("txn"), m.s("id")) }
+
+priv fn board_view(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, r: J) {
+    let l = p.look
+    let k = t.key
+    let id = "board:$k"
+    let foot = match s.rects.lookup("foot:$k") { .Some(b) => b.h, .None => 60.0 }
+    let w = t.w
+    let h = max(60.0, t.h - head_height(r, false) - foot)
+    let cols = max(1, ((w - 20.0) / 168.0).to_u64())
+    let unit = std.f32.floor((w - 28.0 - 8.0 * (cols - 1).to_f32()) / cols.to_f32())
+    let all: Vec<J> = []
+    let queue = s.prop("chat.queue").items()
+    for i in 0..queue.len() {
+        let e = queue[queue.len() - 1 - i]
+        if e.s("room") != c.room || !e.s("thread").is_empty() { continue }
+        let files = e.list("files")
+        let body = or(or(e.s("body"), e.get("content").s("body")), if files.is_empty() { "Scheduled message" } else { files[0].s("name") })
+        all.push(json("{\"id\":${q(e.s("id"))},\"room\":${q(c.room)},\"time\":${or(e.get("due").raw, "0")},\"scheduled\":true,\"kind\":\"text\",\"body\":${q(body)}}"))
+    }
+    for e in table_ids(s, c.feed) { let m = table_row(s, c.feed, e); if note_shown(m) { all.push(m.to_owned()) } }
+    if p.board.room != c.room || p.board.k != k { p.board = Board { k: k.clone(), room: c.room.clone() } }
+    // Cards keep their column while they stay on the board.
+    let full: Vec<u64> = [0 for _ in 0..cols]
+    for m in all { if p.board.slots.lookup("$cols|${note_key(m)}") is .Some(at) { full[at] += 1 } }
+    let ends: Vec<f32> = [8.0 for _ in 0..cols]
+    let spots: Vec<(f32, f32, f32)> = []
+    for m in all {
+        let key = note_key(m)
+        let at: u64 = 0
+        match p.board.slots.lookup("$cols|$key") {
+            .Some(n) => at = n
+            .None => { for i in 1..cols { if full[i] < full[at] { at = i } }; full[at] += 1; p.board.slots.insert("$cols|$key", at) }
+        }
+        let guess = min(225.0, 65.0 + std.f32.ceil(or(m.s("body"), m.s("preview")).len().to_f32() / 22.0) * 17.0)
+        let tall = p.tops.lookup("note:$cols:$key") ?? guess
+        spots.push((14.0 + at.to_f32() * (unit + 8.0), ends[at], tall))
+        ends[at] += tall + 8.0
+    }
+    let total: f32 = h
+    for e in ends { total = max(total, e + 4.0) }
+    // Notes arriving above must not move the ones being read.
+    let place_ = p.places.lookup(id) ?? Spot {}
+    if place_.off > 8.0 && place_.seen == s.var("off:$id") && place_.ran == number_of(s.var("run:$id")) && !p.board.keep.is_empty() {
+        for i in 0..all.len() {
+            if note_key(all[i]) == p.board.keep { place_.off = max(0.0, spots[i].1 - p.board.gap); p.places.insert(id.clone(), place_.clone()) }
+        }
+    }
+    let wanted = s.var("goto:$k")
+    if !wanted.is_empty() && wanted != place_.shown {
+        for i in 0..all.len() {
+            if all[i].s("id") == wanted { place_.shown = wanted.clone(); place_.off = max(0.0, spots[i].1 - 22.0); p.places.insert(id.clone(), place_.clone()) }
+        }
+    }
+    if all.is_empty() {
+        v.col("none", centred(w, h)) { mut v =>
+            if !feed_flag(s, c, "loading") { say(s, mut v, mut p, "t", "Notes you add show up here", 14.0, REGULAR, l.hint) }
+        }
+        return
+    }
+    let tall: Vec<f32> = [total]
+    vlist(s, mut v, mut p, id, w, h, tall) { mut v, mut p, _ =>
+        let off = (p.places.lookup(id) ?? Spot {}).off
+        v.stack("cards", fixed(w, total)) { mut v => for i in 0..all.len() {
+            let (x, y, high) = spots[i]
+            if y + high < off - 300.0 || y > off + h + 300.0 { continue }
+            let m = all[i]
+            let key = note_key(m)
+            place(mut v, "n:$key", x, y, unit, 4000.0) { mut v => note_card(s, mut v, mut p, k, c, m, unit, "note:$cols:$key") }
+        } }
+    }
+    let now = p.places.lookup(id) ?? Spot {}
+    p.board.off = now.off
+    p.board.most = total - h
+    p.board.keep = ""
+    let best: f32 = 1000000.0
+    for i in 0..all.len() {
+        if spots[i].1 + spots[i].2 >= now.off && spots[i].1 < best { best = spots[i].1; p.board.keep = note_key(all[i]); p.board.gap = best - now.off }
+    }
+}
+priv fn note_card(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, c: Draft, m: J, w: f32, name: str) {
+    let l = p.look
+    let id = m.s("id")
+    let later = m.b("scheduled")
+    let edits = !later && can_edit(s, k, m)
+    let held = if edits { note_draft(s, mut p, m) } else { J {} }
+    let kept = held.has("body") && !held.b("pending")
+    let media = among(m.s("kind"), "image video sticker") && !m.s("src").is_empty()
+    let failed = m.s("status") == "failed"
+    let on = c.selection.contains(id) || c.highlight == id
+    let plain = note_plain(m, held)
+    let hidden = plain == "Spoiler" && m.s("body") != "Spoiler"
+    let lines = std.text.split(plain, "\n")
+    let list = false
+    if edits && !hidden { for i in 0..min(13, lines.len()) { if task_of(lines[i]).0 > 0 { list = true } } }
+    let titled = !hidden && lines.len() > 1 && !lines[0].is_empty() && !lines[0].starts_with(" ") && !lines[0].starts_with("\t")
+    let link = m.get("link")
+    let linked = !hidden && !link.s("url").is_empty() && s.pref().b("embeds")
+    let ink = if failed { l.danger } else { l.ink }
+    let size = text_size(s)
+    let iw = w - 22.0
+    let paper = if on { tint(l.paper, l.blue.with_alpha(0.08)) } else { l.paper }
+    let st = v.style(ui.Style { radius: 12.0, bg: .Some(paper), hover_bg: if on { .None } else { .Some(l.panel) }, border_w: if on { 2.0 } else { 1.0 },
+        border: .Some(if on { l.blue } else if failed { l.danger } else { l.rule }) })
+    v.col("card", ui.Box { w: .Fixed(w), h: .Hug, style: st, gap: 7.0, pad: ui.Insets.xy(11.0, 10.0) }) { mut v =>
+        p.ids.push(("tall:$name", v.scope_id()))
+        v.on_click(act("note", k, m.raw))
+        if media {
+            let size_ = media_size(m, iw)
+            let mw = min(iw, size_.0)
+            v.col("m", ui.Box { h: .Fixed(size_.1) }) { mut v => attachment(s, mut v, mut p, k, m, mw, size_.1, ink, l.sub) }
+        }
+        else if !m.s("src").is_empty() && m.s("kind") != "text" {
+            v.col("m", ui.Box { h: .Fixed(53.0) }) { mut v => attachment(s, mut v, mut p, k, m, iw, 53.0, ink, l.sub) }
+        }
+        if linked {
+            let soft = v.style(ui.Style { radius: 8.0, bg: .Some(l.soft) })
+            v.col("link", ui.Box { h: .Hug, style: soft, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.on_click(act("link", link.s("url")))
+                para_own(s, mut v, mut p, "t", or(link.s("title"), link.s("url")), 13.0, MEDIUM, l.blue, iw - 16.0, 3)
+            }
+        }
+        if list { v.col("tasks", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            for i in 0..min(12, lines.len()) {
+                if lines[i].trim().is_empty() { continue }
+                let (mark, text) = task_of(lines[i])
+                v.row_ix(i, ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+                    if mark > 0 {
+                        let box = v.style(ui.Style { radius: 4.0, border_w: 1.0, border: .Some(if mark == 2 { l.blue } else { l.hint }),
+                            bg: if mark == 2 { .Some(l.blue) } else { .None } })
+                        v.stack("c", ui.Box { style: box, ..centred(15.0, 15.0) }) { mut v =>
+                            v.on_click(act("noteCheck", "$k $i", m.raw))
+                            if mark == 2 { place(mut v, "g", 1.5, 1.5, 12.0, 12.0) { mut v => glyph(mut v, "g", "check", 12.0, WHITE) } }
+                        }
+                    }
+                    let tw = if mark > 0 { iw - 22.0 } else { iw }
+                    let spans: Vec<Span> = [Span { text, face: if i == 0 && mark == 0 && titled { SEMIBOLD } else { REGULAR },
+                        color: if mark == 2 { l.hint } else { ink }, strike: mark == 2 }]
+                    let b = p.block(mut v, "$name:$i", spans, size, tw, 4)
+                    paint(s, mut v, mut p, "t", b, spans, .Start, tw)
+                }
+            }
+            if lines.len() > 12 { say(s, mut v, mut p, "more", "…", 13.0, REGULAR, l.hint) }
+        } } else {
+            if titled { para_own(s, mut v, mut p, "title", lines[0], size + 1.0, SEMIBOLD, ink, iw, 3) }
+            let body = if titled { plain[lines[0].len() + 1..plain.len()].trim() } else { plain.clone() }
+            let html = m.s("html")
+            if !body.is_empty() && !(linked && plain == link.s("url")) {
+                if !hidden && !titled && !held.b("pending") && !html.is_empty() && plain.len() < 2200 {
+                    let tag = "$id|${m.i("editedAt")}||true|${l.dark}|${html.len()}|${plain.len()}"
+                    let rich_tag = ""
+                    if p.rich_parsed.contains(tag) { rich_tag = tag }
+                    else if s.rich.get_view(tag) is .Some(found) { p.rich_parsed.insert(tag.clone(), parse_rich(found.to_owned())); rich_tag = tag }
+                    else if m.has("rich") { p.rich_parsed.insert(tag.clone(), parse_rich(m.get("rich"))); rich_tag = tag }
+                    else { p.wants.push(.Rich { key: tag, text: body.clone(), html, shown: "" }) }
+                    let b = body_of(s, mut v, mut p, name, id, body, rich_tag, size, iw, ink, l.blue, REGULAR, false)
+                    let clip = v.style(ui.Style { clip_children: true })
+                    v.stack("rich", ui.Box { style: clip, ..fixed(iw, min(b.h, 15.0 * size)) }) { mut v => draw_body(s, mut v, mut p, b, iw, 0, 0, ink) }
+                } else { para_own(s, mut v, mut p, "body", body[0..body.floor_char_boundary(min(800, body.len()))].clone(), size, REGULAR,
+                    if hidden { l.hint } else { ink }, iw, 12) }
+            }
+        }
+        v.row("foot", ui.Box { h: .Fixed(15.0), align: .Center }) { mut v =>
+            let when = s.clock().when(m.i("time"))
+            let t = if kept {
+                "Unsaved edits"
+            } else if held.b("pending") {
+                "Saving…"
+            } else if failed {
+                "Not sent"
+            } else if later {
+                "Scheduled · $when"
+            } else {
+                when
+            }
+            say(s, mut v, mut p, "t", t, 10.0, REGULAR, if kept || failed { l.danger } else if later { l.blue } else { l.hint }, iw - 17.0)
+            v.space()
+            if later || m.b("edited") || m.s("status") == "sending" {
+                glyph(mut v, "g", if later || m.s("status") == "sending" { "clock" } else { "pencil" }, 11.0, l.hint)
+            }
+        }
+    }
+    if !later { context(mut v, p.roll, "msgMenu", "$k $id") }
+}
+
+priv fn note_open(mut s: State, k: str, m: J) needs { Wire } {
+    let c = talk_of(s, k)
+    let id = m.s("id")
+    if id.is_empty() { return }
+    if c.choosing { message_op(mut s, k, "toggle", id, ""); return }
+    if m.b("scheduled") { show_dialog(mut s, "queue", "{\"row\":${room_in(s, k).raw}}"); return }
+    if m.s("kind") != "text" || m.b("redacted") {
+        if previewable(m) { perform(mut s, "gallery", "${m.s("room")} $id", k) } else { jump_to(mut s, k, id) }
+        return
+    }
+    form_clear(mut s, "note")
+    let held = s.link.chat("noteDraft", "${q(m.s("room"))},${q(id)}")
+    let now = m.s("body")
+    s.set("noteOpen", "1")
+    s.set("note:k", k)
+    s.set("note:win", or(s.here, "main"))
+    s.set("note:msg", m.raw)
+    s.set("note:latest", now)
+    s.set("note:original", if held.b("pending") { held.s("body") } else if held.has("previous") { held.s("previous") } else { now })
+    let edits = can_edit(s, k, m)
+    if edits { s.set("note:edits", "1") }
+    put(mut s, if edits { "note:text" } else { "ro:note" }, if held.has("body") { held.s("body") } else { now })
+    s.want_focus = if edits { "note:text" } else { "ro:note" }
+}
+priv fn note_msg(s: State) -> J { s.json("note:msg") }
+priv fn note_dirty(s: State) -> bool { s.edit("note:text") != s.var("note:original") }
+priv fn note_store(mut s: State, body: str, before: str) needs { Wire } {
+    let m = note_msg(s)
+    s.link.tell("chat", "storeNoteDraft", "${q(m.s("room"))},${q(m.s("id"))},${q(body)},${q(before)}")
+}
+/// Keeps what is typed, so closing the editor loses nothing.
+priv fn note_keep(mut s: State) needs { Wire } {
+    s.set("note:due", "")
+    if !s.on("note:edits") { return }
+    let m = note_msg(s)
+    if !note_dirty(s) && s.link.chat("noteDraft", "${q(m.s("room"))},${q(m.s("id"))}").b("pending") { return }
+    let body = s.edit("note:text")
+    let before = s.var("note:original")
+    note_store(mut s, body, before)
+}
+priv fn note_close(mut s: State, keep: bool) needs { Wire } {
+    if keep { note_keep(mut s) }
+    let k = s.var("note:k")
+    s.set("noteOpen", "")
+    form_clear(mut s, "note")
+    s.edits.remove("ro:note")
+    s.want_focus = field_of(k)
+}
+priv fn note_fresh(mut s: State) needs { Wire } {
+    let m = note_msg(s)
+    let now = s.link.chat("message", "${q(m.s("room"))},${q(m.s("id"))}")
+    if !now.has("id") || now.b("redacted") { note_close(mut s, false); return }
+    let latest = now.s("body")
+    if s.on("note:edits") && !note_dirty(s) && latest != s.var("note:original") { put(mut s, "note:text", latest); s.set("note:original", latest) }
+    s.set("note:latest", latest)
+}
+priv fn note_send(mut s: State, m: J, body: str, before: str) needs { Wire } {
+    session_push(mut s, "editNote", m.s("room"),
+        "{\"id\":${q(m.s("id"))},\"body\":${q(body)},\"previous\":${q(before)},\"mentions\":${or(m.get("mentions").raw, "[]")}}")
+}
+priv fn note_ready(s: State) -> bool { let t = s.edit("note:text"); !t.trim().is_empty() && t.len() <= 60000 }
+priv fn note_save(mut s: State) needs { Wire } {
+    if !s.on("note:edits") || !note_ready(s) { return }
+    note_fresh(mut s)
+    if !s.on("noteOpen") { return }
+    let text = s.edit("note:text")
+    let latest = s.var("note:latest")
+    let before = s.var("note:original")
+    if latest != before && latest != text { s.set("note:compare", "1"); put(mut s, "ro:noteNow", latest); return }
+    let m = note_msg(s)
+    if text == latest { note_store(mut s, "", "") } else { note_send(mut s, m, text, before) }
+    note_close(mut s, false)
+}
+priv fn note_task(mut s: State) {
+    let e = s.edits.remove("note:text") ?? Edit {}
+    let at = e.caret
+    let start = line_start(e.text, at)
+    if task_of(e.text[start..e.text.len()].clone()).0 == 0 { e.swap(start, start, "- [ ] "); e.caret = at + 6 }
+    else { let end = line_end(e.text, at); e.swap(end, end, "\n- [ ] "); e.caret = end + 7 }
+    e.anchor = e.caret
+    s.edits.insert("note:text", move e)
+    s.set("note:due", "${s.now + 300}")
+    s.want_focus = "note:text"
+}
+priv fn note_check(mut s: State, k: str, m: J, i: u64) needs { Wire } {
+    if !can_edit(s, k, m) { return }
+    let held = s.link.chat("noteDraft", "${q(m.s("room"))},${q(m.s("id"))}")
+    if held.has("body") && !held.b("pending") { note_open(mut s, k, m); return }
+    let before = if held.has("body") { held.s("body") } else { m.s("body") }
+    let rows: Vec<str> = [e.clone() for e in std.text.split(before, "\n")]
+    if i >= rows.len() { return }
+    let mark = task_of(rows[i]).0
+    if mark == 0 { return }
+    let at = (spot(rows[i], "[") ?? 0) + 1
+    rows[i] = "${rows[i][0..at]}${if mark == 1 { "x" } else { " " }}${rows[i][at + 1..rows[i].len()]}"
+    note_send(mut s, m, std.text.join(rows, "\n"), before)
+}
+priv fn note_layer(s: State, mut v: ui.View<Msg>, mut p: Pen) {
+    if !s.on("noteOpen") || s.var("note:win") != or(p.win, "main") { return }
+    let l = p.look
+    let m = note_msg(s)
+    let edits = s.on("note:edits")
+    let compare = s.on("note:compare")
+    let w = min(556.0, p.w - 34.0)
+    let h = max(260.0, min(p.h - 48.0, 530.0))
+    let iw = w - 36.0
+    let text = s.edit("note:text")
+    let latest = s.var("note:latest")
+    let clash = latest != s.var("note:original") && latest != text
+    let extra: f32 = if compare { 142.0 } else { 0.0 }
+    popup(mut v, mut p, "note", hex(0, 0.27), act("noteClose"), w, h, 18.0) { mut v, mut p =>
+        v.col("c", ui.Box { h: .Fill, pad: ui.Insets.all(18.0) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(39.0) }) { mut v =>
+                say(s, mut v, mut p, "t", s.clock().when(m.i("time")), 13.0, REGULAR, l.sub, iw - 45.0)
+                v.space()
+                icon_button(s, mut v, mut p, "x", "x", IconLook { hint: "Close" }, act("noteClose"))
+            }
+            let mh = h - 36.0 - 39.0 - 44.0 - extra
+            memo(s, mut v, mut p, if edits { "note:text" } else { "ro:note" }, iw, mh, mh, "Add a note", 15.0)
+            if compare { v.col("compare", ui.Box { h: .Fixed(extra), gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+                say(s, mut v, mut p, "t", "The saved note changed. Review it before replacing it.", 12.0, REGULAR, l.danger, iw)
+                memo(s, mut v, mut p, "ro:noteNow", iw, 74.0, 74.0, "", 12.0)
+                button(s, mut v, mut p, "k", "Keep My Version", ButtonLook { kind: .Subtle }, act("noteMine"))
+            } }
+            v.row("end", ui.Box { h: .Fill, align: .End, gap: 6.0 }) { mut v =>
+                if edits && note_dirty(s) {
+                    button(s, mut v, mut p, "d", "Discard Edits", ButtonLook { kind: .Subtle, ink: l.danger, pad: 5.0 }, act("noteDrop"))
+                }
+                v.space()
+                button(s, mut v, mut p, "a", if edits { "Add Task" } else { "View in Chat" }, ButtonLook {}, act(if edits { "noteTask" } else { "noteShow" }))
+                if edits {
+                    button(s, mut v, mut p, "s", if clash { "Review" } else if note_dirty(s) { "Save" } else { "Done" },
+                        ButtonLook { kind: .Primary, off: !note_ready(s) }, act("noteSave"))
+                }
+            }
+        }
+    }
+}
+priv fn note_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "note" => { let m = json(b); note_open(mut s, a, if m.has("id") { m } else { message_of(s, a, b).to_owned() }) }
+        "noteCheck" => { let (k, i) = split_two(a); note_check(mut s, k, json(b), number(i, 999).to_u64()) }
+        "noteClose" => note_close(mut s, true)
+        "noteSave" => note_save(mut s)
+        "noteTask" => note_task(mut s)
+        "noteDrop" => { note_store(mut s, "", ""); note_close(mut s, false) }
+        "noteMine" => { s.set("note:original", s.var("note:latest")); s.set("note:compare", ""); note_keep(mut s) }
+        "noteShow" => { let k = s.var("note:k"); let id = note_msg(s).s("id"); note_close(mut s, true); jump_to(mut s, k, id) }
+        _ => return false
+    }
+    true
+}
+/// Loads more notes near either end, and says whether the newest are in view.
+priv fn board_sync(mut s: State, b: Board) needs { Wire } {
+    if b.k.is_empty() { return }
+    let c = talk_of(s, b.k)
+    if c.room != b.room || !is_board(room_in(s, b.k), c, s.prop("chat.canNotebook").yes()) { return }
+    s.set("boardScrolled", if b.off > 8.0 { "1" } else { "" })
+    if feed_flag(s, c, "loading") { return }
+    if b.off > b.most - 90.0 && feed_flag(s, c, "hasMore") {
+        let mark = "${b.room} ${c.feed} ${table_len(s, c.feed)}"
+        if s.var("board:asked") != mark { s.set("board:asked", mark); call(mut s, c, "older") }
+    }
+    else if b.off < 80.0 && feed_flag(s, c, "hasNewer") { call(mut s, c, "newer") }
+}
+
+test "tasks are read from note lines" {
+    let (mark, text) = task_of("  - [x] Pack bags")
+    assert mark == 2 && text == "Pack bags"
+    assert task_of("* [ ] Call").0 == 1
+    assert task_of("- plain").0 == 0
+}

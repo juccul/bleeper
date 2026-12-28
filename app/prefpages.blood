@@ -1,0 +1,711 @@
+namespace bleeper
+
+// Settings pages about the account: profile, networks, devices, storage, apps
+// and the public links page.
+
+priv fn center_text(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, text: str, size: f32, face: u8, color: ui.Color, w: f32) {
+    para(s, mut v, mut p, key, text, size, face, color, w, 0, .Center)
+}
+priv fn gap_of(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer(key, .Fixed(1.0), .Fixed(h)) }
+
+// Profile.
+
+priv fn profile_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let pr = s.prop("chat.profile")
+    let can = s.prop("chat.canBridge").yes()
+    let online = s.prop("chat.online").yes()
+    let photo = s.var("prefs:photo")
+    let name = s.edit("prefs:name").trim()
+    let dirty = !photo.is_empty() || name != profile_name(s)
+    v.row("head", ui.Box { w: .Fixed(w), h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+        say(s, mut v, mut p, "t", "Beeper Profile", 16.0, SEMIBOLD, l.ink)
+        v.space()
+        menu_button(s, mut v, mut p, "m", "chevron-down", IconLook { size: 28.0, icon: 14.0, round: 14.0, fill: l.soft }, "profileMenu")
+    }
+    gap_of(mut v, "g1", 28.0)
+    centered(mut v, "face", w) { mut v => v.stack("f", fixed(52.0, 52.0)) { mut v =>
+        v.on_click(act("prefsPhoto"))
+        let id = v.scope_id()
+        let n = px(s, 52.0)
+        if photo.is_empty() { avatar(s, mut v, mut p, "a", Face { blank: true, size: 52.0, url: pr.s("avatar"), back: l.paper }) }
+        else if picture(s, mut p, "me|$n|$photo", "\"file\":${q(photo)},\"w\":$n,\"h\":$n,\"cover\":true,\"radius\":${n / 2 + 1}") is .Some(im) {
+            v.image("i", ui.Size { w: 52.0, h: 52.0 }, im.0)
+        }
+        if v.hover_within(id) {
+            v.row("cam", ui.Box { style: v.style(ui.Style { radius: 26.0, bg: .Some(hex(0, 0.4)) }), ..centred(52.0, 52.0) }) { mut v =>
+                glyph(mut v, "g", "camera", 20.0, WHITE)
+            }
+        }
+        hint(s, mut v, mut p, "Change profile photo", id, 52.0)
+    } }
+    centered(mut v, "plan", w) { mut v =>
+        button(s, mut v, mut p, "b", if plan_of(s).starts_with("Plus") { "Manage Beeper Plus" } else { "Upgrade to Beeper Plus" },
+            ButtonLook { kind: .Subtle, size: 11.0 }, act("settings", "Beeper Plus"))
+    }
+    gap_of(mut v, "g2", 21.0)
+    let iw = w - 26.0
+    v.col("form", ui.Box { w: .Fixed(w), h: .Hug, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+        for i in 0..3u64 {
+            v.row("c$i", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+                say(s, mut v, mut p, "t", ["Name", "Email", "Username"][i], 11.0, SEMIBOLD, l.hint)
+            }
+            if i == 0 { input(s, mut v, mut p, "prefs:name", FieldBox { w: iw, round: 8.0, fill: l.paper, outline: true }) }
+            else {
+                let text = if i == 2 { username(s) } else { pr.s("email") }
+                let st = v.style(ui.Style { radius: 8.0, bg: .Some(if i == 2 { l.soft } else { l.paper }), border_w: if i == 2 { 0.0 } else { 1.0 },
+                    border: .Some(l.outline) })
+                v.row("r$i", ui.Box { style: st, align: .Center, pad: ui.Insets { left: 12.0, right: 4.0 }, ..fixed(iw, 36.0) }) { mut v =>
+                    say(s, mut v, mut p, "t", if !text.is_empty() { text } else if can { "Unavailable" } else { "Managed by Beeper" }, 14.0, REGULAR,
+                        if text.is_empty() { l.hint } else { l.ink }, iw - 80.0)
+                    v.space()
+                    if i == 1 && can && !text.is_empty() { button(s, mut v, mut p, "e", "Edit", ButtonLook { kind: .Subtle, h: 28.0 }, act("emailOpen")) }
+                }
+            }
+        }
+        if dirty { v.row("save", ui.Box { h: .Hug, gap: 9.0, justify: .End, pad: ui.Insets { top: 12.0 } }) { mut v =>
+            button(s, mut v, mut p, "a", "Cancel", ButtonLook {}, act("profileBack"))
+            button(s, mut v, mut p, "b", "Save", ButtonLook { kind: .Primary, off: !online || name.is_empty() }, act("profileSave"))
+        } }
+        gap_of(mut v, "g3", 14.0)
+        center_text(s, mut v, mut p, "n1", "Changes to your Beeper profile won’t affect other chat networks.", 11.0, REGULAR, l.hint, iw)
+        gap_of(mut v, "g4", 9.0)
+        center_text(s, mut v, mut p, "n2", "People can use your username to contact you on Beeper.", 11.0, REGULAR, l.hint, iw)
+    }
+    gap_of(mut v, "g5", 18.0)
+    if !can { return }
+    let needs = s.on("auth:needs")
+    let bad = s.var("auth:error")
+    let loading = s.on("sec:loading")
+    let busy = s.on("sec:busy")
+    let list = s.json("auth:methods").items()
+    sheet(s, mut v, mut p, "methods", w, "Sign-In Methods", { mut v, mut p, w =>
+        if needs || loading || !bad.is_empty() { v.row("state", ui.Box { h: .Hug, min_h: 46.0, align: .Center }) { mut v =>
+            v.col("t", ui.Box { w: .Fixed(w - 120.0), h: .Hug, pad: ui.Insets.all(6.0) }) { mut v =>
+                para(s, mut v, mut p, "t", if loading { "Loading sign-in methods…" } else if !bad.is_empty() { bad.clone() } else { "Verify your email to manage sign-in methods." }, 13.0, REGULAR, if bad.is_empty() { l.sub } else { l.danger }, w - 132.0)
+            }
+            v.space()
+            if !loading {
+                button(s, mut v, mut p, "b", if needs { "Verify Email" } else { "Try Again" }, ButtonLook { off: !online || busy }, act("methodsGo"))
+            }
+        } }
+        if !needs { for m in list { v.row(m.s("id"), ui.Box { h: .Hug, align: .Center }) { mut v =>
+            item_row(s, mut v, mut p, "r", w - 78.0, RowLook { still: true, glyph: "key-round", label: m.s("name"), detail: m.s("detail") }, .Tick)
+            v.space()
+            button(s, mut v, mut p, "b", "Unlink", ButtonLook { h: 26.0, off: !online || busy }, act("methodUnlink", m.raw))
+        } } }
+        if list.is_empty() && !needs && !loading && bad.is_empty() {
+            item_row(s, mut v, mut p, "mail", w, RowLook { still: true, glyph: "mail", label: "Email", detail: or(pr.s("email"), "Your Beeper email") }, .Tick)
+        }
+    })
+}
+
+// Accounts.
+
+priv fn joined_dots(parts: Vec<str>) -> str { let some: Vec<str> = [e.clone() for e in parts if !e.is_empty()]; std.text.join(some, "  ·  ") }
+priv fn accounts_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let can = s.prop("chat.canBridge").yes()
+    let one = account_of(s, s.var("prefs:account"))
+    let inside = one.has("id")
+    v.row("head", ui.Box { w: .Fixed(w), h: .Fixed(34.0) }) { mut v =>
+        if inside { icon_button(s, mut v, mut p, "back", "chevron-left", IconLook { size: 28.0, h: 26.0, ink: l.blue }, set("prefs:account", "")) }
+        v.row("t", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center }) { mut v =>
+            say(s, mut v, mut p, "t", if inside { or(one.s("service"), "Accounts") } else { "Accounts" }, 13.0, REGULAR, l.hint)
+        }
+        v.space()
+        icon_button(s, mut v, mut p, "add", "plus-square", IconLook { size: 28.0, h: 26.0, ink: l.blue, hint: "Add an Account" }, act("pair", "{}"))
+    }
+    if inside { account_page(s, mut v, mut p, w, one); return }
+    let list = accounts(s)
+    if !list.is_empty() { sheet(s, mut v, mut p, "list", w, "", { mut v, mut p, w => for a in list {
+        let state = a.s("state")
+        let mine = a.s("id") == s.prop("chat.me").text()
+        item_row(s, mut v, mut p, a.s("id"), w,
+            RowLook { label: or(a.s("service"), a.s("network")),
+                detail: "${or(or(a.s("name"), a.s("identifier")), a.s("id"))}${if a.b("local") { "  ·  On-device" } else { "" }}",
+                network: or(a.s("network"), "beeper"), size: 14.0, weight: SEMIBOLD,
+                hint: if state == "CONNECTED" || mine { "" } else if state == "BAD_CREDENTIALS" { "Sign in" } else { state }, arrow: true, h: 54.0,
+                inset: 11.0 }, act("accountShow", a.raw))
+    } }, 5.0, 1.0) }
+    centered(mut v, "add", w) { mut v => button(s, mut v, mut p, "b", "Add an Account", ButtonLook { kind: .Subtle }, act("pair", "{}")) }
+    let most = s.prop("chat.profile").i("maxAccounts")
+    let note = if !can {
+        "On-device networks need a new Beeper SDK session."
+    } else if most > 0 {
+        "${max(0, most - (list.len().to_i64() - 1))} accounts remaining"
+    } else {
+        ""
+    }
+    if !note.is_empty() { center_text(s, mut v, mut p, "note", note, 12.0, REGULAR, l.hint, w) }
+    let merged = s.prop("chat.mergedChats").texts()
+    let limit = s.prop("chat.mergeLimit").number().to_i64()
+    if !merged.is_empty() || limit != 0 { sheet(s, mut v, mut p, "merged", w, "Merged Chats", { mut v, mut p, w =>
+        for id in merged {
+            let r = room_of(s, id)
+            let title = or(r.s("title"), "Merged Chat")
+            item_row(s, mut v, mut p, id, w,
+                RowLook { label: title.clone(), face: title, avatar: r.s("avatar"), arrow: true,
+                    detail: if r.b("activeUnion") { "${r.list("sources").len()} chats" } else { "Inactive · Account limit" } }, act("merge", id))
+        }
+        item_row(s, mut v, mut p, "new", w,
+            RowLook { glyph: "link", label: "New Merged Chat", ink: l.blue,
+                hint: if limit < 0 { "" } else { "${max(0, limit - merged.len().to_i64())} remaining" } }, act("merge"))
+    }) }
+    if !can {
+        gap_of(mut v, "g", 8.0)
+        let sdk = s.prop("chat.sdkInstalled").yes()
+        centered(mut v, "again", w) { mut v =>
+            button(s, mut v, mut p, "b", if sdk { "Log Out to Sign In Again" } else { "Network Setup Help" }, ButtonLook {},
+                if sdk { act("signOut") } else { act("settings", "Help") })
+        }
+    }
+}
+priv fn account_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, a: J) {
+    let l = p.look
+    let id = a.s("id")
+    let net = a.s("network")
+    let can = s.prop("chat.canBridge").yes()
+    let local = a.b("local")
+    let ready = !local || a.has("setup")
+    v.col("d", ui.Box { w: .Fixed(w), h: .Hug, gap: 14.0 }) { mut v =>
+        centered(mut v, "icon", w) { mut v => network(s, mut v, mut p, "n", net, 62.0) }
+        center_text(s, mut v, mut p, "name", a.s("name"), 18.0, SEMIBOLD, l.ink, w)
+        center_text(s, mut v, mut p, "about", joined_dots([a.s("identifier"), if local { "On-device" } else { "Beeper Cloud" }, a.s("state")]), 13.0,
+            REGULAR, l.sub, w)
+        if !a.s("error").is_empty() { center_text(s, mut v, mut p, "bad", a.s("error"), 13.0, REGULAR, l.danger, w) }
+        let quiet = s.pref().strs("mutedAccounts")
+        sheet(s, mut v, mut p, "what", w, "", { mut v, mut p, w =>
+            if can {
+                link_line(s, mut v, mut p, "rename", w, "Rename Account…",
+                    act("dialog", "text", "{\"title\":\"Rename Account\",\"label\":\"Account name\",\"limit\":128,\"optional\":true,\"value\":${q(a.s("name"))},\"button\":\"Save\",\"do\":\"accountName\",\"with\":${q(id)}}"), true)
+            }
+            setting(s, mut v, mut p, "mute", w,
+                Set { label: "Mute account", about: "Only mentions will notify you.", flip: flip_of(quiet.contains(id)), line: true }, act("accountMute", id))
+            if among(net, "whatsapp telegram") {
+                let on = ask(s, mut p, "showsNetworkSpaces", q(net)).yes()
+                setting(s, mut v, mut p, "spaces", w,
+                    Set { label: if net == "telegram" { "Give each Telegram topic group its own space" } else { "Give each WhatsApp community its own space" },
+                        flip: flip_of(on), line: true }, tell("networkSpaces", "${q(net)},${!on}"))
+            }
+            link_line(s, mut v, mut p, "open", w, "Open Chats", act("space", "account:$id"), true)
+            link_line(s, mut v, mut p, "copy", w, "Copy Account ID", act("copy", id))
+        })
+        if can { sheet(s, mut v, mut p, "link", w, "", { mut v, mut p, w =>
+            if ready { link_line(s, mut v, mut p, "a", w, "Reconnect", tell("bridgeAction", "\"reconnect\",{\"account\":${q(id)}}"), true) }
+            link_line(s, mut v, mut p, "b", w, if ready { "Sign In Again…" } else { "Set Up on This Device…" }, act("pair", a.raw), true)
+            if ready { link_line(s, mut v, mut p, "c", w, "Disconnect…", act("accountDrop", a.raw), true, true) }
+            link_line(s, mut v, mut p, "d", w, "Delete Account…", act("accountDrop", a.raw, "all"), false, true)
+        }) }
+        let devices = a.strs("devices")
+        if local && !devices.is_empty() { sheet(s, mut v, mut p, "devices", w, "Connected Devices", { mut v, mut p, w => for d in devices {
+            let name = ""
+            for e in s.prop("chat.sessions").items() { if e.s("id") == d { name = e.s("name") } }
+            let label = or(name, d)
+            setting(s, mut v, mut p, d, w, Set { label: label.clone(),
+                about: if d == s.prop("chat.device").text() { "This device" } else if label == d { "" } else { d.clone() },
+                action: if devices.len() > 1 { "Remove…" } else { "" }, line: true }, act("accountDevice", a.raw, "$d $label"))
+        } }) }
+    }
+}
+
+// Devices.
+
+priv fn device_list(s: State) -> Vec<J> {
+    let list = s.prop("chat.sessions").items()
+    for d in list { if d.b("current") { return list } }
+    let out: Vec<J> = [json("{\"id\":${q(s.prop("chat.device").text())},\"name\":\"Bleeper · Linux\",\"current\":true}")]
+    for d in list { out.push(d.clone()) }
+    out
+}
+priv fn devices_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let online = s.prop("chat.online").yes() && !s.on("sec:busy")
+    v.col("ad", ui.Box { style: v.style(ui.Style { radius: 10.0, bg: .Some(l.soft) }), gap: 10.0, align: .Center, justify: .Center,
+            ..fixed(w, 145.0) }) { mut v =>
+        v.stack("i", fixed(44.0, 44.0)) { mut v => drawing(s, mut v, mut p, "d", "bleeper.svg", 0.0, 0.0, 44.0, 44.0) }
+        say(s, mut v, mut p, "t", "Take Beeper with you", 16.0, SEMIBOLD, l.ink)
+        button(s, mut v, mut p, "b", "Get the app", ButtonLook { kind: .Primary, glyph: "qr-code", h: 24.0, size: 12.0 },
+            web("https://www.beeper.com/download"))
+    }
+    let all = device_list(s)
+    for i in 0..2u64 {
+        let list: Vec<J> = [d.clone() for d in all if d.b("current") == (i == 0)]
+        if list.is_empty() { continue }
+        sheet(s, mut v, mut p, "g$i", w, if i == 0 { "Current Device" } else { "Other Devices" }, { mut v, mut p, w =>
+            let bw = button_w(s, mut v, mut p, "Log Out", 77.0)
+            for d in list {
+                let name = lower(d.s("name"))
+                let phone = spot(name, "android") is .Some(_) || spot(name, "phone") is .Some(_) || spot(name, "ios") is .Some(_)
+                let parts: Vec<str> = [e.clone() for e in [d.s("id"), if d.i("time") > 0 { s.clock().when(d.i("time")) } else { "" },
+                    if d.s("trust") == "unknown" { "" } else { d.s("trust") }] if !e.is_empty()]
+                v.row(d.s("id"), ui.Box { h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.col("r", ui.Box { w: .Fixed(w - bw - 5.0) }) { mut v =>
+                        item_row(s, mut v, mut p, "r", w - bw - 5.0,
+                            RowLook { glyph: if phone { "smartphone" } else { "laptop" }, label: or(d.s("name"), d.s("id")), weight: SEMIBOLD,
+                                detail: std.text.join(parts, " · ") }, .Tick)
+                    }
+                    opens(mut v, p.roll, "deviceMenu", d.raw, true)
+                    v.space()
+                    button(s, mut v, mut p, "o", "Log Out", ButtonLook { h: 25.0, off: !d.b("current") && !online }, act("deviceOut", "[${d.raw}]"))
+                }
+            }
+            if i == 1 && list.len() > 1 {
+                let raws: Vec<str> = [d.raw.clone() for d in list]
+                link_line(s, mut v, mut p, "all", w, "Log Out All Other Devices", act("deviceOut", "[${std.text.join(raws, ",")}]"), false, false, !online)
+            }
+        })
+    }
+    sheet(s, mut v, mut p, "safe", w, "Security", { mut v, mut p, w =>
+        link_line(s, mut v, mut p, "a", w, "Verify Device or Restore Messages", push("showUnlock"), true)
+        if s.prop("chat.canBridge").yes() { link_line(s, mut v, mut p, "b", w, "View Recovery Code", act("recoveryAsk"), true) }
+        link_line(s, mut v, mut p, "c", w, "Refresh Devices", tell("settingsAction", "\"devices\",{}"))
+    })
+}
+
+// Storage.
+
+priv fn storage_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let pr = s.pref()
+    let st = s.json("prefs:stats")
+    let total = st.i("total")
+    let media = st.i("media")
+    let busy = st.i("transfers") > 0
+    let part = if total > 0 { media.to_f32() / total.to_f32() } else { 0.0 }
+    say(s, mut v, mut p, "t", "Storage", 13.0, REGULAR, l.hint)
+    let cw = min(213.0, w * 0.48)
+    v.row("chart", ui.Box { w: .Fixed(w), h: .Fixed(185.0), gap: 12.0, align: .Center }) { mut v =>
+        v.stack("c", fixed(cw, 150.0)) { mut v =>
+            place(mut v, "ring", (cw - 150.0) / 2.0, 0.0, 150.0, 150.0) { mut v => v.canvas_static("r", ui.Size { w: 150.0, h: 150.0 }) { mut c =>
+                let turn: f32 = 6.2831855
+                let mid = ui.canvas.Pt.new(75.0, 75.0)
+                c.arc(mid, 64.0, 0.0, turn, ui.canvas.StrokeStyle { width: 18.0, ink: hex(0xd727bf) })
+                if part > 0.0 { c.arc(mid, 64.0, -turn / 4.0, turn * part - turn / 4.0, ui.canvas.StrokeStyle { width: 18.0, ink: hex(0x219aff) }) }
+            } }
+            v.row("n", amid()) { mut v => say(s, mut v, mut p, "t", if st.has("total") { file_size(total) } else { "…" }, 16.0, MEDIUM, l.ink) }
+        }
+        v.col("legend", ui.Box { w: .Fixed(w - cw - 18.0), h: .Hug, gap: 13.0 }) { mut v =>
+            for e in [("Messages", max(0, total - media), 0xd727bfu32), ("Media", media, 0x219affu32)] {
+                v.row(e.0, ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                    v.rect("c", ui.Box { style: v.style(ui.Style { radius: 2.0, bg: .Some(hex(e.2)) }), ..fixed(11.0, 11.0) })
+                    say(s, mut v, mut p, "a", e.0, 13.0, REGULAR, l.ink)
+                    v.space()
+                    v.row("n", ui.Box { w: .Fixed(74.0), h: .Hug }) { mut v => say(s, mut v, mut p, "b", file_size(e.1), 12.0, SEMIBOLD, l.ink) }
+                }
+            }
+        }
+    }
+    let period = s.var("prefs:period")
+    let kinds: Vec<str> = [k.clone() for k in ["image", "video", "file", "audio"] if s.on("prefs:k.$k")]
+    sheet(s, mut v, mut p, "clear", w, "", { mut v, mut p, w =>
+        centered(mut v, "t", w) { mut v => say(s, mut v, mut p, "t", "Clear downloads older than", 13.0, REGULAR, l.hint) }
+        v.row("days", ui.Box { h: .Fixed(31.0) }) { mut v =>
+            for d in ["0", "30", "90", "120"] {
+                centered(mut v, d, w / 4.0) { mut v =>
+                    button(s, mut v, mut p, "b", "$d days", ButtonLook { h: 25.0, size: 12.0, fill: if d == period { l.soft } else { hex(0x808080, 0.004) } },
+                        set("prefs:period", d))
+                }
+            }
+        }
+        v.row("kinds", ui.Box { h: .Hug, gap: 7.0 }) { mut v => for e in opts("image=Images|video=Videos|file=Other Files|audio=Audio") {
+            let on = s.on("prefs:k.${e.0}")
+            button(s, mut v, mut p, e.0, e.1,
+                ButtonLook { kind: .Subtle, glyph: if on { "square-check" } else { "square" }, ink: if on { l.blue } else { l.hint }, pad: 5.0 },
+                flip_var(s, "prefs:k.${e.0}"))
+        } }
+        centered(mut v, "go", w) { mut v =>
+            button(s, mut v, mut p, "b", "Clear Storage…", ButtonLook { kind: .Subtle, ink: l.danger, off: kinds.is_empty() || busy },
+                act("storageClear", or(period, "0"), qs(kinds)))
+        }
+    }, 13.0, 14.0, 12.0)
+    sheet(s, mut v, mut p, "keep", w, "", { mut v, mut p, w =>
+        setting(s, mut v, mut p, "all", w,
+            Set { label: "Clear all downloaded media", about: "Your messages and saved files will stay on this device.", action: "Clear", danger: true,
+                off: busy, line: true }, act("storageClear", "0", "[]"))
+        sw(s, mut v, mut p, w, "Automatically load images and videos", "autoMedia")
+        menu_line(s, mut v, mut p, w, "Maximum automatic download size", "autoDownloadMB", opts("1=1 MB|5=5 MB|10=10 MB|20=20 MB|50=50 MB|100=100 MB"), "",
+            true, 210.0, !pr.b("autoMedia"))
+        menu_line(s, mut v, mut p, w, "Keep downloaded media", "retention", opts("0=Forever|7=7 days|30=30 days|90=90 days|120=120 days"), "", true)
+        link_line(s, mut v, mut p, "folder", w, "Open media folder", tell("settingsAction", "\"folder\",{\"media\":true}"))
+    })
+    let rooms = st.list("rooms")
+    if !rooms.is_empty() { sheet(s, mut v, mut p, "rooms", w, "Storage by Chat", { mut v, mut p, w => for r in rooms {
+        let name = or(r.s("name"), r.s("id"))
+        item_row(s, mut v, mut p, r.s("id"), w,
+            RowLook { label: name.clone(), face: name, avatar: room_of(s, r.s("id")).s("avatar"), detail: plural(r.i("count"), "message"),
+                hint: file_size(r.i("size")), arrow: true }, act("open", r.s("id")))
+    } }) }
+}
+
+// Integrations.
+
+priv fn apps_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let port = s.prop("integrations.port").number().to_i64()
+    let on = s.prop("integrations.enabled").yes()
+    let runs = s.prop("integrations.running").yes()
+    let bad = s.prop("integrations.error").text()
+    let base = "http://127.0.0.1:$port"
+    let end = "$base/v0/mcp"
+    sheet(s, mut v, mut p, "api", w, "Bleeper Desktop API", { mut v, mut p, w =>
+        setting(s, mut v, mut p, "on", w,
+            Set { label: "Allow connections", about: "Allow third-party apps you approve, like Claude Desktop or Raycast, to integrate with Bleeper.",
+                flip: flip_of(on), line: true }, .Tell { target: "integrations", name: "configure", args: "${!on},$port" })
+        v.row("b", ui.Box { h: .Fixed(45.0), gap: 6.0, align: .Center }) { mut v =>
+            button(s, mut v, mut p, "a", "Learn more", ButtonLook { h: 25.0, round: 6.0 }, web("https://developers.beeper.com/desktop-api/"))
+            if runs { button(s, mut v, mut p, "b", "Copy API URL", ButtonLook { h: 25.0, round: 6.0 }, act("copy", base)) }
+            button(s, mut v, mut p, "c", "API reference", ButtonLook { h: 25.0, round: 6.0 }, web("https://developers.beeper.com/desktop-api-reference/"))
+        }
+        if on && !runs {
+            setting(s, mut v, mut p, "bad", w,
+                Set { label: if bad.is_empty() { "Starting local server…" } else { bad.clone() }, action: if bad.is_empty() { "" } else { "Retry" } },
+                .Tell { target: "integrations", name: "configure", args: "true,$port" })
+        }
+    })
+    if on {
+        let client = or(s.var("prefs:client"), "Claude Code")
+        let config = "{\n  \"mcpServers\": {\n    \"bleeper\": {\n      \"url\": \"$end\"\n    }\n  }\n}"
+        let command = match client {
+            "Claude Code" => "claude mcp add bleeper $end -t http -s user"
+            "Codex" => "codex mcp add bleeper --url $end"
+            "URL" => end.clone()
+            _ => config
+        }
+        sheet(s, mut v, mut p, "mcp", w, "MCP", { mut v, mut p, w =>
+            for i in 0..3u64 {
+                let (name, label, icon, color) = [("Claude Desktop", "Download Extension", "sparkles", hex(0xd88053)),
+                    ("Cursor", "Open in Cursor", "code-xml", l.ink), ("VS Code", "Open in Visual Studio Code", "code-xml", hex(0x129fe5))][i]
+                v.row_ix(i, ui.Box { h: .Fixed(48.0), align: .Center, gap: 7.0 }) { mut v =>
+                    glyph(mut v, "g", icon, 18.0, color)
+                    say(s, mut v, mut p, "t", name, 14.0, SEMIBOLD, l.ink)
+                    v.space()
+                    button(s, mut v, mut p, "b", label, ButtonLook { ink: l.blue, h: 25.0, pad: 9.0, size: 12.0 }, act("appOpen", "$i", end))
+                }
+                v.rect("line$i", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.outline) }) })
+            }
+            let list = opts("Claude Code|Codex|MCP config|URL=Server URL")
+            setting(s, mut v, mut p, "to", w,
+                Set { label: "Install to…", shown: label_in(list, client, client), data: choices(client, "setVar", "prefs:client", list, 242.0) }, .Tick)
+            v.col("run", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
+                v.row("c", ui.Box {}) { mut v =>
+                    button(s, mut v, mut p, "b", "Copy Command", ButtonLook { kind: .Primary, round: 6.0, size: 12.0, h: 24.0, pad: 10.0 },
+                        act("copy", command))
+                }
+                say(s, mut v, mut p, "t", if client == "MCP config" { "Add this to your MCP configuration:" } else if client == "URL" { "Use this local URL:" } else { "Run this command in your terminal:" }, 12.0, REGULAR, l.sub)
+                v.row("code", ui.Box { style: v.style(ui.Style { radius: 7.0, bg: .Some(l.soft) }), h: .Hug,
+                        pad: ui.Insets { left: 11.0, right: 6.0, top: 6.0, bottom: 11.0 } }) { mut v =>
+                    v.col("t", ui.Box { w: .Fixed(w - 53.0), h: .Hug, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                        para_own(s, mut v, mut p, "t", command, 12.0, MONO, l.sub, w - 53.0)
+                    }
+                    v.space()
+                    icon_button(s, mut v, mut p, "copy", "copy", IconLook { size: 23.0, icon: 14.0, hint: "Copy" }, act("copy", command))
+                }
+                gap_of(mut v, "g", 2.0)
+                v.row("d", ui.Box {}) { mut v =>
+                    button(s, mut v, mut p, "b", "See docs for MCP", ButtonLook { h: 26.0, round: 6.0 }, web("https://developers.beeper.com/desktop-api/mcp/"))
+                }
+            }
+        })
+    }
+    let list = s.prop("integrations.connections").items()
+    if on || !list.is_empty() { v.stack("known", ui.Box { w: .Fixed(w), h: .Hug }) { mut v =>
+        sheet(s, mut v, mut p, "c", w, "Approved connections", { mut v, mut p, w =>
+            if list.is_empty() { nothing(s, mut v, mut p, 44.0, "Add a connection to get started") }
+            for e in list {
+                setting(s, mut v, mut p, e.s("id"), w,
+                    Set { label: e.s("name"), about: "${if e.b("write") { "Read and write" } else { "Read only" }} · ${if e.i("lastUsed") > 0 { "Last used ${s.clock().when(e.i("lastUsed"))}" } else { "Never used" }}", action: "Revoke", danger: true, line: true }, act("appRevoke", e.raw))
+            }
+            if runs { button(s, mut v, mut p, "add", "Create access token", ButtonLook { kind: .Subtle, w, h: 36.0, glyph: "plus" }, act("tokenOpen")) }
+        })
+        place(mut v, "plus", w - 34.0, 0.0, 24.0, 24.0) { mut v =>
+            icon_button(s, mut v, mut p, "b", "plus", IconLook { size: 24.0, icon: 19.0, ink: l.blue, hint: "Create an access token", off: !runs },
+                act("tokenOpen"))
+        }
+    } }
+    let manage_ = s.prop("integrations.accountAccess").yes()
+    let typed = number(s.edit("prefs:port"))
+    sheet(s, mut v, mut p, "more", w, "Advanced", { mut v, mut p, w =>
+        setting(s, mut v, mut p, "a", w,
+            Set { label: "Allow account management", about: "Apps with write access can connect and remove chat networks.", flip: flip_of(manage_),
+                line: true }, act("appAccounts", if manage_ { "" } else { "1" }))
+        v.row("port", ui.Box { h: .Fixed(50.0), gap: 8.0, align: .Center }) { mut v =>
+            say(s, mut v, mut p, "t", "Local port", 13.0, REGULAR, l.ink)
+            v.space()
+            input(s, mut v, mut p, "prefs:port", FieldBox { w: 82.0, h: 30.0, size: 13.0, round: 6.0 })
+            button(s, mut v, mut p, "b", "Apply", ButtonLook { h: 30.0, round: 6.0, off: typed < 1024 || typed > 65535 || typed == port }, act("appPort"))
+        }
+    })
+}
+
+// Beeper Links: one public page listing the accounts people can reach you on.
+
+pub struct Way { key: str, name: str, network: str, on: bool, phone: bool = false, stale: bool = false, about: str, uri: str, net: str }
+priv const SOLIDS: str = "mist-blue,Mist Blue,#B8D8DE|seafoam,Seafoam,#C7E1D2|sage,Sage,#B6D5C6|frost-teal,Frost Teal,#AED8D7|lagoon,Lagoon,#6FCED4|skywash,Skywash,#77C3D7|mint,Mint,#88D1B0|meadow,Meadow,#7DCB82|moss,Moss,#C5D6A6|sand,Sand,#D9D9AE|oat,Oat,#E1D9A3|butter,Butter,#EBDD92"
+priv const BLENDS: str = "linen,Linen,#F2EFE8,#E6DDCC,#D9CCB5|petal,Petal,#E9B6EB,#CE8FDD,#F8DDF4|pearl,Pearl,#DCC7FF,#BFA7FF,#F5ECFF|orchid,Orchid,#DAA8D1,#C381D4,#F4DAEE|bloom,Bloom,#F7C7BF,#F39ABD,#FFE8D7|haze,Haze,#E6DAF7,#CDC3E9,#F6F0FC|violet-night,Violet Night,#A79AF7,#7566E3,#392E78|apricot,Apricot,#F7C270,#F1965B,#FFD7A0|amber,Amber,#F7D58D,#F2B55F,#FFF0B8"
+priv const BUBBLES: str = "blue,Blue,#3478F6|indigo,Indigo,#4F5BD5|purple,Purple,#734EF3|pink,Pink,#C2185B|red,Red,#D32F2F|orange,Orange,#E8710A|green,Green,#2E7D32|teal,Teal,#00838F|slate,Slate,#37474F"
+priv const LOOKS: str = "mist-blue,blue|seafoam,green|lagoon,slate|butter,orange|linen,slate|petal,pink|pearl,purple|bloom,red"
+priv fn table(text: str) -> Vec<Vec<str>> { [std.text.split(e, ",") for e in std.text.split(text, "|")] }
+priv fn find_in(text: str, id: str) -> Vec<str> { for e in table(text) { if e[0] == id { return e.clone() } }; [] }
+priv fn backdrop(id: str) -> str {
+    let solid = find_in(SOLIDS, id)
+    if !solid.is_empty() { return "{\"type\":\"color\",\"id\":${q(id)},\"color\":${q(solid[2])}}" }
+    let blend = find_in(BLENDS, id)
+    if blend.is_empty() { "" } else { "{\"type\":\"gradient\",\"id\":${q(id)},\"colors\":${qs([blend[2].clone(), blend[3].clone(), blend[4].clone()])}}" }
+}
+priv fn bubble_of(id: str) -> str {
+    let b = find_in(BUBBLES, id)
+    if b.is_empty() {
+        ""
+    } else {
+        "{\"type\":\"swatch\",\"id\":${q(id)},\"color\":${q(b[2])},\"textColor\":${q(if id == "orange" { "#1A1A1A" } else { "#FFFFFF" })}}"
+    }
+}
+priv fn compose(wall: str, bubble: str) -> str {
+    let parts: Vec<str> = []
+    if !wall.is_empty() { parts.push("\"wallpaper\":$wall") }
+    if !bubble.is_empty() { parts.push("\"bubble\":$bubble") }
+    if parts.is_empty() { "null" } else { "{${std.text.join(parts, ",")}}" }
+}
+priv fn theme_ids(t: J) -> str { "${t.get("wallpaper").s("id")}|${t.get("bubble").s("id")}" }
+priv fn page_theme(s: State) -> J { if s.on("prefs:theme") { s.json("prefs:theme") } else { s.prop("chat.linkPage").get("theme") } }
+priv fn ways(s: State) -> Vec<Way> {
+    let page = s.prop("chat.linkPage")
+    let known = page.list("links")
+    let me = s.prop("chat.me").text()
+    let list: Vec<Way> = [Way { key: "beeper", name: "Beeper", network: "beeper", on: true, about: "@${username(s)}", uri: "https://matrix.to/#/$me",
+        net: "hungryserv" }]
+    for a in accounts(s) {
+        let k = a.get("link")
+        if k.s("url").is_empty() { continue }
+        list.push(Way { key: a.s("id"), name: a.s("service"), network: a.s("network"), on: !k.b("phone"), phone: k.b("phone"), about: k.s("label"),
+            uri: k.s("url"), net: k.s("network") })
+    }
+    for k in known {
+        let there = false
+        for e in list { if e.uri == k.s("uri") { there = true } }
+        if !there {
+            list.push(Way { key: "stale:${k.s("uri")}", name: network_name(s, k.s("network")), network: k.s("network"), on: true, stale: true,
+                about: k.s("description"), uri: k.s("uri"), net: k.s("network") })
+        }
+    }
+    let order = picked_ids(s, "prefs:order")
+    let out: Vec<Way> = []
+    if !order.is_empty() { for id in order { for e in list { if e.key == id { out.push(e.clone()) } } } }
+    else { for k in known { for e in list { if e.uri == k.s("uri") { out.push(e.clone()) } } } }
+    for e in list { let there = false; for o in out { if o.key == e.key { there = true } }; if !there { out.push(e.clone()) } }
+    out
+}
+priv fn way_on(s: State, e: Way) -> bool {
+    let own = s.var("prefs:on.${e.key}")
+    if !own.is_empty() { return own == "1" }
+    if e.stale { return true }
+    let page = s.prop("chat.linkPage")
+    if !page.b("published") { return e.on }
+    for k in page.list("links") { if k.s("uri") == e.uri { return true } }
+    false
+}
+priv fn way_json(s: State) -> str {
+    let rows: Vec<str> = ["{\"description\":${q(e.about)},\"uri\":${q(e.uri)},\"network\":${q(e.net)}}" for e in ways(s) if way_on(s, e)]
+    "[${std.text.join(rows, ",")}]"
+}
+priv fn same_ways(a: Vec<J>, b: Vec<J>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { for k in ["uri", "description", "network"] { if a[i].s(k) != b[i].s(k) { return false } } }
+    true
+}
+priv fn page_card(s: State, mut v: ui.View<Msg>, mut p: Pen, name: str, theme: str, on: bool, icon: str, move msg: Msg) {
+    let l = p.look
+    let t = json(theme)
+    let wall = t.get("wallpaper")
+    let tones = wall.strs("colors")
+    let first = if !tones.is_empty() { tones[0].clone() } else { or(wall.s("color"), "#F7F7FB") }
+    let second = if tones.len() > 1 { tones[1].clone() } else { first.clone() }
+    let st = v.style(ui.Style { radius: 8.0, border_w: if on { 2.0 } else { 1.0 }, border: .Some(if on { l.blue } else { l.outline }) })
+    v.stack("k:$name", ui.Box { style: st, ..fixed(92.0, 82.0) }) { mut v =>
+        v.on_click(move msg)
+        place(mut v, "p", 5.0, 5.0, 82.0, 50.0) { mut v =>
+            let back = v.style(ui.Style { radius: 5.0,
+                gradient: .Some(if icon.is_empty() { ui.Gradient { from: parse_color(first, l.soft),
+                            to: parse_color(second, l.soft) } } else { ui.Gradient { from: l.soft, to: l.soft } }) })
+            v.col("b", ui.Box { style: back, align: .Center, justify: .Center, gap: 4.0, ..fixed(82.0, 50.0) }) { mut v =>
+                if !icon.is_empty() { glyph(mut v, "g", icon, 18.0, l.sub) } else {
+                    v.rect("d", ui.Box { style: v.style(ui.Style { radius: 5.0, bg: .Some(hex(0x171717)) }), ..fixed(10.0, 10.0) })
+                    let b = t.get("bubble").s("color")
+                    for i in 0..2u64 {
+                        v.col_ix(i, ui.Box { style: v.style(ui.Style { radius: 4.0, bg: .Some(parse_color(b, WHITE)),
+                                border_w: if b.is_empty() { 1.0 } else { 0.0 }, border: .Some(hex(0xe7e7ef)) }), ..fixed(46.0, 8.0) }) { mut _v =>
+                            {}
+                        }
+                    }
+                }
+            }
+        }
+        place(mut v, "t", 4.0, 58.0, 84.0, 18.0) { mut v =>
+            v.row("t", ui.Box { justify: .Center, align: .Center, h: .Fill }) { mut v => say(s, mut v, mut p, "t", name, 12.0, REGULAR, l.ink, 84.0) }
+        }
+    }
+}
+priv fn tone_dot(s: State, mut v: ui.View<Msg>, mut p: Pen, name: str, tones: Vec<str>, on: bool, move msg: Msg) {
+    let l = p.look
+    let a = if tones.is_empty() { WHITE } else { parse_color(tones[0], WHITE) }
+    let b = if tones.len() > 1 { parse_color(tones[1], WHITE) } else { a }
+    v.stack("t:$name", ui.Box { style: v.style(ui.Style { radius: 15.0, border_w: if on { 2.0 } else { 0.0 }, border: .Some(l.blue) }),
+            ..fixed(30.0, 30.0) }) { mut v =>
+        v.on_click(move msg)
+        let id = v.scope_id()
+        fill(mut v, "c", 4.0, 4.0, 22.0, 22.0,
+            ui.Style { radius: 11.0, border_w: 1.0, border: .Some(l.outline), gradient: .Some(ui.Gradient { from: a, to: b }) })
+        hint(s, mut v, mut p, name, id, 30.0)
+    }
+}
+/// Lays items of one width out in rows.
+priv fn wrap(mut v: ui.View<Msg>, mut p: Pen, key: str, w: f32, each: f32, gap: f32, n: u64, draw_one: |mut ui.View<Msg>, mut Pen, u64| -> ()) {
+    let cols = max(1, ((w + gap) / (each + gap)).to_u64())
+    v.col(key, ui.Box { w: .Fixed(w), h: .Hug, gap }) { mut v =>
+        for r in 0..(n + cols - 1) / cols {
+            v.row_ix(r, ui.Box { h: .Hug, gap }) { mut v => for i in r * cols..min(n, (r + 1) * cols) { draw_one(mut v, mut p, i) } }
+        }
+    }
+}
+priv fn links_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
+    let l = p.look
+    let page = s.prop("chat.linkPage")
+    let state = page.s("state")
+    let ready = state == "ready"
+    let live = page.b("published")
+    let address = "beeper.com/@${username(s)}"
+    let list = ways(s)
+    let chosen = json(way_json(s)).items()
+    let theme = page_theme(s)
+    let changed = live && (!same_ways(chosen, page.list("links")) || theme_ids(theme) != theme_ids(page.get("theme")))
+    note(s, mut v, mut p, "about", "Give people one link to reach you on whichever app they use. It’s filled in from the accounts you’ve connected. Beeper Links is in beta and might change, become paid, or go away at any time.", w)
+    sheet(s, mut v, mut p, "page", w, "Your page", { mut v, mut p, w => v.row("r", ui.Box { h: .Fixed(52.0), gap: 7.0, align: .Center }) { mut v =>
+        v.col("t", ui.Box { w: .Fixed(w - 130.0), h: .Hug, gap: 3.0 }) { mut v =>
+            say_own(s, mut v, mut p, "a", address, 13.0, MEDIUM, l.ink, w - 130.0)
+            if ready || state == "saving" { v.row("s", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                v.rect("d", ui.Box { style: v.style(ui.Style { radius: 3.5, bg: .Some(if live { l.green } else { l.hint }) }), ..fixed(7.0, 7.0) })
+                say(s, mut v, mut p, "t", if live { "Live" } else { "Not published yet" }, 12.0, REGULAR, if live { l.green } else { l.sub })
+            } }
+        }
+        v.space()
+        button(s, mut v, mut p, "c", "Copy", ButtonLook { kind: .Subtle, h: 27.0, round: 6.0, pad: 9.0 }, act("copy", "https://www.$address"))
+        button(s, mut v, mut p, "o", "Open", ButtonLook { kind: .Subtle, h: 27.0, round: 6.0, pad: 9.0, off: !live }, web("https://www.$address"))
+    } })
+    let drag = s.var("prefs:drag")
+    sheet(s, mut v, mut p, "links", w, "Links", { mut v, mut p, w => for i in 0..list.len() {
+        let e = list[i]
+        let free = ready && list.len() > 1
+        v.stack("w:${e.key}", ui.Box { style: v.style(ui.Style { opacity: if drag == e.key { 0.6 } else { 1.0 } }), ..fixed(w, 52.0) }) { mut v =>
+            let over = v.hover_within(v.scope_id()) || drag == e.key
+            place(mut v, "h", 0.0, 0.0, 38.0, 52.0) { mut v =>
+                v.row("g", ui.Box { align: .Center, pad: ui.Insets { left: if over && free { 9.0 } else { 5.0 } }, ..fixed(38.0, 52.0) }) { mut v =>
+                    if over && free { glyph(mut v, "g", "grip-vertical", 18.0, l.sub) } else { network(s, mut v, mut p, "n", e.network, 26.0) }
+                }
+                let key = e.key.clone()
+                if free {
+                    v.on_drag() { d =>
+                        match d.kind {
+                            .Start => .Some(act("wayGrab", key, "$i"))
+                            .Move => .Some(act("wayDrag", key, "${d.dy}"))
+                            _ => .Some(set("prefs:drag", ""))
+                        }
+                    }
+                }
+            }
+            let tw = w - 41.0 - 44.0
+            let about = if e.phone { "Your phone number will be visible" } else if e.stale { "Still on your page, though the account is disconnected" } else { "" }
+            place(mut v, "t", 41.0, 0.0, tw, 52.0) { mut v => v.col("t", ui.Box { h: .Fill, justify: .Center, gap: 3.0 }) { mut v =>
+                v.row("a", ui.Box { w: .Hug }) { mut v =>
+                    v.on_click(web(e.uri))
+                    say(s, mut v, mut p, "t", "${e.name}  ·  ${e.about}", 13.0, REGULAR, l.ink, tw)
+                }
+                if !about.is_empty() { say(s, mut v, mut p, "b", about, 12.0, REGULAR, l.sub, tw) }
+            } }
+            let on = way_on(s, e)
+            place(mut v, "f", w - 38.0, 17.0, 32.0, 18.0) { mut v =>
+                toggle(mut v, p, "f", on, if ready { set("prefs:on.${e.key}", if on { "0" } else { "1" }) } else { .Tick })
+            }
+            if i + 1 < list.len() { fill(mut v, "line", 41.0, 51.0, w - 41.0, 1.0, ui.Style { bg: .Some(l.outline) }) }
+        }
+    } }, 7.0)
+    para(s, mut v, mut p, "with", "Works with Beeper, Bluesky, Discord, Facebook, Instagram, LinkedIn, Signal, Telegram, Tumblr, WhatsApp and X.", 12.0,
+        REGULAR, l.hint, w)
+    let ids = theme_ids(theme)
+    let wall = theme.get("wallpaper")
+    let bub = theme.get("bubble")
+    let looks = table(LOOKS)
+    let known = ids == "|"
+    for e in looks { if ids == "${e[0]}|${e[1]}" { known = true } }
+    sheet(s, mut v, mut p, "look", w, "Look", { mut v, mut p, w =>
+        wrap(mut v, mut p, "cards", w, 92.0, 8.0, looks.len() + 2) { mut v, mut p, i =>
+            if i == 0 { page_card(s, mut v, mut p, "Default", "{}", ids == "|", "", set("prefs:theme", "null")) }
+            else if i <= looks.len() {
+                let e = looks[i - 1]
+                let t = compose(backdrop(e[0]), bubble_of(e[1]))
+                let solid = find_in(SOLIDS, e[0])
+                page_card(s, mut v, mut p, if solid.is_empty() { find_in(BLENDS, e[0])[1].clone() } else { solid[1].clone() }, t, ids == "${e[0]}|${e[1]}", "",
+                    set("prefs:theme", t))
+            } else { page_card(s, mut v, mut p, if known { "Customize" } else { "Custom" }, if known { "{}" } else { theme.raw }, !known,
+                if known { "sliders-horizontal" } else { "" }, flip_var(s, "prefs:custom")) }
+        }
+        if s.on("prefs:custom") { v.col("own", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+            let paint_ = if wall.has("id") { wall.raw } else { "" }
+            let ball = if bub.has("id") { bub.raw } else { "" }
+            say(s, mut v, mut p, "a", "Button color", 12.0, REGULAR, l.sub)
+            let tones = table(BUBBLES)
+            wrap(mut v, mut p, "b", w, 30.0, 4.0, tones.len() + 1) { mut v, mut p, i =>
+                if i == 0 {
+                    tone_dot(s, mut v, mut p, "Default button color", [], ball.is_empty(), set("prefs:theme", compose(paint_, "")))
+                } else {
+                    let e = tones[i - 1]
+                    tone_dot(s, mut v, mut p, e[1], [e[2].clone()], bub.s("id") == e[0], set("prefs:theme", compose(paint_, bubble_of(e[0]))))
+                }
+            }
+            say(s, mut v, mut p, "c", "Background", 12.0, REGULAR, l.sub)
+            let all = table(SOLIDS)
+            for e in table(BLENDS) { all.push(e.clone()) }
+            wrap(mut v, mut p, "d", w, 30.0, 4.0, all.len() + 1) { mut v, mut p, i =>
+                if i == 0 {
+                    tone_dot(s, mut v, mut p, "No background", [], paint_.is_empty(), set("prefs:theme", compose("", ball)))
+                } else {
+                    let e = all[i - 1]
+                    tone_dot(s, mut v, mut p, e[1], [t.clone() for t in e[2..e.len()]], wall.s("id") == e[0], set("prefs:theme", compose(backdrop(e[0]), ball)))
+                }
+            }
+        } }
+    }, 13.0, 12.0, 10.0)
+    let n = chosen.len()
+    let note = if state == "error" {
+        "Your page didn’t load."
+    } else if !ready {
+        if state == "saving" { "Saving…" } else { "Loading your page…" }
+    } else if n > 20 {
+        "Turn some links off. A page can show up to 20."
+    }
+        else if n == 0 {
+            if live { "Your page needs a link. Turn one on, or take the page down." } else { "To publish, turn on a link first." }
+        } else if live {
+            if changed { "Publish to make your changes public." } else { "Everything is published." }
+        } else {
+            "This page isn’t public yet."
+        }
+    let side = max(260.0, button_w(s, mut v, mut p, if live { "Publish changes" } else { "Publish" },
+        0.0) + (if live { button_w(s, mut v, mut p, "Unpublish", 0.0) + 7.0 } else { 0.0 }) + 16.0)
+    v.row("finish", ui.Box { w: .Fixed(w), h: .Hug, min_h: 34.0, gap: 7.0, align: .Center }) { mut v =>
+        v.col("t", ui.Box { w: .Fixed(w - side) }) { mut v => para(s, mut v, mut p, "t", note, 12.0, REGULAR, l.sub, w - side) }
+        v.space()
+        if state == "error" { button(s, mut v, mut p, "a", "Try Again", ButtonLook { kind: .Subtle }, tell("settingsAction", "\"links\",{}")) }
+        if live { button(s, mut v, mut p, "b", "Unpublish", ButtonLook { kind: .Subtle, off: !ready }, act("linksDrop")) }
+        if state != "error" {
+            button(s, mut v, mut p, "c", if live { "Publish changes" } else { "Publish" },
+                ButtonLook { kind: .Primary, off: !(ready && n > 0 && n <= 20 && (!live || changed)) }, act("linksPublish"))
+        }
+    }
+}
+
+test "link page themes" {
+    assert theme_ids(json(compose(backdrop("petal"), bubble_of("pink")))) == "petal|pink"
+    assert compose("", "") == "null"
+    assert find_in(SOLIDS, "mint")[1] == "Mint"
+}

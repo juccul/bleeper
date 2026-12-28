@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs while Flatpak installs: takes the client library out of Beeper's own package.
+set -e
+unsquashfs -o 944632 -cat Beeper.AppImage resources/app.asar.unpacked/node_modules/@beeper/beeper-client-sdk/node/lib/napi-v8/beeper_client_sdk_napi_binding.node > sdk.node
+echo '7633adb66ce1b5e8c197f3275098daea6a799ccdc6583af1b588fff392670724  sdk.node' | sha256sum --check
+mv sdk.node beeper_client_sdk_napi_binding.node

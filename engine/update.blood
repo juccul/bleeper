@@ -1,0 +1,134 @@
+namespace engine
+
+// New versions. In a Flatpak the desktop's portal looks for them and installs
+// them. On Windows a script does, from the project's signed releases. Any
+// other copy of Bleeper is updated the way it was installed.
+
+pub struct Update {
+    /// Empty, "available", "working" or "ready".
+    state: str = ""
+    version: str = ""
+    part: i64 = 0
+    /// The portal's object that reports new versions.
+    monitor: str = ""
+    /// On Windows, the folder with Bleeper.exe, and the script at work.
+    root: str = ""
+    pipe: Pipe = Pipe { ended: true }
+}
+const FLATPAK: str = "org.freedesktop.portal.Flatpak"
+const FLATPAK_PATH: str = "/org/freedesktop/portal/Flatpak"
+const FAILED: str = "Couldn’t install the update."
+
+/// The name of the Flatpak this runs in.
+pub fn flatpak() -> str needs { std.sys.Host } { if std.os.target() is .Windows { "" } else { std.sys.Env.var("FLATPAK_ID") ?? "" } }
+
+/// The name of the menu entry and icon this was installed with.
+pub fn desktop_name() -> str needs { std.sys.Host } { or(flatpak(), "bleeper") }
+
+pub fn Eng.update_shown(e: Eng) -> V { obj().ks("state", e.update.state).ks("version", e.update.version).ki("part", e.update.part) }
+priv fn Eng.update_is(mut e: Eng, state: str, version: str = "") {
+    e.update.state = state.clone()
+    if !version.is_empty() { e.update.version = version.clone() }
+    e.update.part = 0
+    e.touch("chat.update")
+}
+priv fn Eng.update_failed(mut e: Eng, why: str) needs { All } {
+    e.update_is("available")
+    e.notice(if why.is_empty() { FAILED } else { "$FAILED $why" })
+}
+pub fn Eng.update_open(mut e: Eng) needs { All } {
+    if std.os.target() is .Windows {
+        let root = "${app_folder()}/../.."
+        if !file_info("$root/Bleeper.exe").regular || !file_info("$root/current").regular { return }
+        e.update.root = real_path(root)
+        e.after(15000, job("update.check"), "update.check", true)
+    } else if !flatpak().is_empty() && e.bus.live() {
+        e.bus_match("interface='$FLATPAK.UpdateMonitor'")
+        e.bus_call(FLATPAK, FLATPAK_PATH, FLATPAK, "CreateUpdateMonitor", "a{sv}", [obj()], job("update.monitor"))
+    }
+}
+priv fn Eng.update_run(mut e: Eng, what: str) needs { All } {
+    let node = program("node")
+    let script = asset("update.cjs")
+    e.update.pipe = start([node, script, what.clone(), VERSION, e.update.root.clone()], environment(["NODE_OPTIONS", "NODE_PATH", "NODE_DEBUG"]))
+}
+/// The user asked for the new version.
+pub fn Eng.update_start(mut e: Eng) needs { All } {
+    if e.update.state != "available" { return }
+    e.update_is("working")
+    if std.os.target() is .Windows {
+        e.update.pipe.shut()
+        e.update_run("install")
+        if !e.update.pipe.live() { e.update_failed("") }
+    } else { let at = e.update.monitor.clone(); e.bus_call(FLATPAK, at, "$FLATPAK.UpdateMonitor", "Update", "sa{sv}", [txt(""), obj()], job("update.started")) }
+}
+/// Closes Bleeper and opens it again, in its newest version.
+pub fn Eng.restart_app(mut e: Eng) needs { All } {
+    if flatpak().is_empty() { e.restart = true; e.alive = false; return }
+    // Nothing started in here outlives this sandbox, so the portal opens the next one. It waits for this one to end.
+    let app: Vec<V> = [bytes_of("bleeper")]
+    e.bus_call(FLATPAK, FLATPAK_PATH, FLATPAK, "Spawn", "ayaaya{uh}a{ss}ua{sv}",
+        [bytes_of("/"), list_of(app), obj(), obj().ks("BLEEPER_RESTART", "1"), num(2), obj()], job("update.spawned"))
+}
+priv fn bytes_of(text: str) -> V { txt(std.enc.base64_str(cstr(text).view_of(), .Standard)) }
+
+pub fn Eng.update_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
+    match after(j.s("do"), ".") {
+        "check" => {
+            // A while after an unanswered question it is asked again.
+            e.after(1800000, job("update.check"), "update.check", true)
+            if (e.update.state.is_empty() || e.update.state == "available") && !e.update.pipe.live() { e.update_run("check") }
+        }
+        "monitor" => if why.is_empty() && !v.items().is_empty() { e.update.monitor = v.items()[0].str() }
+        "started" => if !why.is_empty() && e.update.state == "working" { e.update_failed("") }
+        "spawned" => if why.is_empty() { e.alive = false } else { e.notice("Couldn’t restart. Close Bleeper and open it again.") }
+        _ => {}
+    }
+}
+/// What the portal says about the monitor's versions.
+pub fn Eng.update_signal(mut e: Eng, member: str, info: V) needs { All } {
+    if member == "UpdateAvailable" {
+        let next = update_state(info)
+        // Without a network the portal says that this is the newest one.
+        if next.is_empty() || e.update.state == "working" && next != "ready" { return }
+        if next != e.update.state { e.update_is(next) }
+        return
+    }
+    if e.update.state != "working" { return }
+    match info.i("status") {
+        0 => { e.update.part = clamp((info.i("op") * 100 + info.i("progress")) / max(info.i("n_ops"), 1), 0, 100); e.touch("chat.update") }
+        2 => e.update_is("ready")
+        // 1 is "nothing to update", which it also says without a network.
+        _ => e.update_failed(info.s("error_message"))
+    }
+}
+/// One that something else installed only needs the restart.
+priv fn update_state(info: V) -> str {
+    let have = info.s("local-commit")
+    if info.s("remote-commit") != have { "available" } else if info.s("running-commit") != have { "ready" } else { "" }
+}
+/// Lines of the script on Windows.
+pub fn Eng.update_work(mut e: Eng) needs { All } {
+    e.update.pipe.fill()
+    for l in e.update.pipe.lines() {
+        let m = parse_bytes(l.view_of())
+        if m.has("part") { e.update.part = m.i("part"); e.touch("chat.update") }
+        if m.has("found") || m.has("ready") || m.has("none") || m.has("error") {
+            let working = e.update.state == "working"
+            if m.has("ready") { e.update_is("ready", m.s("ready")) }
+            else if m.has("found") { e.update_is("available", m.s("found")); e.after(21600000, job("update.check"), "update.check", true) }
+            else if m.has("none") { e.update_is(""); e.after(21600000, job("update.check"), "update.check", true) }
+            else if working { e.update_failed("") }
+        }
+    }
+    if e.update.pipe.ended {
+        e.update.pipe.shut()
+        if e.update.state == "working" { e.update_failed("") }
+    }
+}
+
+test "the portal's versions tell what is left to do" {
+    for (running, have, remote, state) in [("a", "a", "b", "available"), ("a", "b", "c", "available"), ("a", "b", "b", "ready"), ("a", "a", "a", "")] {
+        assert update_state(obj().ks("running-commit", running).ks("local-commit", have).ks("remote-commit", remote)) == state
+    }
+}

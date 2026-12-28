@@ -1,0 +1,176 @@
+namespace engine
+
+// Named time zones, read from the system's zone files.
+
+@derive(Copy)
+pub struct Clocked { day: i64, minute: i64, second: i64, weekday: i64, offset: i64 }
+priv fn clocked(ms: i64, offset: i64) -> Clocked {
+    let t = std.i64.div_floor(ms, 1000) + offset
+    let day = std.i64.div_floor(t, 86400)
+    let left_ = t - day * 86400
+    // The first of January 1970 was a Thursday; Monday is 0.
+    let w = (day + 3) % 7
+    Clocked { day, minute: left_ / 60, second: left_ % 60, weekday: if w < 0 { w + 7 } else { w }, offset }
+}
+/// Windows keeps no such files, so they come with Bleeper there.
+priv fn zones() -> str needs { std.sys.Host } {
+    if std.os.target() is .Windows { let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }; return "${chop(folder_of(me.replace("\\", "/")), 4)}/share/zoneinfo" }
+    "/usr/share/zoneinfo"
+}
+priv fn be(b: [u8], at: u64, n: u64) -> i64 {
+    let v: i64 = if b[at] >= 128 { -1 } else { 0 }
+    for i in 0..n { v = v * 256 + b[at + i].to_i64() }
+    v
+}
+priv struct ZoneFile { shift: Vec<i64> = [], off: Vec<i64> = [], first: i64 = 0, rule: str = "" }
+priv fn zone_file(path: str) -> Option<ZoneFile> needs { std.sys.Host } {
+    let raw: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(path, 1048576)
+    let data = raw ?? return .None
+    let b = data.view_of()
+    if b.len() < 88 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' || b[4] < '2' { return .None }
+    let head = counts_at(b, 0)
+    // The first block holds 32-bit times for old readers.
+    let at = 44 + head[3] * 5 + head[4] * 6 + head[5] + head[2] * 8 + head[1] + head[0]
+    if at + 44 > b.len() { return .None }
+    let c = counts_at(b, at)
+    let times = at + 44
+    let kinds = times + c[3] * 8
+    let types = kinds + c[3]
+    let rest = types + c[4] * 6 + c[5] + c[2] * 12 + c[1] + c[0]
+    if rest > b.len() || c[4] == 0 { return .None }
+    let out = ZoneFile { first: be(b, types, 4) }
+    for i in 0..c[3] {
+        out.shift.push(be(b, times + i * 8, 8))
+        let k = b[kinds + i].to_u64()
+        if k >= c[4] { return .None }
+        out.off.push(be(b, types + k * 6, 4))
+    }
+    let rule = std.bytes.Bytes.new()
+    for i in rest + 1..b.len() { if b[i] == '\n' { break }; rule.push_byte(b[i]) }
+    out.rule = rule.to_str() ?? ""
+    .Some(out)
+}
+priv fn counts_at(b: [u8], at: u64) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    for i in 0..6 { out[i] = be(b, at + 20 + i * 4, 4).to_u64() }
+    out
+}
+// The rule after the last listed change, such as CET-1CEST,M3.5.0,M10.5.0/3.
+priv struct RuleText { s: str, i: u64 = 0 }
+priv fn RuleText.peek(r: RuleText) -> u8 { if r.i < r.s.len() { r.s.byte(r.i) } else { 0 } }
+priv fn RuleText.name(mut r: RuleText) {
+    if r.peek() == '<' { while r.peek() != '>' && r.peek() != 0 { r.i += 1 }; r.i += 1; return }
+    while letter(r.peek()) { r.i += 1 }
+}
+priv fn RuleText.number(mut r: RuleText) -> i64 {
+    let n: i64 = 0
+    while r.peek() >= '0' && r.peek() <= '9' { n = n * 10 + (r.peek() - '0').to_i64(); r.i += 1 }
+    n
+}
+priv fn RuleText.clock(mut r: RuleText) -> i64 {
+    let sign: i64 = 1
+    if r.peek() == '-' { sign = -1; r.i += 1 } else if r.peek() == '+' { r.i += 1 }
+    let t = r.number() * 3600
+    if r.peek() == ':' { r.i += 1; t += r.number() * 60 }
+    if r.peek() == ':' { r.i += 1; t += r.number() }
+    t * sign
+}
+priv fn leap(y: i64) -> bool { y % 4 == 0 && y % 100 != 0 || y % 400 == 0 }
+priv fn RuleText.turn(mut r: RuleText, year: i64) -> i64 {
+    r.i += 1
+    let day: i64 = 0
+    if r.peek() == 'M' {
+        r.i += 1
+        let m = r.number(); r.i += 1
+        let w = r.number(); r.i += 1
+        let d = r.number()
+        let first = lean.days_from(year, m, 1)
+        let wd = ((first + 4) % 7 + 7) % 7
+        day = first + (d - wd + 7) % 7 + (w - 1) * 7
+        let next = if m == 12 { lean.days_from(year + 1, 1, 1) } else { lean.days_from(year, m + 1, 1) }
+        while day >= next { day -= 7 }
+    } else {
+        let julian = r.peek() == 'J'
+        if julian { r.i += 1 }
+        let n = r.number()
+        day = lean.days_from(year, 1, 1) + n
+        if julian { day -= 1; if leap(year) && n >= 60 { day += 1 } }
+    }
+    let at: i64 = 7200
+    if r.peek() == '/' { r.i += 1; at = r.clock() }
+    day * 86400 + at
+}
+priv fn rule_offset(rule: str, t: i64) -> i64 {
+    let r = RuleText { s: rule.clone() }
+    r.name()
+    let base = 0 - r.clock()
+    if r.peek() == 0 { return base }
+    r.name()
+    let summer = if r.peek() == ',' || r.peek() == 0 { base + 3600 } else { 0 - r.clock() }
+    if r.peek() != ',' { return base }
+    let year = std.time.civil_from_days(std.i64.div_floor(t + base, 86400)).year.to_i64()
+    let from = r.turn(year) - base
+    let to = r.turn(year) - summer
+    if from < to { if t >= from && t < to { summer } else { base } } else if t >= to && t < from { base } else { summer }
+}
+pub fn valid_zone(id: str) -> bool needs { std.sys.Host } {
+    !id.is_empty() && !id.contains("..") && !id.starts_with("/") && zone_file("${zones()}/$id") is .Some(_)
+}
+/// The wall clock in a zone at some instant.
+pub fn time_in(id: str, ms: i64) -> Option<Clocked> needs { std.sys.Host } {
+    if id.contains("..") || id.is_empty() { return .None }
+    let z = zone_file("${zones()}/$id") ?? return .None
+    let t = std.i64.div_floor(ms, 1000)
+    let offset = z.first
+    let last = z.shift.len()
+    if last > 0 && t >= z.shift[last - 1] || last == 0 {
+        offset = if z.rule.is_empty() { if last > 0 { z.off[last - 1] } else { z.first } } else { rule_offset(z.rule, t) }
+    } else { for i in 0..last { if t >= z.shift[i] { offset = z.off[i] } else { break } } }
+    .Some(clocked(ms, offset))
+}
+/// The name of this computer's time zone.
+pub fn local_zone() -> str needs { All } {
+    let named = std.sys.Env.var("TZ") ?? ""
+    if valid_zone(named) { return named }
+    if std.os.target() is .Windows { let out = std.bytes.Bytes.zeroed(256); let id = if Sys.zone(mut out.slice_mut(0, 256)) != 0 { written(out) } else { "" }; return if valid_zone(id) { id } else { "UTC" } }
+    let link = real_path("/etc/localtime")
+    let id = after(link, "/zoneinfo/")
+    if valid_zone(id) { return id }
+    let text: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("/etc/timezone", 200)
+    let line = match text { .Some(b) => (b.to_str() ?? "").trim().clone(), .None => "" }
+    if valid_zone(line) { line } else { "UTC" }
+}
+pub fn local_time(ms: i64) -> Clocked needs { std.sys.Host } {
+    let at = std.time.Timestamp { ns: ms * 1000000 }
+    let d: Option<std.time.DateTime> = try std.time.local(at)
+    let offset = match d {
+        .Some(d) => std.time.days_from_civil(d.date) * 86400 + d.time.hour.to_i64() * 3600 + d.time.minute.to_i64() * 60 + d.time.second.to_i64() - std.i64.div_floor(ms, 1000)
+        .None => 0
+    }
+    clocked(ms, offset)
+}
+pub fn zone_names(part: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    let text: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded("${zones()}/tzdata.zi", 4194304)
+    let data = match text { .Some(b) => b.to_str() ?? "", .None => "" }
+    for line in data.split("\n") {
+        let w = line.split(" ")
+        if line.starts_with("Z ") && w.len() > 1 { out.push(w[1].clone()) }
+        if line.starts_with("L ") && w.len() > 2 { out.push(w[2].clone()) }
+    }
+    out.sort()
+    [z.clone() for z in out if has_fold(z, part)]
+}
+test "zones follow their daylight saving rules" {
+    provide { std.sys.Host } {
+        // 2026-07-01 12:00 UTC and 2026-01-01 12:00 UTC
+        assert (time_in("Europe/Brussels", 1782907200000) ?? clocked(0, 0)).offset == 7200
+        assert (time_in("Europe/Brussels", 1767268800000) ?? clocked(0, 0)).offset == 3600
+        assert (time_in("America/New_York", 1782907200000) ?? clocked(0, 0)).offset == 0 - 14400
+        assert (time_in("Australia/Sydney", 1767268800000) ?? clocked(0, 0)).offset == 39600
+        assert (time_in("Asia/Kolkata", 1767268800000) ?? clocked(0, 0)).minute == 17 * 60 + 30
+        assert !valid_zone("Nowhere/Land") && zone_names("brussels").len() == 1
+    }
+}
+
+priv fn letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }

@@ -1,0 +1,1045 @@
+namespace bleeper
+
+/// Pre-parsed rich-text run and paragraph, cached in Pen so scrolling never re-parses JSON.
+pub struct RichRun {
+    text: str
+    bold: bool
+    italic: bool
+    code: bool
+    under: bool
+    strike: bool
+    link: str
+    image: str
+    fg: str
+    bg: str
+}
+pub struct RichPara {
+    level: i64
+    quote: i64
+    code: bool
+    deep: i64
+    mark: str
+    runs: Vec<RichRun>
+}
+priv fn parse_rich(rich: J) -> Vec<RichPara> {
+    let out: Vec<RichPara> = []
+    for e in rich.items() {
+        let runs: Vec<RichRun> = []
+        for r in e.list("r") {
+            runs.push(RichRun {
+                text: r.s("t"), bold: r.b("b"), italic: r.b("i"), code: r.b("c"), under: r.b("u"), strike: r.b("s")
+                link: r.s("a"), image: r.s("image"), fg: if r.has("f") { r.s("f") } else { "" }, bg: if r.has("g") { r.s("g") } else { "" }
+            })
+        }
+        out.push(RichPara { level: e.i("h"), quote: e.i("q"), code: e.b("p"), deep: e.i("n"), mark: e.s("l"), runs: move runs })
+    }
+    out
+}
+
+/// One paragraph of a message, laid out, with where it starts in the text.
+pub struct Para { spans: Vec<Span>, block: Block, at: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, mark: str = "", quote: bool = false, code: bool = false }
+pub struct Body { paras: Vec<Para> = [], w: f32 = 0.0, h: f32 = 0.0, wrapped: bool = false, text: str = "" }
+
+/// Turns a message's markup, already read by the engine, into paragraphs.
+priv fn body_of(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, id: str, text: str, rich_tag: str, size: f32, width: f32, color: ui.Color, link: ui.Color,
+        face: u8, carets: bool, arrows: bool = false) -> Body {
+    let out = Body {}
+    let list: Vec<RichPara> = if rich_tag.is_empty() { [] } else { p.rich_parsed.lookup(rich_tag) ?? [] }
+    if list.is_empty() {
+        let spans: Vec<Span> = [Span { text: text.clone(), face, color }]
+        let b = p.block(mut v, key, spans, size, width, 0, carets)
+        let lines = std.text.split(text, "\n").len()
+        out.wrapped = b.rows.len() > lines
+        out.w = b.w
+        out.h = b.h()
+        out.text = text.clone()
+        out.paras.push(Para { spans, block: b })
+        return out
+    }
+    for i in 0..list.len() {
+        let e = list[i]
+        let level = e.level
+        let quote = e.quote
+        let code = e.code
+        let deep = e.deep
+        let mark = e.mark.clone()
+        let one = if level == 1 { size * 1.5 } else if level == 2 { size * 1.3 } else if level == 3 { size * 1.15 } else if code { size - 1.0 } else { size }
+        let x = quote.to_f32() * 10.0 + (if mark.is_empty() { 0.0 } else { deep.to_f32() * 18.0 }) + (if code { 7.0 } else { 0.0 })
+        let spans: Vec<Span> = []
+        let start = out.text.len()
+        for j in 0..e.runs.len() {
+            let r = e.runs[j]
+            let bold = r.bold || level > 0
+            let f = if r.code || code {
+                MONO
+            } else if bold && r.italic {
+                BOLD_ITALIC
+            } else if bold {
+                BOLD
+            } else if r.italic || face == ITALIC {
+                ITALIC
+            } else {
+                face
+            }
+            let a = r.link.clone()
+            spans.push(Span {
+                text: r.text.clone(), face: f, color: if !a.is_empty()
+                        && !a.starts_with("spoiler:") { link } else if !r.fg.is_empty() { parse_color(r.fg, color) } else { color }, under: r.under
+                        || (!a.is_empty() && !a.starts_with("spoiler:")), strike: r.strike, link: if a.starts_with("spoiler:") {
+                    "$a $id"
+                } else {
+                    a.clone()
+                }
+                image: r.image.clone(), back: if !r.bg.is_empty() { parse_color(r.bg, CLEAR) } else if r.code && !code { wash(color, 0.09) } else { CLEAR }
+            })
+            out.text.push(r.text)
+            let next = if j + 1 < e.runs.len() { e.runs[j + 1].link.clone() } else { "" }
+            if arrows && !a.is_empty() && !a.starts_with("spoiler:") && next != a {
+                spans.push(Span { text: "", color: link, under: true, link: a.clone(), arrow: true })
+            }
+        }
+        let b = p.block(mut v, "$key:$i", spans, std.f32.round(one), width - x, 0, carets)
+        if b.rows.len() > std.text.split(out.text[start..out.text.len()].clone(), "\n").len() { out.wrapped = true }
+        if i > 0 { out.h += if level > 0 || list[i - 1].level > 0 { 5.0 } else if mark.is_empty() && !code { 3.0 } else { 1.0 } }
+        let h = b.h() + (if code { 8.0 } else { 0.0 })
+        out.w = max(out.w, x + b.w + (if code { 7.0 } else { 0.0 }))
+        out.paras.push(Para { spans, block: b, at: start, x, y: out.h, mark, quote: quote > 0, code })
+        out.h += h
+        if i + 1 < list.len() { out.text.push("\n") }
+    }
+    out
+}
+/// A short last line leaves space for the time, even in a wrapped message.
+/// Code blocks paint a full-width background and keep the time below them.
+priv fn has_stamp_space(body: Body, space: f32) -> bool {
+    if body.paras.is_empty() { return false }
+    let last = body.paras[body.paras.len() - 1]
+    if last.code || last.block.rows.is_empty() { return false }
+    last.x + last.block.rows[last.block.rows.len() - 1].w <= space
+}
+
+/// The text offset under a point.
+pub fn Body.hit(b: Body, x: f32, y: f32) -> u64 {
+    let k: u64 = 0
+    for i in 0..b.paras.len() { if y >= b.paras[i].y { k = i } }
+    if b.paras.is_empty() { return 0 }
+    let one = b.paras[k]
+    one.at + one.block.hit(x - one.x, y - one.y - (if one.code { 4.0 } else { 0.0 }))
+}
+priv fn draw_body(s: State, mut v: ui.View<Msg>, mut p: Pen, b: Body, w: f32, from: u64, to: u64, ink: ui.Color) {
+    for i in 0..b.paras.len() {
+        let one = b.paras[i]
+        let lift: f32 = if one.code { 4.0 } else { 0.0 }
+        if one.code { fill(mut v, "code$i", one.x - 7.0, one.y, w - one.x + 7.0, one.block.h() + 8.0, ui.Style { bg: .Some(wash(ink, 0.09)), radius: 6.0 }) }
+        if one.quote { fill(mut v, "q$i", 0.0, one.y, 3.0, one.block.h(), ui.Style { bg: .Some(wash(ink, 0.4)), radius: 1.5 }) }
+        if to > from {
+            for r in 0..one.block.rows.len() {
+                let row = one.block.rows[r]
+                let a = one.at + row.at
+                let z = one.at + row.end
+                if from >= z && !(from == z && a == z) || to <= a { continue }
+                let left = if from > a { one.block.caret(from - one.at).0 } else { 0.0 }
+                let right = if to < z { one.block.caret(to - one.at).0 } else { row.w }
+                if right > left {
+                    fill(mut v, "s${i}_$r", one.x + left, one.y + lift + r.to_f32() * one.block.line, right - left, one.block.line,
+                        ui.Style { bg: .Some(wash(hex(0x54adff), 0.53)) })
+                }
+            }
+        }
+        place(mut v, "p$i", one.x, one.y + lift, std.f32.ceil(one.block.w) + 2.0, one.block.h()) { mut v => paint(s, mut v, mut p, "t", one.block, one.spans) }
+        if !one.mark.is_empty() {
+            place(mut v, "m$i", one.x - 16.0, one.y, 16.0, one.block.line) { mut v => say_own(s, mut v, mut p, "t", one.mark, one.block.size, REGULAR, ink) }
+        }
+    }
+}
+
+/// Which chat a view shows and its size.
+pub struct Talk { w: f32 = 0.0, h: f32 = 0.0, key: str = "main" }
+
+priv fn is_pdf(m: J) -> bool { m.s("kind") == "file" && (lower(m.s("mime")).starts_with("application/pdf") || lower(m.s("fileName")).ends_with(".pdf")) }
+priv fn previewable(m: J) -> bool { !m.s("src").is_empty() && (among(m.s("kind"), "image sticker video") || is_pdf(m)) }
+priv fn or(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+priv fn plain_of(m: J) -> str {
+    let body = m.s("body")
+    match m.s("kind") {
+        "call" => "${if m.b("video") { "📹" } else { "📞" }} $body"
+        "location" => {
+            if body.starts_with("Location was shared at geo:") || body.starts_with("location was shared at geo:") {
+                let geo = m.s("geo").replace("geo:", "")
+                for stop in [";", "?"] { if spot(geo, stop) is .Some(at) { geo = geo[0..at].clone() } }
+                "📍 Location · ${geo.replace(",", ", ")}"
+            } else { "📍 ${or(body, "Location")}" }
+        }
+        _ => if !m.s("src").is_empty() { m.s("caption") } else { or(body, m.s("preview")) }
+    }
+}
+/// Where a picture for a message is, asking for it when it is missing.
+priv fn media_file(s: State, mut p: Pen, m: J, thumb: bool, ask: bool) -> str {
+    let src = m.s("src")
+    if thumb && m.has("localFile") { return m.s("localFile") }
+    if src.is_empty() { return "" }
+    // A preloaded video is for the player, never the still-image decoder.
+    let video = thumb && m.s("kind") == "video"
+    if !video && s.files.lookup("m:$src") is .Some(f) { if !f.is_empty() { return f } }
+    let small = or(m.s("thumbnail"), src)
+    if thumb && (!video || small != src) { if s.files.lookup("m:$small") is .Some(f) { if !f.is_empty() { return f } } }
+    if ask { p.wants.push(.Media { room: m.s("room"), id: m.s("id"), key: if thumb { small } else { src }, thumb }) }
+    ""
+}
+/// A quote never starts playback or opens a limited-view attachment.
+priv fn quoted_photo(m: J) -> bool {
+    m.s("kind") == "image" && !m.b("redacted") && !m.b("spoiler") && !m.has("limit") && !m.s("src").is_empty()
+}
+priv fn quote_line(s: State, m: J) -> str {
+    if quoted_photo(m) { flat(or(m.s("caption").trim(), s.t("Photo"))) } else { flat(s.tongue.preview(m.s("kind"), m.s("preview"))) }
+}
+priv const QUOTE_SIDE: f32 = 36.0
+priv fn reply_photo(s: State, mut v: ui.View<Msg>, mut p: Pen, m: J, ink: ui.Color) {
+    let auto = s.pref().b("autoMedia") && !s.on("failed:${m.s("src")}")
+    let file = media_file(s, mut p, m, true, auto)
+    let n = px(s, QUOTE_SIDE)
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(wash(ink, 0.09)), clip_children: true })
+    v.col("photo", ui.Box { style: st, ..centred(QUOTE_SIDE, QUOTE_SIDE) }) { mut v =>
+        if !file.is_empty() {
+            if picture(s, mut p, "q|$n|$file", "\"file\":${q(file)},\"w\":$n,\"h\":$n,\"cover\":true,\"radius\":${px(s, 6.0)}") is .Some(im) {
+                shot(mut v, p, "image", ui.Size { w: QUOTE_SIDE, h: QUOTE_SIDE }, im.0)
+                return
+            }
+        }
+        glyph(mut v, "icon", "image", 17.0, ink)
+    }
+}
+/// A message's picture, cut to the size it has in the chat.
+priv fn still_of(s: State, mut p: Pen, file: str, w: f32, h: f32, moves: bool, apart: bool = false) -> Option<(ui.ImageId, f32, f32)> {
+    let nw = px(s, w)
+    let nh = px(s, h)
+    let radius = px(s, if apart { 16.0 } else { 13.0 })
+    let got = picture(s, mut p, "m|$nw|$nh|$radius|$moves|$file",
+        "\"file\":${q(file)},\"w\":$nw,\"h\":$nh,\"cover\":true,\"radius\":$radius,\"animate\":$moves")
+    if got is .Some(_) || !moves { return got }
+    // Show the static prefetched frame while an animated GIF/WebP decodes.
+    picture_cached(s, mut p, "m|$nw|$nh|$radius|false|$file")
+}
+/// A picture or video with a caption stands alone, with the text in its own bubble below.
+priv fn media_apart(m: J) -> bool { among(m.s("kind"), "image video") && !m.s("src").is_empty() && !m.s("caption").is_empty() && !m.b("redacted") }
+priv fn media_size(m: J, most: f32, apart: bool = false) -> (f32, f32) {
+    let kind = m.s("kind")
+    let mw = m.f("width").to_f32()
+    let mh = m.f("height").to_f32()
+    if among(kind, "image sticker video") {
+        let aspect = if mw > 0.0 && mh > 0.0 { clamp(mw / mh, 0.35, 3.0) } else { 1.45 }
+        let w = min(most, max(112.0, min(min(if kind == "sticker" { 156.0 } else { 340.0 }, if mw > 0.0 { mw } else { 278.0 }),
+            aspect * (if apart { 400.0 } else { 364.0 }))))
+        return (w, std.f32.round(w / aspect))
+    }
+    if among(kind, "audio voice") { (min(most, 260.0), 48.0) } else { (min(most, 280.0), 53.0) }
+}
+
+priv fn attachment(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, w: f32, h: f32, ink: ui.Color, soft: ui.Color, apart: bool = false) {
+    let l = p.look
+    let kind = m.s("kind")
+    let id = m.s("id")
+    let src = m.s("src")
+    if among(kind, "image sticker video") {
+        let auto = s.pref().b("autoMedia")
+        let failed = s.on("failed:$src")
+        let file = media_file(s, mut p, m, true, auto && !failed)
+        // A shared post the network holds back until it is asked for.
+        let shut = m.b("unresolved")
+        // Usually it is ready before anyone clicks. A click waits for the rest.
+        let asked = s.var("reel") == "${m.s("room")} $id"
+        let state_ = if !shut { "" } else if asked { "loading" } else if s.var("resolve:$id") == "failed" { "failed" } else { "" }
+        let heavy = m.i("bytes") > s.pref().i("autoDownloadMB") * 1048576
+        let base = v.style(ui.Style { radius: if apart { 16.0 } else { 13.0 }, bg: if kind == "sticker" { .None } else { .Some(l.soft) }, clip_children: true })
+        v.stack("pic", ui.Box { style: base, ..fixed(w, h) }) { mut v =>
+            v.on_click(if shut { act("reel", "${m.s("room")} $id", k) } else if failed
+                && kind != "video" { act("refetch", "${m.s("room")} $id", src) } else { act("gallery", "${m.s("room")} $id", k) })
+            let shown = false
+            if !file.is_empty() {
+                let mime = m.s("mime")
+                let animatable = kind == "sticker" || mime == "image/gif" || mime == "image/webp" || mime.is_empty() && kind == "image"
+                let near = if animatable && !s.pref().b("gifAutoplay") { v.hover_within(v.scope_id()) } else { false }
+                let moves = !p.prefetching && animatable && (s.pref().b("animate") && s.pref().b("gifAutoplay") || near)
+                if still_of(s, mut p, file, w, h, moves, apart) is .Some(im) {
+                    let fs = v.style(ui.Style { fade_enter: true, transition: .Curve(M_QUICK) })
+                    v.col("imf", ui.Box { style: fs, ..fixed(w, h) }) { mut v => shot(mut v, p, "im", ui.Size { w, h }, im.0) }
+                    shown = true
+                }
+            }
+            if shut && !state_.is_empty() {
+                let text = tr(s, mut p, if state_ == "loading" { "Loading…" } else { "Could not load. Click to try again" })
+                let tw = min(w - 12.0, std.f32.ceil(span_of(mut v, p, text, 12.0, MEDIUM)) + 34.0)
+                let st = v.style(ui.Style { radius: 13.0, bg: .Some(hex(0, 0.55)) })
+                place(mut v, "shut", (w - tw) / 2.0, h / 2.0 - 13.0, tw, 26.0) { mut v =>
+                    v.row("r", ui.Box { style: st, align: .Center, justify: .Center, gap: 5.0, ..fixed(tw, 26.0) }) { mut v =>
+                        glyph(mut v, "g", if state_ == "loading" { "clock" } else { "refresh-cw" }, 14.0, WHITE)
+                        say_own(s, mut v, mut p, "t", text, 12.0, MEDIUM, WHITE, tw - 30.0)
+                    }
+                }
+            } else if apart && (shut || kind == "video") {
+                place(mut v, "go", w / 2.0 - 18.0, h / 2.0 - 18.0, 36.0, 36.0) { mut v =>
+                    let dark = v.style(ui.Style { font: font(PLAY, REGULAR), color: .Some(hex(0x252629)) })
+                    fill(mut v, "b", 0.0, 0.0, 36.0, 36.0, ui.Style { radius: 18.0, bg: .Some(hex(0xeeeeef)) })
+                    v.row("g", ui.Box { align: .Center, justify: .Center, pad: ui.Insets { left: 1.0 }, ..fixed(36.0, 36.0) }) { mut v =>
+                        v.text("t", "▶", dark)
+                    }
+                }
+            } else if shut || kind == "video" || !shown {
+                let part = decimal(s.var("part:$src"))
+                place(mut v, "go", w / 2.0 - 21.0, h / 2.0 - 21.0, 42.0, 42.0) { mut v =>
+                    fill(mut v, "b", 0.0, 0.0, 42.0, 42.0, ui.Style { radius: 21.0, bg: .Some(hex(0, 0.4)) })
+                    place(mut v, "g", 10.5, 10.5, 21.0, 21.0) { mut v =>
+                        glyph(mut v, "g", if shut || kind == "video" { "play" } else if failed { "refresh-cw" } else if part > 0.0
+                            || auto && !heavy { "clock" } else { "image-down" }, 21.0, WHITE)
+                    }
+                }
+            }
+            if kind == "video" && m.i("duration") > 0 {
+                place(mut v, "d", 9.0, h - 25.0, 60.0, 17.0) { mut v => say(s, mut v, mut p, "t", duration(m.i("duration")), 13.0, REGULAR, WHITE) }
+            }
+        }
+        return
+    }
+    let audio = among(kind, "audio voice")
+    let state = s.json("play:$id")
+    if audio && state.has("id") { player(s, mut v, mut p, id, state, w, h, ink, soft); return }
+    let waiting = s.var("playWhenReady") == id
+    let pdf = is_pdf(m)
+    let card = m.b("contactCard") || m.get("contactCard").raw.starts_with("{")
+    let run = act("msg", "$k openFile $id")
+    v.row("file", ui.Box { align: .Center, gap: 8.0, ..fixed(w, h) }) { mut v =>
+        icon_button(s, mut v, mut p, "b",
+            if audio { if waiting { "clock" } else { "play" } } else if pdf { "file-text" } else if card { "contact-round" } else { "file" }
+            IconLook { size: 38.0, round: 19.0, ink, fill: if m.b("mine") { hex(0xffffff, 0.145) } else { l.selected },
+                hint: if audio { "Play" } else if pdf { "Preview PDF" } else if card { "Open Contact" } else { "Open File" } }, run.clone())
+        v.col("t", ui.Box { w: .Fixed(w - 80.0), h: .Hug, gap: 4.0 }) { mut v =>
+            v.on_click(run.clone())
+            let name = if kind == "voice" { "Voice message" } else { or(m.s("fileName").replace(if card { ".vcf" } else { "\u{1}" }, ""), "File") }
+            let short = middle(mut v, name, 13.0, MEDIUM, w - 80.0)
+            say_own(s, mut v, mut p, "n", short, 13.0, MEDIUM, ink, w - 80.0)
+            say(s, mut v, mut p, "s", if waiting { "Loading…" } else if card { "Contact" } else if m.i("duration") > 0 { duration(m.i("duration")) } else { file_size(m.i("bytes")) }, 11.0, REGULAR, soft)
+        }
+        icon_button(s, mut v, mut p, "s", "download", IconLook { size: 26.0, icon: 16.0, ink, hint: "Download" }, act("saveMedia", "${m.s("room")} $id"))
+    }
+}
+/// Shortens the middle of a name, keeping its ending readable.
+priv fn middle(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f32) -> str {
+    let f = font(size, face)
+    if v.measure_text(text, f) <= width || text.len() < 14 { return text.clone() }
+    let tail = text[text.floor_char_boundary(text.len() - 9)..text.len()].clone()
+    let left = width - v.measure_text("…$tail", f)
+    "${text[0..fitting(mut v, text, f, left)]}…$tail"
+}
+priv fn slider(mut v: ui.View<Msg>, key: str, w: f32, h: f32, part: f32, color: ui.Color, op: str, a: str) {
+    let x = clamp(part, 0.0, 1.0) * (w - 10.0)
+    v.stack(key, fixed(w, h)) { mut v =>
+        fill(mut v, "a", 0.0, h / 2.0 - 2.0, w, 4.0, ui.Style { radius: 2.0, bg: .Some(wash(color, 0.27)) })
+        fill(mut v, "b", 0.0, h / 2.0 - 2.0, max(4.0, x + 5.0), 4.0, ui.Style { radius: 2.0, bg: .Some(color) })
+        fill(mut v, "k", x, h / 2.0 - 5.0, 10.0, 10.0, ui.Style { radius: 5.0, bg: .Some(color) })
+    }
+    v.on_drag() { e => if e.kind == .Cancel { .None } else { .Some(act(op, a, "${clamp((e.x - e.rect.x - 5.0) / (w - 10.0), 0.0, 1.0)}")) } }
+}
+priv fn player(s: State, mut v: ui.View<Msg>, mut p: Pen, id: str, e: J, w: f32, h: f32, ink: ui.Color, soft: ui.Color) {
+    let long = max(1, e.i("dur"))
+    v.row("player", ui.Box { align: .Center, gap: 8.0, ..fixed(w, h) }) { mut v =>
+        play_button(s, mut v, mut p, "b", e, id, IconLook { size: 36.0, round: 18.0, ink, fill: wash(hex(0x9b9b9b), 0.13) })
+        v.col("m", ui.Box { w: .Fixed(w - 92.0), h: .Hug }) { mut v =>
+            slider(mut v, "s", w - 92.0, 19.0, e.i("pos").to_f32() / long.to_f32(), ink, "seek", "$id $long")
+            say(s, mut v, mut p, "t", "${duration(e.i("pos"))} / ${duration(e.i("dur"))}", 11.0, REGULAR, soft)
+        }
+        let rate = e.f("rate")
+        button(s, mut v, mut p, "r", "${rate_text(rate)}×", ButtonLook { size: 11.0, pad: 7.0, ink, fill: wash(hex(0x999999), 0.13) },
+            act("speed", id, "${next_rate(rate)}"))
+    }
+}
+priv fn picks_of(s: State, m: J) -> Vec<str> {
+    let own = s.vars.lookup("picks:${m.s("id")}")
+    if own is .Some(raw) { return J { raw }.texts() }
+    [e.s("id") for e in m.list("choices") if e.b("mine")]
+}
+/// Draws a poll; with `draw` off it only measures.
+priv fn poll(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, w: f32, accent: ui.Color, draw: bool) -> f32 {
+    let l = p.look
+    let mine = m.b("mine")
+    let ink = if mine { WHITE } else { l.ink }
+    let id = m.s("id")
+    let picks = picks_of(s, m)
+    let choices = m.list("choices")
+    let voters = m.i("voters")
+    let title: Vec<Span> = [Span { text: or(m.s("body"), s.t("Poll")), face: SEMIBOLD, color: ink }]
+    let head = p.block(mut v, "poll:$k:$id", title, 14.0, w)
+    let y = head.h() + 6.0
+    if draw { place(mut v, "title", 0.0, 0.0, w, head.h()) { mut v => paint(s, mut v, mut p, "t", head, title) } }
+    for i in 0..choices.len() {
+        let c = choices[i]
+        let spans: Vec<Span> = [Span { text: c.s("label"), color: ink }]
+        let b = p.block(mut v, "poll:$k:$id:$i", spans, 13.0, w - 65.0)
+        let h = max(34.0, b.h() + 12.0)
+        if draw {
+            let part = min(1.0, c.i("count").to_f32() / max(1, voters).to_f32())
+            let base = v.style(ui.Style { radius: 8.0, bg: .Some(if mine { hex(0xffffff, 0.13) } else { l.hover }), clip_children: true })
+            place(mut v, "c$i", 0.0, y, w, h) { mut v =>
+                v.stack("b", ui.Box { style: base, ..fixed(w, h) }) { mut v =>
+                    v.on_click(act("msg", "$k vote $id", c.s("id")))
+                    if part > 0.0 {
+                        let fs = v.style(ui.Style { radius: 8.0, bg: .Some(if mine { hex(0xffffff, 0.22) } else { wash(accent, 0.2) }),
+                            transition: .Curve(M_SMOOTH) })
+                        v.rect("f", ui.Box { style: fs, ..fixed(w * part, h) })
+                        v.spring_size()
+                    }
+                    place(mut v, "g", 7.0, h / 2.0 - 8.0, 16.0, 16.0) { mut v =>
+                        glyph(mut v, "g", if picks.contains(c.s("id")) { "circle-check" } else { "circle-small" }, 16.0, ink)
+                    }
+                    place(mut v, "t", 29.0, (h - b.h()) / 2.0, w - 65.0, b.h()) { mut v => paint(s, mut v, mut p, "t", b, spans) }
+                    if m.get("disclosed").raw != "false" {
+                        v.row("n", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { right: 9.0 } }) { mut v =>
+                            say(s, mut v, mut p, "t", "${c.i("count")}", 12.0, REGULAR, ink)
+                        }
+                    }
+                }
+            }
+        }
+        y += h + 6.0
+    }
+    if !m.b("closed") && m.i("maxChoices") > 1 {
+        if draw {
+            place(mut v, "go", 0.0, y, w, 26.0) { mut v =>
+                button(s, mut v, mut p, "b", "Submit Vote", ButtonLook { h: 26.0, w }, act("msg", "$k submitVote $id"))
+            }
+        }
+        y += 32.0
+    }
+    if draw {
+        let text = if m.get("disclosed").raw == "false" {
+            "Results hidden until the poll ends"
+        } else {
+            "${if m.b("closed") { "Poll ended · " } else { "" }}${plural(voters, "vote")}"
+        }
+        place(mut v, "foot", 0.0, y, w, 14.0) { mut v => say(s, mut v, mut p, "t", text, 11.0, REGULAR, ink, w) }
+    }
+    y + 14.0
+}
+
+priv const PLAY: f32 = 13.0
+/// Transient controls are painted after the list so moving between messages
+/// never changes the order of the stationary text runs in the renderer.
+priv struct MessageLayout {
+    h: f32
+    bubble: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    buttons: bool = false
+    always: bool = false
+    stamp: str = ""
+    stamp_w: f32 = 0.0
+    /// The height of the part the buttons stand beside, from the bubble's top.
+    beside: f32 = -1.0
+}
+
+/// Someone joined, left or changed something: a line of its own.
+priv fn notice(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, m: J, plain: str, width: f32, top: f32, wall: str, show_time: bool) -> MessageLayout {
+    let clock = s.clock()
+    let time = m.i("time")
+    let words = tr(s, mut p, plain)
+    let text = if show_time { "$words · ${clock.time(time)}" } else { words }
+    let spans: Vec<Span> = [Span { text, color: p.look.hint }]
+    let b = p.block(mut v, "notice:${v.scope_id().bits}:$key", spans, 12.0, width - 32.0)
+    let h = top + b.h() + 12.0
+    v.stack(key, ui.Box { h: .Fixed(h) }) { mut v =>
+        if m.b("newDay") { day_mark(s, mut v, mut p, clock.day(time), width, wall) }
+        place(mut v, "t", 16.0, top + 6.0, width - 32.0, b.h()) { mut v => paint(s, mut v, mut p, "t", b, spans, .Center, width - 32.0) }
+    }
+    MessageLayout { h }
+}
+/// The key of a message's parsed formatting, or empty while the engine works it out.
+priv fn rich_of(s: State, mut p: Pen, m: J, plain: str, html: str) -> str {
+    let id = m.s("id")
+    let shown = s.var("spoiler:$id")
+    let tag = "$id|${m.i("editedAt")}|$shown|${m.b("mine")}|${p.look.dark}|${html.hash()}|${plain.hash()}"
+    if p.rich_parsed.contains(tag) { return tag }
+    let found = if s.rich.get_view(tag) is .Some(r) {
+        r.to_owned()
+    } else if shown.is_empty() && m.has("rich") {
+        m.get("rich")
+    } else {
+        p.wants.push(.Rich { key: tag, text: plain.clone(), html: html.clone(), shown })
+        return ""
+    }
+    if p.rich_parsed.len() > 600 { p.rich_parsed.clear() }
+    p.rich_parsed.insert(tag.clone(), parse_rich(found))
+    tag
+}
+/// What a message answers, inside its bubble.
+priv fn quote_box(s: State, mut v: ui.View<Msg>, mut p: Pen, quote: J, text: str, w: f32, photo_w: f32, move jump: Msg, mine: bool, minimal: bool,
+        ink: ui.Color, soft: ui.Color) {
+    let l = p.look
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if mine { hex(0xffffff, 0.16) } else { l.hover }) })
+    let tone = if mine && !minimal { WHITE } else { l.blue }
+    v.stack("q", ui.Box { style: st, ..fixed(w, 46.0) }) { mut v =>
+        v.on_click(move jump)
+        fill(mut v, "bar", 4.0, 4.0, 3.0, 38.0, ui.Style { radius: 2.0, bg: .Some(tone) })
+        let text_w = w - 20.0 - photo_w
+        place(mut v, "n", 13.0, 5.0, text_w, 16.0) { mut v =>
+            say_own(s, mut v, mut p, "t", if quote.b("mine") { "You" } else { or(quote.s("name"), s.t("Reply")) }, 12.0, SEMIBOLD,
+                tone, text_w)
+        }
+        place(mut v, "t", 13.0, 23.0, text_w, 16.0) { mut v => say_own(s, mut v, mut p, "t", text, 12.0, REGULAR, ink, text_w) }
+        if photo_w > 0.0 {
+            place(mut v, "thumb", w - QUOTE_SIDE - 5.0, 5.0, QUOTE_SIDE, QUOTE_SIDE) { mut v => reply_photo(s, mut v, mut p, quote, soft) }
+        }
+    }
+}
+/// A translation or a transcript under a message's text.
+priv fn more_box(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, more: str, open: bool, b: Block, spans: Vec<Span>, w: f32, ink: ui.Color,
+        soft: ui.Color) {
+    let id = m.s("id")
+    v.col("c", ui.Box { w: .Fixed(w), h: .Hug, gap: 4.0 }) { mut v =>
+        let rule = v.style(ui.Style { bg: .Some(wash(ink, 0.16)) })
+        v.rect("r", ui.Box { h: .Fixed(1.0), style: rule })
+        v.row("h", ui.Box { h: .Fixed(20.0), align: .Center, gap: 5.0 }) { mut v =>
+            let moved = m.has("translation")
+            glyph(mut v, "g", if moved { "languages" } else { "captions" }, 13.0, soft)
+            say(s, mut v, mut p, "t", if moved { "Translated · ${m.s("language")}" } else { "Transcript" }, 11.0, REGULAR, soft)
+        }
+        paint(s, mut v, mut p, "t", b, spans)
+        v.row("b", ui.Box { h: .Fixed(21.0), gap: 6.0 }) { mut v =>
+            let look = ButtonLook { kind: .Subtle, ink: soft, size: 11.0, h: 21.0, pad: 3.0 }
+            if more.len() > 420 {
+                button(s, mut v, mut p, "m", if open { "Show less" } else { "Show more" }, look,
+                    set("long:$id", if open { "" } else { "1" }))
+            }
+            if m.has("translation") { button(s, mut v, mut p, "o", "Show original", look, act("msg", "$k untranslate $id")) }
+            button(s, mut v, mut p, "c", "Copy", look, act("copy", more))
+        }
+    }
+}
+/// The page a link in a message leads to.
+priv fn link_card(s: State, mut v: ui.View<Msg>, mut p: Pen, card: J, file: str, about: Block, spans: Vec<Span>, w: f32, h: f32, img_h: f32, back: ui.Color,
+        ink: ui.Color) {
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(back) })
+    v.col("c", ui.Box { style: st, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0, ..fixed(w, h) }) { mut v =>
+        v.on_click(act("link", card.s("url")))
+        if img_h > 0.0 {
+            let nw = px(s, w - 16.0)
+            let nh = px(s, img_h)
+            v.col("i", fixed(w - 16.0, img_h)) { mut v =>
+                if picture(s, mut p, "l|$nw|$nh|$file",
+                        "\"file\":${q(file)},\"w\":$nw,\"h\":$nh,\"cover\":true,\"radius\":${px(s, 6.0)}") is .Some(im) {
+                    v.image("p", ui.Size { w: w - 16.0, h: img_h }, im.0)
+                }
+            }
+        }
+        say_own(s, mut v, mut p, "t", card.s("title"), 12.0, SEMIBOLD, ink, w - 16.0)
+        if !about.rows.is_empty() { paint(s, mut v, mut p, "d", about, spans) }
+    }
+}
+/// How far a message of one's own got.
+priv fn sent_mark(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, m: J, x: f32, y: f32) {
+    let l = p.look
+    let status = m.s("status")
+    let failed = status == "failed"
+    let sign = match status { "failed" => "circle-alert", "sending" => "clock", "read" | "delivered" => "check-check", _ => return }
+    place(mut v, "state", x, y, 13.0, 13.0) { mut v =>
+        v.stack("b", fixed(13.0, 13.0)) { mut v =>
+            v.on_click(act("msg", "$k status ${m.s("id")}"))
+            glyph(mut v, "g", sign, 13.0, if failed { l.danger } else if status == "read" { l.blue } else { l.hint })
+            let hid = v.scope_id()
+            hint(s, mut v, mut p, if failed { or(m.s("failure"),
+                "Couldn’t send") } else if status == "read" { "Read" } else if status == "delivered" { "Delivered" } else { "Sending…" }, hid, 13.0)
+        }
+    }
+}
+/// One reaction and how many gave it.
+priv fn reaction_pill(s: State, mut v: ui.View<Msg>, mut p: Pen, r: J, w: f32, move react: Msg) {
+    let l = p.look
+    let own = r.s("emoji")
+    let n = r.i("count")
+    let on = r.b("mine")
+    let st = v.style(ui.Style { radius: 11.5, bg: .Some(if on { ui.Color.over_srgb(l.card, l.blue, 0.13) } else { l.panel }), border_w: 1.0,
+        border: .Some(if on { ui.Color.over_srgb(l.paper, l.blue, 0.5) } else { l.paper }), transition: .Curve(M_QUICK) })
+    v.row("b", ui.Box { style: st, align: .Center, justify: .Center, gap: 4.0, ..fixed(w, 23.0) }) { mut v =>
+        v.on_click(move react)
+        if own.starts_with("mxc://") {
+            emoji_image(s, mut v, mut p, "i", own, 16.0)
+        } else {
+            say_own(s, mut v, mut p, "e", own, 13.0, REGULAR, l.ink)
+        }
+        if n > 1 { say(s, mut v, mut p, "n", "$n", 13.0, REGULAR, l.ink) }
+        let hid = v.scope_id()
+        if v.hover_within(hid) { hint(s, mut v, mut p, std.text.join(r.strs("names"), ", "), hid, 23.0) }
+    }
+}
+priv fn message(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, c: Draft, room: J, m: J, key: str, tools: ui.Id = ui.Id.none(),
+        scrolling: bool = false) -> MessageLayout {
+    let l = p.look
+    let pr = s.pref()
+    let id = m.s("id")
+    let k = t.key
+    let width = t.w
+    let mine = m.b("mine")
+    let union = room.b("union")
+    let grouped = (room.b("group") || union && room.b("deriveNames")) && !mine
+    let kind = m.s("kind")
+    let time = m.i("time")
+    let life = m.i("lifetime")
+    let show_time = (pr.b("timestamps") || life > 0) && time > 0
+    let picked = c.selection.contains(id)
+    let chosen = c.highlight == id || picked
+    if !chosen && m.has("pile") { for x in m.strs("pile") { if c.highlight == x || c.selection.contains(x) { chosen = true } } }
+    let failed = m.s("status") == "failed"
+    let pending = id.starts_with("~")
+    let locked = kind == "locked"
+    let limited = kind == "limited"
+    let deleted = m.b("redacted") && !limited
+    if deleted && !pr.b("showDeleted") { v.spacer(key, .Fill, .Fixed(0.0)); return MessageLayout { h: 0.0 } }
+    if m.b("piled") { v.spacer(key, .Fill, .Fixed(0.0)); return MessageLayout { h: 0.0 } }
+    let piled = m.has("pile")
+    let is_poll = kind == "poll"
+    let media = !m.s("src").is_empty() && !locked && !deleted
+    let pic = among(kind, "image sticker video") && media
+    let apart = media && media_apart(m)
+    let plain = plain_of(m)
+    let count = if media || is_poll || deleted || locked || plain.len() > 160 { 0 } else { emoji_count(plain) }
+    let emoji = count > 0 && count <= 5
+    let quote = m.get("quote")
+    let quoted = quote.has("id")
+    let caption = m.s("caption")
+    let minimal = piled || emoji && !quoted || pic && caption.is_empty() && !quoted && !grouped
+    let has_body = !limited && !is_poll && (!media || !caption.is_empty())
+    let start = m.b("groupStart")
+    let end = m.b("groupEnd")
+    let top: f32 = if m.b("newDay") { 38.0 } else if start { 7.0 } else { 2.0 }
+    let left: f32 = if mine { 20.0 } else if grouped { 50.0 } else if union { 36.0 } else { 20.0 }
+    let most = max(100.0, min(586.0, min(width * 0.72, width - left - 58.0)))
+    let pad: f32 = if minimal { 0.0 } else { 11.0 }
+    let rise: f32 = if minimal { 0.0 } else { 8.0 }
+    let accent = parse_color(room.s("accent"), l.accent)
+    let ink = if mine && !minimal { WHITE } else { l.ink }
+    let soft = if mine && !minimal { hex(0xffffff, 0.82) } else { l.hint }
+    let size: f32 = if room.i("fontSize") > 0 { room.i("fontSize").to_f32() } else if pr.i("textSize") > 0 { pr.i("textSize").to_f32() } else { 13.0 }
+    let clock = s.clock()
+    let wall = or(room.s("wallpaper"), pr.s("wallpaper"))
+    let row_id = v.scope_id().child(key)
+    let near = !scrolling && (v.hover_within(row_id.child("bubble")) || v.hover_within(tools))
+
+    if kind == "membership" {
+        return notice(s, mut v, mut p, key, m, plain, width, top, wall, show_time)
+    }
+
+    // Everything inside the bubble, measured first.
+    let room_w = most - pad * 2.0
+    let stamp = tr(s, mut p, "${if life > 0 { "◴ ${elapsed(life)} · " } else { "" }}${if m.b("blast") { "Blast · " } else { "" }}${if m.b("edited") { "edited · " } else { "" }}${clock.time(time)}")
+    let stamp_w = if show_time { min(room_w, std.f32.ceil(span_of(mut v, p, stamp, 11.0, REGULAR))) } else { 0.0 }
+    let meta = if show_time && !minimal { stamp_w + 8.0 } else { 0.0 }
+    let html = m.s("html")
+    let is_rich = (!emoji || m.has("spoiler")) && !locked && !deleted
+        && (!html.is_empty() || plain.contains("http://") || plain.contains("https://") || plain.contains("mailto:"))
+    let rich_tag = if is_rich && has_body { rich_of(s, mut p, m, plain, html) } else { "" }
+    let selecting = c.sel_id == id
+    // Only the text target of a press needs hit positions. A probe for a
+    // wheel, hover or some other message can use the normal layout cache.
+    let want_carets = selecting || match v.input_request {
+        .Some(req) => req.event.kind is .Down { button: _, clicks: _ }
+            && req.key == row_id.child("bubble").child("in").child("b").child("body").child("in").child("t").bits
+        .None => false
+    }
+    let slant = deleted || locked || kind == "emote"
+    let text_size = if emoji { 37.0 } else { size }
+    let link_ink = if mine { WHITE } else if l.dark { hex(0x81aeff) } else { hex(0x0046d1) }
+    let bkey = if want_carets { "msgc:$k:$id" } else { "msg:$k:$id" }
+    let body = if has_body {
+        body_of(s, mut v, mut p, bkey, id, plain, rich_tag, text_size, room_w, if deleted || locked { soft } else { ink }, link_ink,
+            if slant { ITALIC } else { REGULAR }, want_carets, apart)
+    } else {
+        Body {}
+    }
+    let multi = body.wrapped || plain.contains("\n") || body.paras.len() > 1 || body.w + meta > room_w
+    let line_w = if !has_body { if minimal { 0.0 } else { stamp_w } } else if body.wrapped { room_w } else { min(body.w + meta, room_w) }
+    if has_body && pr.b("balance") && body.wrapped && !plain.contains("\n") && body.paras.len() == 1 {
+        let natural: f32 = 0.0
+        for r in body.paras[0].block.rows { natural += r.w }
+        let lines = max(1.0, std.f32.ceil(natural / room_w))
+        line_w = min(room_w, std.f32.ceil(natural / lines) + size * 2.0)
+        let bbkey = if want_carets { "msgbc:$k:$id" } else { "msgb:$k:$id" }
+        body = body_of(s, mut v, mut p, bbkey, id, plain, rich_tag, text_size, line_w, if deleted || locked { soft } else { ink }, link_ink,
+            if slant { ITALIC } else { REGULAR }, want_carets, apart)
+    }
+    let name = m.s("name")
+    let show_name = grouped && start
+    let name_w = if show_name { std.f32.ceil(span_of(mut v, p, name, 11.0, SEMIBOLD)) } else { 0.0 }
+    let quote_flat = if quoted { quote_line(s, quote) } else { "" }
+    let photo_w = if quoted && quoted_photo(quote) { QUOTE_SIDE + 6.0 } else { 0.0 }
+    let quote_w = if quoted { min(300.0, photo_w + max(106.0, span_of(mut v, p, quote_flat, 12.0, REGULAR) + 24.0)) } else { 0.0 }
+    let sp: (f32, f32) = if limited {
+        (min(most - 22.0, 198.0), 43.0)
+    } else if is_poll {
+        (min(most - 22.0, 305.0), 0.0)
+    } else if piled {
+        pile_size(s, k, m, most)
+    } else if media {
+        media_size(m, if apart { most } else { room_w }, apart)
+    } else {
+        (0.0, 0.0)
+    }
+    if is_poll { sp.1 = poll(s, mut v, mut p, k, m, sp.0, accent, false) }
+    let more = or(m.s("translation"), m.s("transcript"))
+    let more_open = s.on("long:$id")
+    let more_text = if more.len() > 420 && !more_open { "${more[0..more.floor_char_boundary(418)]}…" } else { more.clone() }
+    let card = m.get("link")
+    let has_card = !card.s("url").is_empty() && pr.b("embeds")
+    let card_w = if has_card { min(most - 22.0, 310.0) } else { 0.0 }
+    let inner = max(max(max(if apart { 0.0 } else { name_w }, quote_w), max(if apart { 0.0 } else { sp.0 }, line_w)),
+        max(card_w, if more.is_empty() { 0.0 } else { min(360.0, most - 22.0) }))
+    // The bubble around the text, and everything the message covers.
+    let tw = std.f32.ceil(min(most, max(28.0, inner + pad * 2.0)))
+    let bw = if apart { min(most, std.f32.ceil(max(tw, max(sp.0, name_w + pad * 2.0)))) } else { tw }
+    let tx = if mine { bw - tw } else { 0.0 }
+    let iw = tw - pad * 2.0
+    let own_line = multi && meta > 0.0 && !has_stamp_space(body, iw - meta)
+    let line_h = if has_body {
+        max(if emoji { 45.0 } else { 18.0 }, body.h) + (if own_line { 15.0 } else { 0.0 })
+    } else if show_time && !minimal {
+        14.0
+    } else {
+        0.0
+    }
+    let more_spans: Vec<Span> = [Span { text: more_text, color: ink }]
+    let more_b = if more.is_empty() { Block {} } else { p.block(mut v, "more:$k:$id", more_spans, size, iw) }
+    let more_h = if more.is_empty() { 0.0 } else { 1.0 + 4.0 + 20.0 + 4.0 + more_b.h() + 4.0 + 21.0 }
+    // The link card: an optional picture, a title and up to three lines.
+    let about = card.s("description")
+    let about_spans: Vec<Span> = [Span { text: about.clone(), color: soft }]
+    let about_b = if has_card && !about.is_empty() { p.block(mut v, "card:$k:$id", about_spans, 12.0, iw - 16.0, 3) } else { Block {} }
+    let card_img = if has_card && pr.b("autoMedia") && !card.s("image").is_empty() { card_file(s, mut p, m, card.s("image")) } else { "" }
+    let img_h = if card_img.is_empty() { 0.0 } else { std.f32.round(min(165.0, (iw - 16.0) * 0.52)) }
+    let card_h = if has_card {
+        12.0 + (if img_h > 0.0 { img_h + 4.0 } else { 0.0 }) + 15.0 + (if about_b.rows.is_empty() { 0.0 } else { about_b.h() + 4.0 })
+    } else {
+        0.0
+    }
+
+    let y = if apart { 0.0 } else { rise }
+    let at_name = y
+    if show_name { y += 16.0 }
+    let at_media = y
+    if apart { y += sp.1 + 2.0 }
+    let at_back = if apart { y } else { 0.0 }
+    if apart { y += rise }
+    let at_quote = y
+    if quoted { y += 48.0 }
+    let at_special = y
+    if sp.1 > 0.0 && !apart { y += sp.1 + (if line_h > 0.0 { 5.0 } else { 2.0 }) }
+    let at_line = y
+    if line_h > 0.0 { y += line_h + 2.0 }
+    let at_more = y
+    if more_h > 0.0 { y += more_h + 2.0 }
+    let at_card = y
+    if card_h > 0.0 { y += card_h + 2.0 }
+    let bh = max(30.0, y - 2.0 + rise)
+    let bx = if mine { width - bw - (if union { 36.0 } else { 20.0 }) } else { left }
+
+    // What hangs below it.
+    let marks = if piled { m.list("pileMarks") } else if m.has("reactions") { m.list("reactions") } else { [] }
+    let pills: Vec<(f32, f32, f32)> = []
+    let below: f32 = 0.0
+    if !marks.is_empty() {
+        let px0: f32 = 0.0
+        let py: f32 = 0.0
+        for r in marks {
+            let n = r.i("count")
+            let tw = if n > 1 { v.measure_text("$n", font(13.0, REGULAR)) + 4.0 } else { 0.0 }
+            let own = r.s("emoji")
+            let ew = if own.starts_with("mxc://") || has_emoji(own) { 17.0 } else { v.measure_text(own, font(13.0, REGULAR)) }
+            let w = std.f32.ceil(ew + tw + 13.0)
+            if px0 + w > most && px0 > 0.0 { px0 = 0.0; py += 25.0 }
+            pills.push((px0, py, w))
+            px0 += w + 2.0
+        }
+        below += py + 20.0
+    }
+    let replies = m.i("replyCount")
+    let threads = c.root.is_empty() && (replies > 0 || !m.s("thread").is_empty())
+    let at_thread = bh + (if marks.is_empty() { 3.0 } else { below + 3.0 })
+    if threads { below += 26.0 }
+    let alarm = m.get("messageReminder").has("due") && !deleted
+    let at_alarm = if threads { at_thread + 26.0 } else { at_thread }
+    if alarm { below += 28.0 }
+    let h = std.f32.ceil(top + bh + below)
+
+    v.stack(key, ui.Box { h: .Fixed(h) }) { mut v =>
+        if chosen {
+            let cs = v.style(ui.Style { fade_enter: true, transition: .Curve(M_SMOOTH) })
+            place_styled(mut v, "on", 4.0, 0.0, width - 8.0, h, cs) { mut v =>
+                v.rect("r", ui.Box { style: v.style(ui.Style { radius: 8.0, bg: .Some(wash(l.blue, 0.1)) }), ..fixed(width - 8.0, h) })
+            }
+        }
+        if m.b("newDay") { day_mark(s, mut v, mut p, clock.day(if time > 0 { time } else { s.now }), width, wall) }
+        if grouped && end && !c.choosing {
+            place(mut v, "face", 8.0, top + bh - 34.0, 34.0, 34.0) { mut v =>
+                v.stack("b", fixed(34.0, 34.0)) { mut v =>
+                    v.on_click(act("person", "{\"id\":${q(m.s("sender"))},\"name\":${q(name)},\"avatar\":${q(m.s("avatar"))}}"))
+                    avatar(s, mut v, mut p, "a", Face { label: name.clone(), url: m.s("avatar"), size: 34.0 })
+                }
+            }
+        }
+        if union && end && !c.choosing {
+            place(mut v, "net", if mine { bx + bw + 5.0 } else { bx - 24.0 }, top + bh - 19.0, 18.0, 18.0) { mut v =>
+                v.stack("b", fixed(18.0, 18.0)) { mut v =>
+                    v.on_click(act("msg", "$k quote $id"))
+                    network(s, mut v, mut p, "n", or(m.s("network"), "beeper"), 18.0)
+                    let hid = v.scope_id()
+                    hint(s, mut v, mut p, or(room_of(s, m.s("room")).s("service"), "Beeper"), hid, 18.0)
+                }
+            }
+        }
+        place(mut v, "bubble", bx, top, bw, bh) { mut v =>
+            v.stack("b", fixed(bw, bh)) { mut v =>
+                if !minimal {
+                    let color = if mine { accent } else { l.bubble }
+                    let th = bh - at_back
+                    let r = min(if apart { 17.0 } else { 15.0 }, th / 2.0)
+                    let patch = min(tw, r + 6.0)
+                    fill(mut v, "back", tx, at_back, tw, th, ui.Style { radius: r, bg: .Some(color) })
+                    // Corners that meet a neighbour's bubble are tighter.
+                    let cx = if mine { bw - patch } else { 0.0 }
+                    if !start && !apart { fill(mut v, "c1", cx, 0.0, patch, min(bh, r + 6.0), ui.Style { radius: 5.0, bg: .Some(color) }) }
+                    if !end { fill(mut v, "c2", cx, bh - min(th, r + 6.0), patch, min(th, r + 6.0), ui.Style { radius: 5.0, bg: .Some(color) }) }
+                }
+                v.stack("touch", fixed(bw, bh)) { mut _v => {} }
+                if piled { context(mut v, p.roll, "pileMenu", "$k $id") } else { touch(mut v, p.roll, k, m, c.choosing, locked, failed) }
+                if show_name {
+                    let base = avatar_color(name)
+                    place(mut v, "name", pad, at_name, bw - pad * 2.0, 14.0) { mut v =>
+                        say_own(s, mut v, mut p, "t", name, 11.0, SEMIBOLD,
+                            if l.dark { ui.Color.over_srgb(base, WHITE, 0.45) } else { ui.Color.over_srgb(base, hex(0), 0.24) }, bw - pad * 2.0)
+                    }
+                }
+                if quoted {
+                    place(mut v, "quote", tx + pad, at_quote, iw, 46.0) { mut v =>
+                        quote_box(s, mut v, mut p, quote, quote_flat, iw, photo_w, act("msg", "$k jump $id", quote.raw), mine, minimal, ink, soft)
+                    }
+                }
+                if apart {
+                    place(mut v, "special", if mine { bw - sp.0 } else { 0.0 }, at_media, sp.0, sp.1) { mut v =>
+                        attachment(s, mut v, mut p, k, m, sp.0, sp.1, ink, soft, true)
+                    }
+                } else if sp.1 > 0.0 {
+                    place(mut v, "special", pad, at_special, iw, sp.1) { mut v =>
+                        if limited { limited_card(s, mut v, mut p, m, sp.0, ink, soft) }
+                        else if is_poll { let _ = poll(s, mut v, mut p, k, m, sp.0, accent, true) }
+                        else if piled { pile_view(s, mut v, mut p, k, m, most, c) }
+                        else { attachment(s, mut v, mut p, k, m, sp.0, sp.1, ink, soft) }
+                    }
+                }
+                if has_body {
+                    let line = if multi { iw } else { iw - meta }
+                    let dy = if body.h < 18.0 { std.f32.round((18.0 - body.h) / 2.0) } else { 0.0 }
+                    place(mut v, "body", tx + pad, at_line, line, body.h + dy * 2.0) { mut v =>
+                        v.stack("t", ui.Box { pad: ui.Insets { top: dy }, ..fixed(line, body.h + dy * 2.0) }) { mut v =>
+                            if selecting { p.picked.push((k.clone(), body.text.clone())) }
+                            draw_body(s, mut v, mut p, body, line, if selecting { min(c.sel_from, c.sel_to) } else { 0 },
+                                if selecting { max(c.sel_from, c.sel_to) } else { 0 }, ink)
+                        }
+                        text_input(s, mut v, p.roll, k, m, body, dy, c, locked, failed)
+                    }
+                }
+                if show_time && !minimal {
+                    place(mut v, "stamp", tx + tw - pad - stamp_w, at_line + line_h - 15.0, stamp_w + 1.0, 14.0) { mut v =>
+                        say_own(s, mut v, mut p, "t", stamp, 11.0, REGULAR, soft, stamp_w)
+                    }
+                }
+                if more_h > 0.0 {
+                    place(mut v, "more", tx + pad, at_more, iw, more_h) { mut v =>
+                        more_box(s, mut v, mut p, k, m, more, more_open, more_b, more_spans, iw, ink, soft)
+                    }
+                }
+                if card_h > 0.0 {
+                    place(mut v, "card", tx + pad, at_card, iw, card_h) { mut v =>
+                        link_card(s, mut v, mut p, card, card_img, about_b, about_spans, iw, card_h, img_h, if mine { hex(0, 0.19) } else { l.hover }, ink)
+                    }
+                }
+            }
+        }
+        if mine && (failed || pr.b("receiptIcons")) { sent_mark(s, mut v, mut p, k, m, width - 17.0, top + bh - 17.0) }
+        for i in 0..pills.len() {
+            let r = marks[i]
+            let at = pills[i]
+            let rw = v.style(ui.Style { fade_enter: true, transition: .Curve(M_POP) })
+            let rx = if mine { bx + bw - 6.0 - at.0 - at.2 } else { bx + 5.0 + at.0 }
+            place_styled(mut v, "r$i", rx, top + bh - 3.0 + at.1, at.2, 23.0, rw) { mut v =>
+                reaction_pill(s, mut v, mut p, r, at.2, act("msg", "$k react ${or(r.s("of"), id)}", r.s("emoji")))
+            }
+        }
+        if threads {
+            let unread = m.i("threadUnread")
+            let text = tr(s, mut p, if replies > 0 { "${if replies == 1 { "1 reply" } else { "$replies replies" }}${if unread > 0 { " · $unread unread" } else { "" }}" } else { "View thread" })
+            let w = std.f32.ceil(span_of(mut v, p, text, 12.0, MEDIUM)) + 32.0
+            place(mut v, "thread", if mine { bx + bw - w } else { bx }, top + at_thread, w, 23.0) { mut v =>
+                button(s, mut v, mut p, "b", text,
+                    ButtonLook { own: true, kind: .Subtle, glyph: "messages-square", icon: 13.0, h: 23.0, size: 12.0, pad: 6.0, w },
+                    act("msg", "$k thread $id"))
+            }
+        }
+        if alarm {
+            let text = clock.when(m.get("messageReminder").i("due"))
+            let w = std.f32.ceil(span_of(mut v, p, text, 12.0, MEDIUM)) + 36.0
+            place(mut v, "alarm", if mine { bx + bw - w } else { bx }, top + at_alarm, w, 25.0) { mut v =>
+                button(s, mut v, mut p, "b", text, ButtonLook { kind: .Subtle, glyph: "alarm-clock", h: 25.0, size: 12.0, pad: 6.0, w },
+                    act("msg", "$k remind $id"))
+            }
+        }
+        if c.choosing && !piled {
+            place(mut v, "pick", 5.0, top + bh / 2.0 - 9.5, 19.0, 19.0) { mut v =>
+                pick_mark(mut v, l, picked, 19.0)
+            }
+        }
+    }
+    let always = chosen && pr.b("selectedReactions") && !near
+    let buttons = (near || always) && !c.choosing && !pending && !deleted && !locked
+    MessageLayout { h, bubble: ui.Rect { x: bx, y: top, w: bw, h: bh }, buttons, always, stamp: if minimal && show_time && near { stamp } else { "" }, stamp_w,
+        beside: if !apart { -1.0 } else if tw > sp.0 { at_back + (bh - at_back) / 2.0 } else { at_media + sp.1 / 2.0 } }
+}
+
+priv fn message_tools(s: State, mut v: ui.View<Msg>, mut p: Pen, t: Talk, room: J, m: J, layout: MessageLayout, y: f32, view: f32) {
+    let b = layout.bubble
+    let bottom = y + b.y + b.h
+    if !layout.stamp.is_empty() && bottom >= 22.0 && bottom <= view {
+        let w = layout.stamp_w + 10.0
+        let ow = v.style(ui.Style { fade_enter: true, transition: .Curve(M_QUICK) })
+        let st = v.style(ui.Style { radius: 9.0, bg: .Some(hex(0, 0.6)) })
+        place_styled(mut v, "over", max(4.0, b.x + b.w - w - 4.0), bottom - 22.0, w, 18.0, ow) { mut v =>
+            v.row("b", ui.Box { style: st, ..centred(w, 18.0) }) { mut v => say_own(s, mut v, mut p, "t", layout.stamp, 11.0, REGULAR, WHITE, layout.stamp_w) }
+        }
+    }
+    if layout.buttons && bottom > 0.0 && y + b.y < view {
+        let mid = if layout.beside >= 0.0 { std.f32.round(y + b.y + layout.beside) } else { std.f32.round((max(0.0, y + b.y) + min(bottom, view)) / 2.0) }
+        quick(s, mut v, mut p, t.key, room, m, b.x, b.w, clamp(mid, 14.0, view - 14.0), t.w, m.b("mine"), layout.always)
+    }
+}
+priv fn card_file(s: State, mut p: Pen, m: J, image: str) -> str {
+    if s.files.lookup("m:$image") is .Some(f) { return f }
+    p.wants.push(.Card { room: m.s("room"), id: m.s("id"), key: image.clone() })
+    ""
+}
+/// A custom emoji from the network.
+priv fn emoji_image(s: State, mut v: ui.View<Msg>, mut p: Pen, key: str, src: str, side: f32) {
+    let file = file_of(s, mut p, src)
+    let n = px(s, side)
+    v.col(key, fixed(side, side)) { mut v =>
+        if !file.is_empty() {
+            if picture(s, mut p, "i|$n|$file", "\"file\":${q(file)},\"w\":$n,\"h\":$n") is .Some(im) { v.image("p", ui.Size { w: side, h: side }, im.0) }
+        }
+    }
+}
+priv fn day_mark(s: State, mut v: ui.View<Msg>, mut p: Pen, text: str, width: f32, wall: str) {
+    let w = std.f32.ceil(span_of(mut v, p, text, 11.0, SEMIBOLD)) + 18.0
+    let st = v.style(ui.Style { radius: 12.0, bg: if wall.is_empty() { .None } else { .Some(p.look.paper) } })
+    place(mut v, "day", std.f32.round((width - w) / 2.0), 7.0, w, 24.0) { mut v =>
+        v.row("d", ui.Box { style: st, ..centred(w, 24.0) }) { mut v => say(s, mut v, mut p, "t", text, 11.0, SEMIBOLD, p.look.hint) }
+    }
+}
+/// Presses on a bubble itself.
+priv fn touch(mut v: ui.View<Msg>, roll: str, k: str, m: J, choosing: bool, locked: bool, failed: bool) {
+    let id = m.s("id")
+    let place = if m.s("kind") == "location" { m.s("geo") } else { "" }
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks } => if clicks == 1 && !place.is_empty() && !choosing && !locked && button is .Left { .Send(act("link", place)) } else {
+            pressed(k, id, e, button, clicks, choosing, locked, failed, act("msg", "$k unselect $id"))
+        }
+        _ => rolled(roll, e.kind)
+    } }
+}
+/// What a press on a message does; `plain` is what a single click does.
+priv fn pressed(k: str, id: str, e: ui.InputEvent, button: ui.Button, clicks: u32, choosing: bool, locked: bool, failed: bool,
+        move plain: Msg) -> ui.Reply<Msg> {
+    if button is .Right { return .Send(at_pointer("msgMenu", "$k $id", e)) }
+    if button is .Middle { return .Pass }
+    .Send(if choosing { act("msg", "$k toggle $id") }
+        else if locked { push("showUnlock") }
+        else if clicks == 2 { act("msg", "$k double $id", "${e.rect.x + e.x} ${e.rect.y + e.y}") }
+        else if clicks == 1 && failed { at_pointer("msgMenu", "$k $id", e) }
+        else { move plain })
+}
+/// Selecting a message's text with the pointer.
+priv fn text_input(s: State, mut v: ui.View<Msg>, roll: str, k: str, m: J, b: Body, dy: f32, c: Draft, locked: bool, failed: bool) {
+    let id = m.s("id")
+    let choosing = c.choosing
+    let dragging = c.sel_id == id && c.sel_drag
+    let last = c.sel_to
+    v.on_input() { move e => match e.kind {
+        .Down { button, clicks } => pressed(k, id, e, button, clicks, choosing, locked, failed, act("msg", "$k select $id", "${b.hit(e.x, e.y - dy)}"))
+        .Move => if dragging { let at = b.hit(e.x, e.y - dy); if at != last { .Send(act("msg", "$k extend $id", "$at")) } else { .Pass } } else { .Pass }
+        .Up { button: _ } => if dragging { .Send(act("msg", "$k selected $id")) } else { .Pass }
+        _ => rolled(roll, e.kind)
+    } }
+}
+priv fn limited_card(s: State, mut v: ui.View<Msg>, mut p: Pen, m: J, w: f32, ink: ui.Color, soft: ui.Color) {
+    let l = p.look
+    let limit = m.get("limit")
+    let left = limit.i("remaining")
+    let mine = m.b("mine")
+    let can = left > 0 && !mine
+    let kind = or(limit.s("kind"), "image")
+    v.row("limited", ui.Box { align: .Center, gap: 9.0, ..fixed(w, 43.0) }) { mut v =>
+        if can { v.on_click(act("limited", "${m.s("room")} ${m.s("id")}")) }
+        let st = v.style(ui.Style { radius: 18.0, bg: .Some(if mine { hex(0xffffff, 0.21) } else { l.selected }) })
+        v.col("i", ui.Box { style: st, ..centred(36.0, 36.0) }) { mut v =>
+            glyph(mut v, "g", if can { if kind == "image" { "image" } else { "play" } } else { "eye-off" }, 18.0, if mine { WHITE } else { l.blue })
+        }
+        v.col("t", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            say(s, mut v, mut p, "a", if kind == "audio" { "Voice message" } else if kind == "video" { "Video" } else { "Photo" }, 13.0, SEMIBOLD,
+                ink, w - 46.0)
+            say(s, mut v, mut p, "b", if left == 0 { "Expired" } else if mine { "Sent" } else if left > 1 { "$left views left" } else if limit.i("duration") > 0 { "View for ${elapsed(limit.i("duration"))}" } else { "View once" }, 12.0, REGULAR, soft, w - 46.0)
+        }
+    }
+}
+/// Reply and react buttons beside the message under the pointer.
+priv fn quick(s: State, mut v: ui.View<Msg>, mut p: Pen, k: str, room: J, m: J, bx: f32, bw: f32, mid: f32, width: f32, mine: bool, always: bool) {
+    let l = p.look
+    let id = m.s("id")
+    let can_reply = available(s, room, m, "reply")
+    let can_react = available(s, room, m, "reaction")
+    let n: f32 = (if can_reply { 28.0 } else { 0.0 }) + (if can_react { 28.0 } else { 0.0 })
+    if n == 0.0 { return }
+    // The hit area touches the bubble so the pointer can cross without a dead gap.
+    let ax = if mine { bx - n } else { bx + bw }
+    let fast = s.pref().b("quickReactions")
+    let look = IconLook { size: 28.0, icon: 16.0, ink: l.hint, hint: "Reply" }
+    let aw = v.style(ui.Style { fade_enter: true, transition: .Curve(M_QUICK) })
+    place_styled(mut v, "acts", ax, mid - 14.0, n, 28.0, aw) { mut v =>
+        v.row("r", ui.Box { w: .Hug, h: .Fixed(28.0) }) { mut v =>
+            if can_reply { icon_button(s, mut v, mut p, "reply", "reply", look, act("msg", "$k reply $id")) }
+            if can_react {
+                p.smile = v.scope_id().child("react")
+                p.smile_of = id.clone()
+                menu_button(s, mut v, mut p, "react", "smile-plus", IconLook { hint: if fast { "" } else { "React" }, ..look }, "reactAt", "$k $id")
+            }
+        }
+    }
+    if !can_react || !fast { return }
+    let smile_x = ax + n - 28.0
+    let on_strip = v.hover_within(v.scope_id().child("strip"))
+    let over = v.hover_within(p.smile) && p.smile_of == id
+    if over || on_strip || always {
+        let own = room.get("features").strs("allowed_reactions")
+        let list = if own.is_empty() { fast_emoji(s) } else { own.slice(0, min(6, own.len())) }
+        let w = (list.len().to_f32() + 1.0) * 30.0 + 10.0
+        let x = clamp(smile_x + 14.0 - w / 2.0, 4.0, width - w - 4.0)
+        let sw_ = v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true, enter_dy: 6.0, transition: .Curve(M_POP) })
+        let st = v.style(ui.Style { radius: 19.0, bg: .Some(l.card), border_w: 1.0, border: .Some(l.rule), overlay: true, blocks_input: false,
+            ..shadowed(l, 12.0) })
+        let below = mid < 52.0
+        v.col("strip", ui.Box { w: .Fixed(x + w), h: .Fixed(if below { mid + 48.0 } else { mid - 10.0 }), pad: ui.Insets { left: x }, justify: .End,
+                style: sw_ }) { mut v =>
+            v.row("b", ui.Box { style: st, ..centred(w, 38.0) }) { mut v =>
+                for i in 0..list.len() {
+                    let e = list[i]
+                    let one = v.style(ui.Style { radius: 15.0, hover_bg: .Some(l.hover) })
+                    v.col_ix(i, ui.Box { style: one, ..centred(30.0, 30.0) }) { mut v =>
+                        v.on_click(act("msg", "$k react $id", e))
+                        say_own(s, mut v, mut p, "e", e, 17.0, REGULAR, l.ink)
+                    }
+                }
+                menu_button(s, mut v, mut p, "plus", "plus", IconLook { size: 30.0, round: 15.0, icon: 17.0, hint: "More emoji" }, "reactAt", "$k $id")
+            }
+        }
+    }
+}

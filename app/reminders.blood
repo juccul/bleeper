@@ -1,0 +1,215 @@
+namespace bleeper
+
+// The Reminders space: one row for every reminder, those that are due first.
+
+pub struct Alarm { id: str, room: str, event: str = "", at: i64 = 0, body: J = J {}, asleep: bool = false }
+/// Every reminder and snoozed chat, in the order that was chosen.
+priv fn alarms(s: State) -> Vec<Alarm> {
+    let out: Vec<Alarm> = []
+    for m in s.prop("chat.reminders").items() { out.push(Alarm { id: "m:${m.s("id")}", room: m.s("room"), event: m.s("id"), at: m.i("due"), body: m.clone() }) }
+    for r in all_rooms(s) {
+        if !r.s("mergedInto").is_empty() { continue }
+        if r.i("reminder") != 0 { out.push(Alarm { id: "r:${r.s("id")}", room: r.s("id"), at: r.i("reminder") }) }
+        if r.i("snooze") != 0 { out.push(Alarm { id: "s:${r.s("id")}", room: r.s("id"), at: r.i("snooze"), asleep: true }) }
+    }
+    let order = s.pref().s("remindersOrder")
+    out.sort_by() { a, b =>
+        let (x, y) = if order == "oldest" || order == "newest" { (alarm_sent(s, a), alarm_sent(s, b)) } else { (a.at, b.at) }
+        if order == "most" || order == "newest" { y.cmp(x) } else { x.cmp(y) }
+    }
+    if s.pref().s("remindersBy") == "none" { return out }
+    let due: Vec<Alarm> = [a.clone() for a in out if a.at <= s.now]
+    for a in out { if a.at > s.now { due.push(a.clone()) } }
+    due
+}
+priv fn alarm_sent(s: State, a: Alarm) -> i64 { if a.body.i("time") > 0 { a.body.i("time") } else { room_of(s, a.room).i("time") } }
+priv fn alarm_head(s: State, list: Vec<Alarm>, i: u64) -> str {
+    if s.pref().s("remindersBy") == "none" { return "" }
+    let due = list[i].at <= s.now
+    if i > 0 && (list[i - 1].at <= s.now) == due { "" } else if due { "Due" } else { "Upcoming" }
+}
+/// Whether the chat list is showing reminders one by one.
+priv fn listing_alarms(s: State) -> bool { space_id(s) == "reminders" && s.app.view.filter.is_empty() && !s.on("selecting") }
+priv fn alarm_rows(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32, h: f32) {
+    let l = p.look
+    let list = alarms(s)
+    let inner = w - 20.0
+    let rh = row_h(s)
+    let heads: Vec<str> = [alarm_head(s, list, i) for i in 0..list.len()]
+    let tall: Vec<f32> = [rh + (if t.is_empty() { 0.0f32 } else { 28.0f32 }) for t in heads]
+    tall.push(10.0)
+    let rows = list_of(tall)
+    v.col("rows", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0 } }) { mut v =>
+        list_view(s, mut v, mut p, "alarms", inner + 8.0, h, mut rows) { mut v, mut p, i =>
+            if i < list.len() {
+                v.col("c", ui.Box { w: .Fixed(inner), h: .Hug }) { mut v =>
+                    if !heads[i].is_empty() {
+                        v.row("h", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets { left: 10.0, top: 4.0 } }) { mut v =>
+                            say(s, mut v, mut p, "t", heads[i], 12.0, SEMIBOLD, l.hint)
+                        }
+                    }
+                    alarm_row(s, mut v, mut p, list[i], inner, rh)
+                }
+            }
+        }
+    }
+}
+priv fn alarm_row(s: State, mut v: ui.View<Msg>, mut p: Pen, a: Alarm, w: f32, h: f32) {
+    let l = p.look
+    let e = room_of(s, a.room)
+    let compact = s.pref().b("compact")
+    let size: f32 = if compact { 34.0 } else { 46.0 }
+    let on = s.app.view.selected == a.room && s.var("alarm") == a.id
+    let node = v.scope_id().child("row")
+    let hover = v.hover_within(node)
+    if hover && p.hands { p.cursor = .Pointer }
+    let back = if on { selected_row(l) } else if hover { tint(l.sidebar, l.hover) } else { l.sidebar }
+    let st = v.style(ui.Style { radius: 11.0, bg: .Some(if back == l.sidebar { CLEAR } else { back }), transition: .Curve(M_QUICK) })
+    let who = if a.body.b("mine") { "You" } else { a.body.s("name") }
+    let split = !who.is_empty() && (e.b("group") || a.body.b("mine"))
+    let title = if split { who } else { e.s("title") }
+    let text = flat(if a.asleep { s.t("Snoozed") } else if a.event.is_empty() { s.tongue.preview(e.s("kind"), e.s("preview")) } else { a.body.s("body") })
+    let late = a.at <= s.now
+    let c = s.clock()
+    let stamp = if c.days(a.at) == -1 { s.t("Tomorrow") } else { c.stamp(a.at) }
+    let x = 8.0 + size + (if compact { 8.0 } else { 10.0 })
+    let room = w - x - 8.0
+    let sw = std.f32.ceil(span_of(mut v, p, stamp, 11.0, REGULAR)) + 17.0
+    let doing = hover && !a.asleep
+    v.stack("row", ui.Box { style: st, ..fixed(w, h) }) { mut v =>
+        place(mut v, "a", 8.0, std.f32.round((h - size) / 2.0), size, size) { mut v =>
+            if split && !a.body.b("mine") {
+                avatar(s, mut v, mut p, "a", Face { label: a.body.s("name"), url: a.body.s("avatar"), size, back })
+            } else {
+                avatar(s, mut v, mut p, "a", face_of_row(e, size, back))
+            }
+        }
+        v.col("t", ui.Box { h: .Fill, justify: .Center, gap: 1.0, pad: ui.Insets { left: x } }) { mut v =>
+            v.row("a", ui.Box { w: .Fixed(room), h: .Fixed(18.0), align: .Center, gap: 5.0 }) { mut v =>
+                let used = line_w(s, mut v, mut p, "t", title, if compact { 13.0 } else { 14.0 }, if on { SEMIBOLD } else { MEDIUM }, l.ink, room - sw - 6.0)
+                if split && used < room - sw - 40.0 { say_own(s, mut v, mut p, "in", e.s("title"), 12.0, REGULAR, l.hint, room - sw - used - 12.0) }
+                v.space()
+                if doing {
+                    icon_button(s, mut v, mut p, "done", "check", IconLook { size: 22.0, round: 7.0, icon: 15.0, hint: "Mark as Done" }, act("alarmDone", a.id))
+                }
+                else {
+                    glyph(mut v, "g", if a.asleep { "clock" } else { "alarm-clock" }, 12.0, if late { l.danger } else { l.hint })
+                    say(s, mut v, mut p, "s", stamp, 11.0, REGULAR, if late { l.danger } else { l.hint })
+                }
+            }
+            if s.pref().b("previews") { say_own(s, mut v, mut p, "p", text, 13.0, REGULAR, l.sub, room) }
+        }
+    }
+    let roll = p.roll.clone()
+    let id = a.id.clone()
+    v.on_input() { move ev => match ev.kind {
+        .Down { button, .. } => if button is .Right { .Send(at_pointer("alarm", id, ev)) } else { .Send(act("alarmOpen", id)) }
+        _ => rolled(roll, ev.kind)
+    } }
+}
+priv fn alarm_at(s: State, id: str) -> Alarm { for a in alarms(s) { if a.id == id { return a.clone() } }; Alarm { id: "", room: "" } }
+/// Moves a reminder, or clears it when `at` is zero.
+priv fn alarm_move(mut s: State, a: Alarm, at: i64) needs { Wire } {
+    if a.room.is_empty() { return }
+    if a.asleep { organize_only(mut s, a.room, "snooze", "$at"); return }
+    if a.event.is_empty() { organize_only(mut s, a.room, "remind", "$at", "\"dismiss\":${room_of(s, a.room).b("dismissOnIncoming")}"); return }
+    session_push(mut s, "messageReminder", a.room,
+        if at == 0 { "{\"event\":${q(a.event)},\"ref\":${q(a.body.s("ref"))}}" } else { "{\"event\":${q(a.event)},\"due\":$at,\"ref\":${q(a.body.s("ref"))},\"archive\":false}" })
+}
+priv fn alarm_custom(s: State, a: Alarm) -> Msg {
+    let row = room_of(s, a.room)
+    if a.asleep {
+        act("dialog", "snooze", "{\"row\":${row.raw}}")
+    } else {
+        act("dialog", "remind", if a.event.is_empty() { "{\"row\":${row.raw}}" } else { "{\"row\":${row.raw},\"message\":${a.body.raw}}" })
+    }
+}
+priv fn alarm_act(mut s: State, op: str, a: str, b: str) -> bool needs { Wire } {
+    match op {
+        "alarmOpen" => { let x = alarm_at(s, a); if !x.room.is_empty() { s.set("alarm", a); open_chat(mut s, x.room, x.event) } }
+        "alarmDone" => { let x = alarm_at(s, a); alarm_move(mut s, x, 0) }
+        "alarmMove" => { let x = alarm_at(s, a); let at = number(b); if at > 0 { alarm_move(mut s, x, at) } }
+        "alarmsDone" => for x in alarms(s) {
+            if !x.asleep && (a.is_empty() || x.room == a || room_of(s, a).strs("sources").contains(x.room)) { alarm_move(mut s, x, 0) }
+        }
+        "later" => {
+            // A suggested time for one chat, or for all that are selected.
+            let (what, at) = split_two(a)
+            let ids = json(b).texts()
+            let keep = s.pref().s("remindWhen") != "always"
+            let hide = what == "remind" && at != "0" && s.pref().b("archiveOnRemind")
+            if s.on("selecting") { cancel_selection(mut s) }
+            for id in ids {
+                if ids.len() == 1 { organize(mut s, id, what, at, "\"dismiss\":$keep") } else { organize_only(mut s, id, what, at, "\"dismiss\":$keep") }
+                if hide { organize(mut s, id, "archive", "true") }
+            }
+        }
+        "labelFlip" => {
+            let ids = json(b).texts()
+            let on = label_on(s, ids, a)
+            for id in ids { if room_of(s, id).strs("labels").contains(a) == on { session_push(mut s, "label", id, "{\"op\":\"assign\",\"id\":${q(a)}}") } }
+        }
+        _ => return false
+    }
+    true
+}
+priv fn alarm_menu(mut s: State, op: str, a: str, x: f32, y: f32) -> bool {
+    if op != "alarm" { return false }
+    let one = alarm_at(s, a)
+    if one.room.is_empty() { return true }
+    let list: Vec<Entry> = [item(if one.asleep { "Dismiss Snooze" } else { "Mark as Done" }, act("alarmDone", a), "", "check"), line(), heading("Reschedule")]
+    for t in quick_times(s) { list.push(item(t.0, act("alarmMove", a, "${t.1}"), s.clock().when(t.1))) }
+    list.push(line())
+    list.push(item("Custom…", alarm_custom(s, one)))
+    show_menu(mut s, move list, x, y, 270.0)
+    true
+}
+/// How the list of reminders is grouped and ordered.
+priv fn alarm_options(s: State) -> Vec<Entry> {
+    let by = s.pref().s("remindersBy")
+    let order = s.pref().s("remindersOrder")
+    [heading("Group by"), option("Due Date", by != "none", pref("remindersBy", "\"due\"")),
+        option("None", by == "none", pref("remindersBy", "\"none\"")), line()
+        heading("Order by"), option("Least Time Left", order == "least" || order.is_empty(), pref("remindersOrder", "\"least\"")), option("Most Time Left",
+            order == "most", pref("remindersOrder", "\"most\""))
+        option("Oldest Message", order == "oldest", pref("remindersOrder", "\"oldest\"")), option("Newest Message", order == "newest",
+            pref("remindersOrder", "\"newest\"")), line(), item("Mark All as Done", act("alarmsDone"))]
+}
+/// The times offered for reminding or snoozing chats, as a menu of its own.
+priv fn later_entries(s: State, what: str, ids: Vec<str>, custom: Msg, set_: bool) -> Vec<Entry> {
+    let list: Vec<Entry> = [item(t.0, act("later", "$what ${t.1}", qs(ids)), s.clock().when(t.1)) for t in quick_times(s)]
+    list.push(line())
+    list.push(item("Custom…", custom))
+    if set_ { list.push(line()); list.push(item(if what == "remind" { "Dismiss Reminder" } else { "Dismiss Snooze" }, act("later", "$what 0", qs(ids)))) }
+    list
+}
+/// "Remind Me", or the reminders a chat has already.
+priv fn remind_entry(s: State, row: J) -> Entry {
+    let id = row.s("id")
+    let mine = row.strs("sources")
+    let has: Vec<Alarm> = [a.clone() for a in alarms(s) if !a.asleep && (a.room == id || mine.contains(a.room))]
+    if has.is_empty() { return sub("Remind Me", later_entries(s, "remind", [id], act("dialog", "remind", "{\"row\":${row.raw}}"), false)) }
+    let list: Vec<Entry> = []
+    for a in has {
+        list.push(heading(s.clock().when(a.at)))
+        list.push(item(if a.event.is_empty() { "Open Chat" } else { flat(a.body.s("body")) }, act("open", a.room, a.event)))
+    }
+    list.push(line())
+    list.push(item(if has.len() == 1 { "Mark as Done" } else { "Mark All as Done" }, act("alarmsDone", id)))
+    list.push(item("Add Reminder…", act("dialog", "remind", "{\"row\":${row.raw}}")))
+    sub(plural(has.len().to_i64(), "Reminder"), move list)
+}
+priv fn label_entry(s: State, ids: Vec<str>) -> Entry {
+    let all = s.prop("chat.labels").items()
+    let list: Vec<Entry> = [option("${or(e.s("icon"), "🏷️")}  ${e.s("name")}", label_on(s, ids, e.s("id")), act("labelFlip", e.s("id"), qs(ids))) for e in all]
+    list.push(line())
+    list.push(item("New Label…", act("dialog", "label", "{\"rooms\":${qs(ids)}}")))
+    sub("Label", move list)
+}
+
+test "reminders that are due come first" {
+    let s = State {}
+    s.now = 1000
+    let list: Vec<Alarm> = [Alarm { id: "a", room: "r", at: 900 }, Alarm { id: "b", room: "r", at: 1000 }, Alarm { id: "c", room: "r", at: 1100 }]
+    assert alarm_head(s, list, 0) == "Due" && alarm_head(s, list, 1).is_empty() && alarm_head(s, list, 2) == "Upcoming"
+}

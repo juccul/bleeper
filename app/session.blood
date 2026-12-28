@@ -1,0 +1,214 @@
+namespace bleeper
+
+@derive(std.Json)
+priv struct Event {
+    kind: str
+    a: str
+    b: str
+    c: str
+}
+
+@derive(std.Json)
+priv struct View {
+    page: str = "email"
+    busy: bool = false
+    notice: str = ""
+    account: str = ""
+    selected: str = ""
+    online: bool = false
+    unlocking: bool = false
+    restored: bool = false
+    verification: str = ""
+    device: str = ""
+    emojis: str = ""
+    numbers: str = ""
+    sas_available: bool = false
+    space: str = "inbox"
+    filter: str = ""
+}
+
+priv struct App {
+    view: View = View {}
+    back: Vec<str> = []
+    forward: Vec<str> = []
+    outbox: Vec<(str, str, str)> = []
+}
+
+/// Queues a command for the engine; the main loop sends them in order.
+priv fn command(mut app: App, kind: str, a: str = "", b: str = "") {
+    app.outbox.push((kind.clone(), a.clone(), b.clone()))
+}
+
+priv fn handle(mut app: App, event: Event) {
+    if event.kind == "sdkConnected" && !event.a.is_empty() {
+        app = App { outbox: std.mem.replace(mut app.outbox, []) }
+        app.view.page = "inbox"
+        app.view.account = event.a.clone()
+        return
+    }
+    if event.kind == "register" && app.view.page == "code" {
+        app.view.busy = false
+        app.view.page = "register"
+        app.view.notice = ""
+        return
+    }
+    if event.kind == "codeSent" || event.kind == "invalidCode" {
+        app.view.busy = false
+        app.view.page = "code"
+        app.view.notice = if event.kind == "codeSent" { "" } else { "That code didn’t match. Try again." }
+        return
+    }
+    if event.kind == "signedOut" || event.kind == "expired" {
+        app = App { outbox: std.mem.replace(mut app.outbox, []) }
+        if event.kind == "expired" { app.view.notice = "Your session expired. Sign in again." }
+        return
+    }
+    if event.kind == "error" {
+        app.view.notice = event.a.clone()
+        app.view.busy = false
+        app.view.unlocking = false
+        return
+    }
+    if app.view.busy { return }
+    if event.kind == "dismiss" { app.view.notice = ""; return }
+    if app.view.page == "inbox" {
+        match event.kind {
+            "link" => {
+                if destination(event.a) is .Some(target) {
+                    command(mut app, "destination", std.json.encode(target))
+                } else {
+                    app.view.notice = "This link can’t be opened in Bleeper."
+                }
+            }
+            "newRecovery" => { app.view.verification = "newKey" }
+            "savedRecovery" => { command(mut app, "savedRecovery") }
+            "incomingVerify" => {
+                app.view.device = event.a.clone()
+                app.view.verification = "incoming"
+            }
+            "online" => { app.view.online = true }
+            "offline" => { app.view.online = false }
+            "locked" => {
+                if app.view.restored {
+                    app.view.notice = "Some messages are still missing keys from this backup."
+                } else if app.view.verification.is_empty() && !app.view.unlocking {
+                    app.view.verification = "unlock"
+                }
+            }
+            "showUnlock" => {
+                if !app.view.unlocking { app.view.verification = "unlock"; app.view.notice = "" }
+            }
+            "hideUnlock" => {
+                command(mut app, "cancelVerify", event.a)
+                app.view.verification = ""
+                app.view.emojis = ""
+                app.view.numbers = ""
+                app.view.notice = ""
+            }
+            "verify" => { app.view.notice = ""; command(mut app, "verify", event.a) }
+            "verificationQR" => {
+                app.view.sas_available = event.a == "sas"
+                app.view.verification = "qr"
+            }
+            "selectSAS" => {
+                if app.view.verification == "qr" && app.view.sas_available {
+                    app.view.verification = "waiting"
+                    command(mut app, "sas")
+                }
+            }
+            "qrScanned" => { if app.view.verification == "qr" { app.view.verification = "scanned" } }
+            "qrConfirm" => {
+                if app.view.verification == "scanned" {
+                    app.view.verification = "waiting"
+                    command(mut app, "confirmQR")
+                }
+            }
+            "chooseDevice" => { app.view.verification = "choose" }
+            "verifyWaiting" => { app.view.verification = "waiting"; app.view.device = event.a.clone() }
+            "compare" => {
+                if verification_emojis(event.a) is .Some(icons) {
+                    app.view.verification = "compare"
+                    app.view.emojis = icons
+                    app.view.numbers = event.b.clone()
+                } else {
+                    command(mut app, "cancelVerify")
+                    app.view.verification = "unlock"
+                    app.view.notice = "Couldn’t read all seven emoji. Try verifying again."
+                }
+            }
+            "match" => {
+                if app.view.verification == "compare" {
+                    app.view.verification = "waiting"
+                    command(mut app, "confirm")
+                }
+            }
+            "verificationEnded" => { app.view.verification = "unlock"; app.view.notice = event.a.clone() }
+            "recoveryFailed" => {
+                app.view.unlocking = false
+                app.view.verification = "unlock"
+                app.view.notice = event.a.clone()
+            }
+            "invalidRecovery" => {
+                app.view.unlocking = false
+                app.view.verification = "key"
+                app.view.notice = event.a.clone()
+            }
+            "verified" => {
+                app.view.unlocking = true
+                app.view.verification = ""
+                app.view.notice = "Device verified. Waiting for message keys…"
+            }
+            "retry" => { command(mut app, "sync") }
+            "logout" => { app.view.busy = true; command(mut app, "logout") }
+            "unlock" => {
+                if !app.view.unlocking && app.view.online {
+                    let key = event.a.trim().replace(" ", "").replace("\n", "").replace("\r", "").replace("\t", "")
+                    if key.len() != 48 {
+                        app.view.notice = "Enter the 48 characters of your Beeper recovery key."
+                    } else {
+                        app.view.notice = ""
+                        app.view.unlocking = true
+                        app.view.verification = ""
+                        command(mut app, "unlock", key)
+                    }
+                }
+            }
+            "restored" => {
+                app.view.restored = true
+                app.view.unlocking = false
+                app.view.verification = ""
+                app.view.emojis = ""
+                app.view.numbers = ""
+                app.view.notice = "Message keys restored."
+            }
+            _ => { workspace(mut app, event) }
+        }
+        return
+    }
+    if event.kind == "back" {
+        command(mut app, "cancelEmail")
+        app = App { outbox: std.mem.replace(mut app.outbox, []) }
+        return
+    }
+    if event.kind != "submit" { return }
+    let name = event.a.trim()
+    if app.view.page == "email" {
+        if !valid_email(name) { app.view.notice = "Enter your Beeper email address."; return }
+        app.view.busy = true
+        app.view.notice = ""
+        command(mut app, "email", name)
+    } else if app.view.page == "code" {
+        let .Some(code) = email_code(event.b) else { app.view.notice = "Enter the six-digit email code."; return }
+        app.view.busy = true
+        app.view.notice = ""
+        command(mut app, "code", code)
+    } else if app.view.page == "register" {
+        if name.is_empty() || event.b.trim().is_empty() {
+            app.view.notice = "Choose a username and display name."
+            return
+        }
+        app.view.busy = true
+        app.view.notice = ""
+        command(mut app, "register", name, event.b.trim())
+    }
+}

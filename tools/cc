@@ -1,0 +1,5 @@
+#!/bin/sh
+# pkg/ui's documented way to use a wgpu-native that is not in a system folder.
+here=$(dirname "$(readlink -f "$0")")
+exec "${BLEEPER_CLANG:-$HOME/.blood/host/bin/clang}" -DUI_LINUX_HAS_WGPU=1 -I"$here/../.build/wgpu/include" -L"$here/../.build/wgpu/lib" -L"$here/../.build/syslib" \
+	-Wl,-rpath,"\$ORIGIN/../lib/bleeper:\$ORIGIN/.build/wgpu/lib" "$@"

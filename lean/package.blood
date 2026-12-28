@@ -1,0 +1,9 @@
+/// Gives memory a resting program does not use back to the system. Also built
+/// as a small module that the client library's process loads. On Windows it
+/// brings the Unix calls the other packages use.
+Package {
+    name: "lean"
+    version: "0.4.0"
+    ffi: Ffi { symbols: ["open", "read", "close", "madvise", "malloc_trim", "napi_register_module_v1"],
+        windows: Link { c_sources: ["win/posix.c"], c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_CRT_SECURE_NO_WARNINGS"], libs: ["ws2_32", "shell32"] } }
+}

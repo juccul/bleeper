@@ -1,0 +1,410 @@
+namespace signin
+
+// Reads one request line, shows the provider's page in a fresh private
+// browser, and answers with the cookies the request named: nothing else.
+
+@derive(Copy)
+@repr(C, nopad)
+pub struct Call { priv tag: u8 }
+
+extern service Web {
+    fn start(argc: u64, argv: u64) -> i32 = "gtk_init_check"
+    fn turn(context: u64, wait: i32) -> i32 = "g_main_context_iteration"
+    fn timer(ms: u32, f: std.ffi.CFn<Call>, data: u64) -> u32 = "g_timeout_add"
+    fn room(n: u64) -> u64 = "g_malloc0"
+    fn load(@ptr mut to: [u64], from: u64, n: u64) -> u64 = "memcpy"
+    fn store(to: u64, @ptr from: [u64], n: u64) -> u64 = "memcpy"
+    fn keep(object: u64) -> u64 = "g_object_ref"
+    fn drop(object: u64) = "g_object_unref"
+    fn connect(object: u64, @ptr name: [u8], f: std.ffi.CFn<Call>, data: u64, gone: u64, flags: i32) -> u64 = "g_signal_connect_data"
+    fn program(@ptr name: [u8]) = "g_set_prgname"
+    fn setting(@ptr name: [u8], @ptr value: [u8], replace: i32) -> i32 = "g_setenv"
+    fn application(@ptr id: [u8], flags: u32) -> u64 = "g_application_new"
+    fn is_application(app: u64) = "g_application_set_default"
+    fn next(list: u64, k: u32) -> u64 = "g_list_nth_data"
+    fn list_end(list: u64) = "g_list_free"
+    fn spawn(@ptr line: [u8], out: u64, errors: u64, @ptr mut status: [i32], error: u64) -> i32 = "g_spawn_command_line_sync"
+    fn poll(@ptr mut fds: [u32], n: u64, ms: i32) -> i32 = "poll"
+
+    fn window(kind: i32) -> u64 = "gtk_window_new"
+    fn title(window: u64, @ptr text: [u8]) = "gtk_window_set_title"
+    fn icon(@ptr name: [u8]) = "gtk_window_set_default_icon_name"
+    fn size(window: u64, w: i32, h: i32) = "gtk_window_set_default_size"
+    fn active(window: u64) -> i32 = "gtk_window_is_active"
+    fn row(kind: i32, gap: i32) -> u64 = "gtk_box_new"
+    fn pack(row: u64, item: u64, grow: i32, fill: i32, pad: u32) = "gtk_box_pack_start"
+    fn put(box_: u64, item: u64) = "gtk_container_add"
+    fn border(item: u64, w: u32) = "gtk_container_set_border_width"
+    fn label(@ptr text: [u8]) -> u64 = "gtk_label_new"
+    fn text(label: u64, @ptr text: [u8]) = "gtk_label_set_text"
+    fn wrap(label: u64, on: i32) = "gtk_label_set_line_wrap"
+    fn align(label: u64, x: f32) = "gtk_label_set_xalign"
+    fn button(@ptr text: [u8]) -> u64 = "gtk_button_new_with_label"
+    fn bar() -> u64 = "gtk_progress_bar_new"
+    fn part(bar: u64, x: f64) = "gtk_progress_bar_set_fraction"
+    fn enable(item: u64, on: i32) = "gtk_widget_set_sensitive"
+    fn name(item: u64, @ptr name: [u8]) = "gtk_widget_set_name"
+    fn show(item: u64) = "gtk_widget_show_all"
+    fn hide(item: u64) = "gtk_widget_hide"
+    fn focus(item: u64) = "gtk_widget_grab_focus"
+    fn end(item: u64) = "gtk_widget_destroy"
+    fn looks() -> u64 = "gtk_css_provider_new"
+    fn look(looks: u64, data: [u8], error: u64) -> i32 = "gtk_css_provider_load_from_data"
+    fn screen() -> u64 = "gdk_screen_get_default"
+    fn wear(screen: u64, looks: u64, priority: u32) = "gtk_style_context_add_provider_for_screen"
+    fn key(event: u64, @ptr mut key: [u32]) -> i32 = "gdk_event_get_keyval"
+    fn mods(event: u64, @ptr mut mods: [u32]) -> i32 = "gdk_event_get_state"
+
+    fn private_context() -> u64 = "webkit_web_context_new_ephemeral"
+    fn sandbox(context: u64, on: i32) = "webkit_web_context_set_sandbox_enabled"
+    fn cookies(context: u64) -> u64 = "webkit_web_context_get_cookie_manager"
+    fn accept(cookies: u64, policy: i32) = "webkit_cookie_manager_set_accept_policy"
+    fn all(cookies: u64, cancel: u64, f: std.ffi.CFn<Call>, data: u64) = "webkit_cookie_manager_get_all_cookies"
+    fn all_done(cookies: u64, result: u64, error: u64) -> u64 = "webkit_cookie_manager_get_all_cookies_finish"
+    fn view(context: u64) -> u64 = "webkit_web_view_new_with_context"
+    fn is_private(view: u64) -> i32 = "webkit_web_view_is_ephemeral"
+    fn settings(view: u64) -> u64 = "webkit_web_view_get_settings"
+    fn windows(settings: u64, on: i32) = "webkit_settings_set_javascript_can_open_windows_automatically"
+    fn clipboard(settings: u64, on: i32) = "webkit_settings_set_javascript_can_access_clipboard"
+    fn fullscreen(settings: u64, on: i32) = "webkit_settings_set_enable_fullscreen"
+    fn open(view: u64, @ptr uri: [u8]) = "webkit_web_view_load_uri"
+    fn uri(view: u64) -> u64 = "webkit_web_view_get_uri"
+    fn progress(view: u64) -> f64 = "webkit_web_view_get_estimated_load_progress"
+    fn reload(view: u64) = "webkit_web_view_reload"
+    fn back(view: u64) = "webkit_web_view_go_back"
+    fn action(decision: u64) -> u64 = "webkit_navigation_policy_decision_get_navigation_action"
+    fn request(action: u64) -> u64 = "webkit_navigation_action_get_request"
+    fn request_uri(request: u64) -> u64 = "webkit_uri_request_get_uri"
+    fn response(decision: u64) -> u64 = "webkit_response_policy_decision_get_response"
+    fn shows(decision: u64) -> i32 = "webkit_response_policy_decision_is_mime_type_supported"
+    fn main_frame(decision: u64) -> i32 = "webkit_response_policy_decision_is_main_frame_main_resource"
+    fn response_uri(response: u64) -> u64 = "webkit_uri_response_get_uri"
+    fn refuse(decision: u64) = "webkit_policy_decision_ignore"
+    fn deny(request: u64) = "webkit_permission_request_deny"
+    fn no_file(request: u64) = "webkit_file_chooser_request_cancel"
+    fn no_download(download: u64) = "webkit_download_cancel"
+    fn cookie_name(cookie: u64) -> u64 = "soup_cookie_get_name"
+    fn cookie_value(cookie: u64) -> u64 = "soup_cookie_get_value"
+    fn cookie_domain(cookie: u64) -> u64 = "soup_cookie_get_domain"
+    fn cookie_end(cookie: u64) = "soup_cookie_free"
+}
+
+// What C calls, on Linux; a Windows build only carries their names. Each one leaves a note in a block of numbers that the main
+// loop reads; only the navigation rule answers by itself.
+
+extern service Calls {
+    @c_symbol("bleeper_policy")
+    fn policy() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_loading")
+    fn loading() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_failed")
+    fn failed() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_pressed")
+    fn pressed() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_key")
+    fn key() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_closed")
+    fn closed() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_changed")
+    fn changed() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_cookies")
+    fn cookies() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_no_permission")
+    fn no_permission() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_no_file")
+    fn no_file() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_no_download")
+    fn no_download() -> std.ffi.CFn<Call>
+    @c_symbol("bleeper_yes")
+    fn yes() -> std.ffi.CFn<Call>
+}
+pub bundle All = { std.sys.Host, Web, Words, Calls }
+
+// The block: the domain as C text, then these.
+const DOMAIN: u64 = 0
+const LOADED: u64 = 1
+const PRESSED: u64 = 2
+const CHANGED: u64 = 3
+const RESULT: u64 = 4
+const BLOCK: u64 = 5
+
+priv fn note(block: u64, k: u64, x: u64) needs { Web, Words } { let one: Vec<u64> = [x]; let _ = Web.store(block + k * 8, one.view_of(), 8) }
+priv fn noted(block: u64, k: u64) -> u64 needs { Web, Words } { let one: Vec<u64> = [0]; Web.load(mut one.slice_mut(0, 1), block + k * 8, 8); one[0] }
+@c_fn("bleeper_policy")
+pub fn on_policy(_view: u64, decision: u64, kind: i32, block: u64) -> i32 needs { Web, Words } { if std.os.target() is .Windows { return 0 }
+    if kind == 2 {
+        // Something to save, not to show. A main page is checked again where
+        // it really came from.
+        let host = safe_host(text_at(Web.response_uri(Web.response(decision))))
+        if Web.shows(decision) == 0 || Web.main_frame(decision) != 0 && !allowed(host, text_at(noted(block, DOMAIN))) { Web.refuse(decision); return 1 }
+        return 0
+    }
+    let action = Web.action(decision)
+    let address = text_at(Web.request_uri(Web.request(action)))
+    if kind == 0 && (address == "about:blank" || address == "about:srcdoc") { return 0 }
+    // Frames within a page may come from elsewhere, over HTTPS. WebKit does not
+    // say here which frame it is; the page itself is checked by its response.
+    if kind == 1 || safe_host(address).is_empty() { Web.refuse(decision); return 1 }
+    0
+}
+@c_fn("bleeper_loading")
+pub fn on_loading(_view: u64, event: i32, block: u64) needs { Web, Words } {
+    if event == 0 { note(block, LOADED, 0) }
+    if event == 3 && noted(block, LOADED) == 0 { note(block, LOADED, 1) }
+}
+@c_fn("bleeper_failed")
+pub fn on_failed(_view: u64, _event: i32, _uri: u64, error: u64, block: u64) -> i32 needs { Web, Words } {
+    // A refused link leaves the page as it was.
+    let code: Vec<u64> = [0]
+    Web.load(mut code.slice_mut(0, 1), error, 8)
+    let stayed = code[0] >> 32 == 102 || code[0] >> 32 == 302
+    note(block, LOADED, if stayed { 1 } else { 2 })
+    0
+}
+/// Buttons carry their number with the block's address: blocks are aligned.
+@c_fn("bleeper_pressed")
+pub fn on_pressed(_button: u64, data: u64) needs { Web, Words } { note(data - data % 8, PRESSED, data % 8) }
+@c_fn("bleeper_key")
+pub fn on_key(_window: u64, event: u64, block: u64) -> i32 needs { Web, Words } { if std.os.target() is .Windows { return 0 }
+    let key: Vec<u32> = [0]
+    let mods: Vec<u32> = [0]
+    Web.key(event, mut key.slice_mut(0, 1))
+    Web.mods(event, mut mods.slice_mut(0, 1))
+    if key[0] == 0xff1b || mods[0] & 4 != 0 && (key[0] == 'w' || key[0] == 'W') { note(block, PRESSED, 2); return 1 }
+    0
+}
+@c_fn("bleeper_closed")
+pub fn on_closed(_window: u64, _event: u64, block: u64) -> i32 needs { Web, Words } { note(block, PRESSED, 2); 1 }
+@c_fn("bleeper_changed")
+pub fn on_changed(_cookies: u64, block: u64) needs { Web, Words } { note(block, CHANGED, 1) }
+@c_fn("bleeper_cookies")
+pub fn on_cookies(_cookies: u64, result: u64, block: u64) needs { Web, Words } { if std.os.target() is .Windows { return }; note(block, RESULT, Web.keep(result)) }
+@c_fn("bleeper_no_permission")
+pub fn on_permission(_view: u64, request: u64, _data: u64) -> i32 needs { Web, Words } { if std.os.target() is .Windows { return 0 }; Web.deny(request); 1 }
+@c_fn("bleeper_no_file")
+pub fn on_file(_view: u64, request: u64, _data: u64) -> i32 needs { Web, Words } { if std.os.target() is .Windows { return 0 }; Web.no_file(request); 1 }
+@c_fn("bleeper_no_download")
+pub fn on_download(_context: u64, download: u64, _data: u64) needs { Web, Words } { if std.os.target() is .Windows { return }; Web.no_download(download) }
+@c_fn("bleeper_yes")
+pub fn on_yes() -> i32 { 1 }
+
+const STYLE: str = r#"
+window { background: @paper; } label { color: @ink; font-size: 13px; } #origin { font-size: 14px; font-weight: 600; }
+button { border: none; border-image: none; box-shadow: none; text-shadow: none; outline: none; border-radius: 9px; padding: 8px 14px; background: @soft; } button label {
+    font-weight: 500
+}
+button:hover { background: @over; } #go { background: #0c4dff; } #go label { color: white; font-weight: 600; } #go:disabled { background: #9badde; }
+progressbar trough, progressbar progress { min-height: 3px; border: none; border-radius: 0; box-shadow: none; } progressbar trough { background: @soft; } progressbar progress {
+    background: #0c4dff
+}
+"#
+
+priv fn styled(dark: bool) -> str {
+    let (paper, ink, soft, over) = if dark { ("#1e1e21", "#f5f5f6", "#303034", "#45454b") } else { ("#ffffff", "#1c1c1f", "#eeeeef", "#dedee1") }
+    "@define-color paper $paper; @define-color ink $ink; @define-color soft $soft; @define-color over $over;$STYLE"
+}
+priv fn listen(object: u64, name: str, f: std.ffi.CFn<Call>, data: u64) needs { Web, Words } {
+    let n = cstr(name)
+    let _ = Web.connect(object, n.view_of(), f, data, 0, 0)
+}
+priv fn write(label: u64, t: str) needs { Web, Words } { let c = cstr(t); Web.text(label, c.view_of()) }
+priv fn press(row: u64, block: u64, t: str, k: u64) -> u64 needs { Web, Words, Calls } {
+    let c = cstr(t)
+    let b = Web.button(c.view_of())
+    listen(b, "clicked", Calls.pressed(), block + k)
+    Web.pack(row, b, 0, 0, 0)
+    b
+}
+
+/// Shows the window until it is done; the answer to write.
+priv fn sign_in(ask: Ask) -> str needs { All } {
+    let block = Web.room(BLOCK * 8)
+    let domain = Web.room(ask.domain.len() + 1)
+    let letters = cstr(ask.domain)
+    copy_in(domain, letters)
+    note(block, DOMAIN, domain)
+    let looks = Web.looks()
+    let style = std.bytes.of_str(styled(ask.dark))
+    Web.look(looks, style.view_of(), 0)
+    Web.wear(Web.screen(), looks, 600)
+
+    let window = Web.window(0)
+    let title = cstr("Connect ${ask.service} — Bleeper")
+    Web.title(window, title.view_of())
+    Web.size(window, 690, 800)
+    listen(window, "delete-event", Calls.closed(), block)
+    listen(window, "key-press-event", Calls.key(), block)
+    let column = Web.row(1, 0)
+    Web.put(window, column)
+    let header = Web.row(0, 8)
+    Web.border(header, 12)
+    Web.pack(column, header, 0, 0, 0)
+    let empty = cstr("https://${safe_host(ask.url)}")
+    let origin = Web.label(empty.view_of())
+    let named = cstr("origin")
+    Web.name(origin, named.view_of())
+    Web.align(origin, 0.0)
+    Web.pack(header, origin, 1, 1, 0)
+    press(header, block, "Back", 3)
+    press(header, block, "Reload", 4)
+    let bar = Web.bar()
+    Web.pack(column, bar, 0, 0, 0)
+
+    let context = Web.private_context()
+    if can_confine() { Web.sandbox(context, 1) }
+    listen(context, "download-started", Calls.no_download(), 0)
+    let jar = Web.cookies(context)
+    Web.accept(jar, 0)
+    listen(jar, "changed", Calls.changed(), block)
+    let view = Web.view(context)
+    if Web.is_private(view) == 0 { return "{\"unsupported\":true}" }
+    let settings = Web.settings(view)
+    Web.windows(settings, 0)
+    Web.clipboard(settings, 0)
+    Web.fullscreen(settings, 0)
+    listen(view, "decide-policy", Calls.policy(), block)
+    listen(view, "load-changed", Calls.loading(), block)
+    listen(view, "load-failed", Calls.failed(), block)
+    listen(view, "permission-request", Calls.no_permission(), 0)
+    listen(view, "run-file-chooser", Calls.no_file(), 0)
+    listen(view, "context-menu", Calls.yes(), 0)
+    Web.pack(column, view, 1, 1, 0)
+
+    let footer = Web.row(0, 8)
+    Web.border(footer, 12)
+    Web.pack(column, footer, 0, 0, 0)
+    let opening = cstr("Opening a private sign-in window…")
+    let hint = Web.label(opening.view_of())
+    Web.wrap(hint, 1)
+    Web.align(hint, 0.0)
+    Web.pack(footer, hint, 1, 1, 0)
+    press(footer, block, "Cancel", 2)
+    let go = press(footer, block, if ask.local { "Connect on Device" } else { "Connect to Cloud" }, 1)
+    let main = cstr("go")
+    Web.name(go, main.view_of())
+    Web.enable(go, 0)
+
+    let pattern: u64 = 0
+    if !ask.pattern.is_empty() {
+        let p = cstr(ask.pattern)
+        pattern = Words.pattern(p.view_of(), 0, 0, 0)
+        if pattern == 0 { return "{\"unsupported\":true}" }
+    }
+    Web.timer(250, Calls.yes(), 0)
+    let start = cstr(ask.url)
+    Web.open(view, start.view_of())
+    Web.show(window)
+    Web.focus(view)
+    let until = (std.sys.Clock.wall().ns / 1000000) + 600000
+    let fields = ask.fields.clone()
+    let state = ""
+    let place = ""
+    let asked = false
+    let answer = ""
+    note(block, CHANGED, 1)
+    while answer.is_empty() {
+        Web.turn(0, 1)
+        // The engine closing its end takes the window along.
+        let fds: Vec<u32> = [0, 0]
+        if Web.poll(mut fds.slice_mut(0, 2), 1, 0) > 0 && fds[1] / 65536 & 0x18 != 0 { answer = "gone" }
+        if (std.sys.Clock.wall().ns / 1000000) > until { answer = "{\"cancelled\":true}" }
+        if noted(block, CHANGED) == 1 && !asked { note(block, CHANGED, 0); asked = true; Web.all(jar, 0, Calls.cookies(), block) }
+        let result = noted(block, RESULT)
+        if result != 0 {
+            note(block, RESULT, 0)
+            asked = false
+            take_cookies(jar, result, ask.domain, mut fields)
+        }
+        let address = text_at(Web.uri(view))
+        let host = safe_host(address)
+        let loaded = noted(block, LOADED)
+        if address != place { place = address.clone(); write(origin, if host.is_empty() { ask.domain } else { "https://$host" }) }
+        let there = loaded == 1 && within(host, ask.domain) && answered(fields)
+        if there && pattern != 0 { let a = cstr(address); there = Words.fits(pattern, a.view_of(), 0, 0) != 0 }
+        let now = if there { "ready" } else if loaded == 0 { "loading" } else if loaded == 1 { "waiting" } else { "failed" }
+        if loaded == 0 { Web.part(bar, Web.progress(view)) }
+        if now != state {
+            state = now.clone()
+            Web.enable(go, if there { 1 } else { 0 })
+            if loaded != 0 { Web.part(bar, 0.0) }
+            write(hint, hint_for(now, ask))
+        }
+        let pressed = noted(block, PRESSED)
+        if pressed != 0 {
+            note(block, PRESSED, 0)
+            if pressed == 1 && there && Web.active(window) != 0 { answer = session(fields) }
+            if pressed == 2 { answer = "{\"cancelled\":true}" }
+            if pressed == 3 { Web.back(view) }
+            if pressed == 4 { Web.reload(view) }
+        }
+    }
+    Web.hide(window)
+    Web.end(window)
+    Web.drop(context)
+    for _k in 0..20 { let _ = Web.turn(0, 0) }
+    answer
+}
+/// WebKit's own confinement ends the program where it can't be set up.
+priv fn can_confine() -> bool needs { std.sys.Host, Web, Words } {
+    // In a Flatpak, WebKit asks the desktop for its sandboxes.
+    // Their names have to start with the application's.
+    if std.sys.Env.var("FLATPAK_ID") is .Some(id) {
+        let name = cstr(id)
+        Web.is_application(Web.application(name.view_of(), 0))
+        return true
+    }
+    if !(std.sys.Fs.exists("/usr/bin/bwrap") ?? false) || !(std.sys.Fs.exists("/usr/bin/xdg-dbus-proxy") ?? false) { return false }
+    let line = cstr("/usr/bin/bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev --ro-bind /sys/block /sys/block --ro-bind /sys/dev /sys/dev /usr/bin/true")
+    let status: Vec<i32> = [1]
+    Web.spawn(line.view_of(), 0, 0, mut status.slice_mut(0, 1), 0) != 0 && status[0] == 0
+}
+priv fn copy_in(to: u64, from: Vec<u8>) needs { Web, Words } {
+    // Whole words, with the rest left zero.
+    let i: u64 = 0
+    while i < from.len() {
+        let w: u64 = 0
+        let k: u64 = 0
+        while k < 8 && i + k < from.len() { w += from[i + k].to_u64() << (k * 8); k += 1 }
+        let one: Vec<u64> = [w]
+        Web.store(to + i, one.view_of(), k)
+        i += 8
+    }
+}
+/// Only the cookies this step asked for, from this private browser.
+priv fn take_cookies(jar: u64, result: u64, domain: str, mut fields: Vec<Field>) needs { Web, Words } {
+    let list = Web.all_done(jar, result, 0)
+    Web.drop(result)
+    for i in 0..fields.len() { fields[i].value = "" }
+    let k: u32 = 0
+    loop {
+        let c = Web.next(list, k)
+        if c == 0 { break }
+        k += 1
+        let host = plain(text_at(Web.cookie_domain(c)))
+        if within(host, domain) {
+            let name = text_at(Web.cookie_name(c))
+            for i in 0..fields.len() {
+                if fields[i].name == name && (fields[i].domain.is_empty() || fields[i].domain == host) { fields[i].value = text_at(Web.cookie_value(c)) }
+            }
+        }
+        Web.cookie_end(c)
+    }
+    Web.list_end(list)
+}
+priv fn run() -> u8 needs { All } {
+    let input = std.io.StdinLineReader.new(std.io.Options.bounded(131072))
+    let line = input.next_line() ?? .None
+    let name = cstr("bleeper")
+    Web.program(name.view_of())
+    // With NVIDIA's explicit sync the compositor closes WebKitGTK's windows.
+    let sync = cstr("__NV_DISABLE_EXPLICIT_SYNC")
+    let off = cstr("1")
+    let _ = Web.setting(sync.view_of(), off.view_of(), 0)
+    if Web.start(0, 0) == 0 { return 1 }
+    Web.icon(name.view_of())
+    let ask = read_ask(line ?? "")
+    let answer = match ask { .Some(a) => sign_in(a), .None => "{\"unsupported\":true}" }
+    if answer != "gone" { let _ = try std.sys.Stdio.write_out("$answer\n") }
+    0
+}
+pub fn main() -> u8 { provide { std.sys.Host, Web, Words, Calls } { run() } }
