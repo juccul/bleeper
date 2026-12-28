@@ -4,7 +4,7 @@
   <name>Bleeper</name>
   <summary>Chat with your Beeper account</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>LicenseRef-proprietary</project_license>
+  <project_license>BSD-3-Clause</project_license>
   <developer id="io.github.juccul"><name>juccul</name></developer>
   <description><p>An independent desktop client for existing Beeper accounts. Bleeper is not affiliated with, endorsed by or sponsored by Beeper or Automattic Inc. Beeper is a trademark of Automattic Inc.</p></description>
   <launchable type="desktop-id">io.github.juccul.bleeper.desktop</launchable>

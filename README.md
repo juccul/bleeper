@@ -22,3 +22,7 @@ Running needs a desktop keyring, Node.js, ffmpeg and poppler-utils, and these li
 Use **Restore messages** to verify with a trusted Beeper device or enter your recovery key. Compare all seven emojis before confirming.
 
 `make windows` builds the Windows programs on Linux (needs lld and zstd too), and `make flatpak` the Flatpak. To release: `make version V=1.2.3`, commit, `make release`.
+
+## License
+
+[BSD 3-Clause](LICENSE). The bundled icons, fonts and other third-party parts keep their own licenses, listed in [assets/NOTICES](assets/NOTICES). Beeper’s client library is not part of this project and is not covered.
