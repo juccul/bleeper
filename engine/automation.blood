@@ -78,7 +78,7 @@ pub fn Eng.set_autostart(mut e: Eng, on: bool) needs { All } {
     else {
         let app = std.sys.Env.var("BLEEPER_APP") ?? "bleeper"
         for c in ["\\", "\"", "`", "$"] { app = app.replace(c, "\\\\$c") }
-        let entry = "[Desktop Entry]\nType=Application\nName=Bleeper\nIcon=bleeper\nExec=\"${app.replace("%", "%%")}\"\nTerminal=false\n"
+        let entry = "[Desktop Entry]\nType=Application\nName=Bleeper\nIcon=io.github.juccul.bleeper\nExec=\"${app.replace("%", "%%")}\"\nTerminal=false\n"
         if !make_folder(folder_of(path)) || !write_private(path, std.bytes.of_str(entry).view_of()) { e.error("Couldn’t update your login apps.") }
     }
     e.touch("chat.autostart")

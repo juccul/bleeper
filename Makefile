@@ -122,7 +122,9 @@ place:
 install: all place
 	install -Dm644 $(SDK) $(PREFIX)/lib/bleeper/$(SDK_NAME)
 	install -d $(PREFIX)/share/applications
-	install -Dm644 assets/bleeper.svg $(PREFIX)/share/icons/hicolor/scalable/apps/bleeper.svg
+	install -Dm644 assets/bleeper.svg $(PREFIX)/share/icons/hicolor/scalable/apps/io.github.juccul.bleeper.svg
 	sed 's|^Exec=.*|Exec="$(PREFIX)/bin/bleeper" %u|' bleeper.desktop > $(PREFIX)/share/applications/bleeper.desktop
+	# Plasma keeps showing a replaced icon until it is told.
+	-dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:0 2>/dev/null
 include tools/win/win.mk
 include tools/flatpak/flatpak.mk
