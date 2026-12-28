@@ -869,7 +869,7 @@ priv fn plus_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
         { mut v, mut p, w => link_line(s, mut v, mut p, "a", w, "Billing and subscription help",
                 web("https://help.beeper.com/beeper-plus/beeper-plusplus-plus-how-to-manage-your-subscription")) })
 }
-priv const VERSION: str = "0.4.0"
+priv const VERSION: str = "0.1.0"
 priv fn about_page(s: State, mut v: ui.View<Msg>, mut p: Pen, w: f32) {
     let l = p.look
     let own = s.pref().s("appIcon")

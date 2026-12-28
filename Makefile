@@ -1,5 +1,5 @@
 PREFIX ?= $(HOME)/.local
-VERSION := 0.4.0
+VERSION := 0.1.0
 SDK_NAME := beeper_client_sdk_napi_binding.node
 SDK_VERSION := 4.3.462
 SDK_IMAGE := Beeper-$(SDK_VERSION)-x86_64.AppImage

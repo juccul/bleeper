@@ -1,6 +1,6 @@
 Package {
     name: "bleeper"
-    version: "0.4.0"
+    version: "0.1.0"
     entry: "bleeper.main"
     deps: [Dep { name: "ui", allow_ffi: true }, Dep { name: "ui.app", allow_ffi: true }, Dep { name: "lean", allow_ffi: true }]
     ffi: Ffi { symbols: ["socket", "connect", "recv", "send", "close", "poll", "mallopt", "malloc_trim"] }

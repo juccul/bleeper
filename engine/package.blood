@@ -1,6 +1,6 @@
 Package {
     name: "engine"
-    version: "0.4.0"
+    version: "0.1.0"
     entry: "engine.main"
     deps: [
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
