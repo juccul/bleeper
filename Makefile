@@ -56,7 +56,7 @@ test: $(DEPS)
 		else test "$$status" -eq 0; fi; \
 	done
 
-pkg/.resize: pkg/.commit tools/wayland-resize.patch tools/wayland-app-id.patch tools/windows-socket.patch
+pkg/.resize: pkg/.commit tools/wayland-resize.patch tools/wayland-app-id.patch tools/windows-socket.patch tools/file-drop.patch
 	@for p in $(filter %.patch,$^); do \
 		patch -s -R -p1 -d pkg/ui --dry-run -f < $$p >/dev/null 2>&1 || patch -p1 -d pkg/ui -f < $$p || exit 1; \
 	done

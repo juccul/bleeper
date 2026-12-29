@@ -9,6 +9,7 @@ extern service Wire {
     fn poll(@ptr mut fds: [u32], count: u64, timeout: i32) -> i32 = "poll"
     fn mallopt(what: i32, value: i32) -> i32 = "mallopt"
     fn malloc_trim(keep: u64) -> i32 = "malloc_trim"
+    fn take_drop(host: u64, @ptr mut at: [f32], mut out: [u8]) -> u64 = "blood_ui_take_drop"
 }
 priv const DONTWAIT: i32 = 64
 priv const NOSIGNAL: i32 = 16384

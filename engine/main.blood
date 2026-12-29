@@ -129,6 +129,7 @@ priv fn Eng.chat_call(mut e: Eng, name: str, a: Vec<V>) -> V needs { All } {
         "draftAttachment" => return draft_attachment(s0, v1.int())
         "fileUnchanged" => return yes(unchanged(v0))
         "pasteMedia" => return e.paste_media(s0, s1)
+        "listedFiles" => return texts(files_listed(s0))
         "discardRecording" => { e.discard_recording(s0); return nil() }
         "qr" => return txt(qr_source(std.bytes.of_str(s0).view_of()))
         "misspelled" => return if e.on("spellcheck") && s0.len() <= 60000 { e.words.misspelled(s0) } else { arr() }

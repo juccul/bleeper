@@ -755,6 +755,19 @@ priv fn heard(mut s: State, from: str, name: str, args: Vec<J>) needs { Wire } {
         _ => if !viewer_heard(mut s, name, args) && !talk_heard(mut s, name, args) { more_heard(mut s, from, name, args) }
     }
 }
+/// Files were dropped on a window. They go to the conversation under the pointer.
+priv fn dropped(mut s: State, win: str, x: f32, list: str) needs { Wire } {
+    if s.app.view.page != "inbox" || !win.is_empty() && !win.starts_with("w") { return }
+    let to = if win.is_empty() { "main" } else { win.clone() }
+    for k in s.talks.keys_view() {
+        if k == to || k == "album" || win_of(k) != win { continue }
+        if s.rects.lookup("foot:$k") is .Some(at) { if x >= at.x && x < at.x + at.w { to = k.clone(); break } }
+    }
+    if !can_post(room_in(s, to)) { toast(mut s, "Open a chat you can write in to add files."); return }
+    let files = s.link.chat("listedFiles", q(list)).texts()
+    if files.is_empty() { toast(mut s, "Only files can be dropped here."); return }
+    attach(mut s, to, files)
+}
 /// The open chat changed.
 priv fn selected(mut s: State, before: str) needs { Wire } {
     s.draft_keys.clear()

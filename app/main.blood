@@ -691,6 +691,19 @@ priv fn after(mut s: State, mut r: ui.app.Runner<Win, Msg>, mut p: Pen) needs { 
             _ => {}
         }
     }
+    let wins: Vec<str> = [k.clone() for k in s.wins.keys_view()]
+    for win in wins {
+        let host: u64 = 0
+        r.with_window(win_at(s, win)) { mut w => host = w.host_handle() }
+        let at: [f32; 2] = [0.0, 0.0]
+        let none: [u8; 0] = []
+        let n = if host == 0 { 0 } else { Wire.take_drop(host, mut at, mut none) }
+        if n == 0 { continue }
+        let list = std.bytes.Bytes.zeroed(n)
+        let _ = Wire.take_drop(host, mut at, mut list.slice_mut(0, n))
+        dropped(mut s, win, at[0], list.to_str() ?? "")
+        again = true
+    }
     if place_focus(mut s, mut r, p.layers.lookup(s.here) ?? "", redrawn, main) { again = true }
     // What the engine said while a reply was awaited.
     if !s.link.waiting.is_empty() { again = true; let _ = r.send(mut s, main, .Wake) { mut s, move m, mut cmds => update(mut s, move m, mut cmds) } }
