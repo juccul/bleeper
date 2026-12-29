@@ -790,8 +790,12 @@ priv fn edited(mut s: State, id: str) needs { Wire } {
 priv fn pasted(mut s: State, id: str, text: str) needs { Wire } {
     // The engine would wait for this very program to hand over its own text.
     if id.starts_with("composer:") && (text.is_empty() || text != s.copied) {
-        let file = s.link.chat("pasteImage").text()
-        if !file.is_empty() { let k = id[9..id.len()].clone(); attach(mut s, k, [file]); return }
+        let k = id[9..id.len()].clone()
+        let c = talk_of(s, k)
+        let got = s.link.chat("pasteMedia", "${q(c.room)},${q(c.root)}")
+        if got.b("wait") { toast(mut s, "Getting the GIF…"); return }
+        let files = got.strs("files")
+        if !files.is_empty() { attach(mut s, k, files); return }
     }
     if text.is_empty() { return }
     // A field of one line has no room for the breaks in what was copied.

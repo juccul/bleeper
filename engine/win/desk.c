@@ -654,13 +654,50 @@ static int save_png(IWICImagingFactory *f, IWICBitmapSource *from, const wchar_t
     if (out) IWICStream_Release(out);
     return ok;
 }
-/// Writes the clipboard's picture to a PNG file.
-int bl_paste_picture(const char *path) {
+/// The files on the clipboard, one per line, or the page it holds.
+int bl_paste_text(int html, char *out, size_t room) {
+    size_t n = 0;
+    if (!room || !clipboard()) return 0;
+    HANDLE h = GetClipboardData(html ? RegisterClipboardFormatW(L"HTML Format") : CF_HDROP);
+    if (h && html) {
+        const char *s = GlobalLock(h);
+        if (s) { n = strnlen(s, min(GlobalSize(h), room - 1)); memcpy(out, s, n); GlobalUnlock(h); }
+    } else if (h) {
+        for (UINT i = 0, count = DragQueryFileW(h, 0xffffffff, NULL, 0); i < count; i++) {
+            UINT len = DragQueryFileW(h, i, NULL, 0) + 1;
+            wchar_t *w = calloc(len, sizeof *w);
+            DragQueryFileW(h, i, w, len);
+            char *s = bl_utf8(w);
+            size_t some = strlen(s);
+            if (n + some + 2 <= room) { memcpy(out + n, s, some); n += some; out[n++] = '\n'; }
+            free(s), free(w);
+        }
+    }
+    CloseClipboard();
+    out[n] = 0;
+    return n > 0;
+}
+/// Puts a file itself on the clipboard.
+int bl_copy_file(const char *path) {
+    wchar_t *w = bl_wide(path);
+    size_t n = (wcslen(w) + 2) * sizeof *w; // the list ends with an empty name
+    for (wchar_t *c = w; *c; c++) if (*c == '/') *c = '\\';
+    DROPFILES *d = calloc(1, sizeof *d + n);
+    d->pFiles = sizeof *d;
+    d->fWide = TRUE;
+    memcpy(d + 1, w, n - sizeof *w);
+    int ok = clipboard();
+    if (ok) { EmptyClipboard(); put(CF_HDROP, d, sizeof *d + n); CloseClipboard(); }
+    free(d), free(w);
+    return ok;
+}
+/// Writes the clipboard's picture to a file: a GIF as it is, or a PNG.
+int bl_paste_picture(const char *path, int gif) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (!clipboard()) return 0;
     wchar_t *w = bl_wide(path);
     int ok = 0;
-    HANDLE h = GetClipboardData(RegisterClipboardFormatW(L"PNG"));
+    HANDLE h = GetClipboardData(RegisterClipboardFormatW(gif ? L"image/gif" : L"PNG"));
     void *data = h ? GlobalLock(h) : NULL;
     if (data) {
         HANDLE file = CreateFileW(w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -668,7 +705,7 @@ int bl_paste_picture(const char *path) {
         ok = file != INVALID_HANDLE_VALUE && WriteFile(file, data, (DWORD)GlobalSize(h), &n, NULL) && n;
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         GlobalUnlock(h);
-    } else if ((h = GetClipboardData(CF_BITMAP))) {
+    } else if (!gif && (h = GetClipboardData(CF_BITMAP))) {
         IWICImagingFactory *f = wic();
         IWICBitmap *b = NULL;
         ok = f && SUCCEEDED(IWICImagingFactory_CreateBitmapFromHBITMAP(f, h, NULL, WICBitmapIgnoreAlpha, &b)) && save_png(f, (IWICBitmapSource *)b, w);

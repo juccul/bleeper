@@ -427,27 +427,105 @@ priv fn safe_to_open(mime: str) -> bool {
     mime == "application/pdf" || mime == "text/plain" || mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/")
 }
 
-/// The clipboard's picture as a file, or nothing.
-pub fn Eng.paste_image(mut e: Eng) -> str needs { All } {
-    if e.media_folder().is_empty() { return "" }
-    let path = "${chop(e.recording_path(), 4)}.png"
+/// Media from the clipboard, as files for the writing field of a conversation.
+/// With "wait", `mediaPasted` brings the file.
+pub fn Eng.paste_media(mut e: Eng, room: str, root: str) -> V needs { All } {
+    let out = obj().kv("files", arr())
+    if e.recording_path().is_empty() { return out }
+    let kinds = clip_kinds()
+    let copied = e.pasted_files(kinds)
+    if !copied.is_empty() { return out.kv("files", texts(copied)) }
+    for (kind, ending) in [("image/gif", "gif"), ("image/png", "png")] {
+        let path = "${chop(e.recording_path(), 4)}.$ending"
+        if !among(kinds, kind) || !clip_picture(kind, path) { continue }
+        // Browsers copy one still picture of a GIF, next to the address of all of it.
+        let link = if kind == "image/png" && e.s.connected && !e.on("disableLinkPreview") { moving_link(clip_text(kinds, "text/html")) } else { "" }
+        if link.is_empty() { return out.kv("files", texts([path])) }
+        let whole = "${chop(path, 4)}.${if low(address_path(link)).ends_with(".webp") { "webp" } else { "gif" }}"
+        e.call("catalog", [obj().ks("url", link).ki("max", 33554432).ks("file", whole).kb("any", true)],
+            job("media.pasted").ks("room", room).ks("root", root).ks("still", path).ks("path", whole))
+        return out.kb("wait", true)
+    }
+    out
+}
+/// Files another program copied. The moving picture this one copied is replaced
+/// by the next, so a draft gets its own.
+priv fn Eng.pasted_files(mut e: Eng, kinds: Vec<str>) -> Vec<str> needs { All } {
+    let list = files_listed(clip_text(kinds, "text/uri-list"))
+    for i in 0..list.len() {
+        if !inside("${e.media_folder()}/copied", list[i]) { continue }
+        let own = "${chop(e.recording_path(), 4)}.${after_last(list[i], ".")}"
+        if copy_private(list[i], own) { list[i] = own }
+    }
+    list
+}
+/// The files of a list of addresses, or nothing if it names anything else.
+pub fn files_listed(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(list, "\n") {
+        let line = l.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let path = local_file(line)
+        if path.is_empty() { return [] }
+        out.push(path)
+    }
+    out
+}
+priv fn address_path(url: str) -> str { before(before(url, "?"), "#") }
+/// The address of the first picture of a copied page, if it may move.
+priv fn moving_link(html: str) -> str {
+    let l = low(html)
+    let .Some(from) = spot(l, "<img") else { return "" }
+    let tag = before(html[from..html.len()].clone(), ">")
+    let link = unescape_html(attribute(tag, "src")).trim().clone()
+    let path = low(address_path(link))
+    if link.starts_with("https://") && public_link(link) && (path.contains(".gif") || path.ends_with(".webp")) { link } else { "" }
+}
+priv fn moves(path: str) -> bool needs { All } { mime_of(path) == "image/gif" || animated(path) }
+priv fn on_wayland() -> bool needs { All } { !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() }
+/// What the clipboard can be read as.
+priv fn clip_kinds() -> Vec<str> needs { All } {
+    if std.os.target() is .Windows { return ["text/uri-list", "image/gif", "image/png", "text/html"] }
+    let (_, list) = finish(if on_wayland() { ["timeout", "5", "wl-paste", "--list-types"] } else {
+        ["timeout", "5", "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"] }, 6000)
+    [l.trim().clone() for l in std.text.split(list, "\n")]
+}
+priv fn clip_text(kinds: Vec<str>, kind: str) -> str needs { All } {
+    if !among(kinds, kind) { return "" }
+    if std.os.target() is .Windows {
+        let out = std.bytes.Bytes.zeroed(262144)
+        let _ = Sys.paste_text(if kind == "text/html" { 1 } else { 0 }, mut out.slice_mut(0, 262144))
+        return written(out)
+    }
+    let (code, text) = finish(if on_wayland() { ["timeout", "5", "wl-paste", "--no-newline", "--type", kind.clone()] } else {
+        ["timeout", "5", "xclip", "-selection", "clipboard", "-t", kind.clone(), "-o"] }, 6000)
+    if code == 0 { text } else { "" }
+}
+priv fn clip_picture(kind: str, path: str) -> bool needs { All } {
     if std.os.target() is .Windows {
         let at = cstr(path)
-        if Sys.paste_picture(at.view_of()) == 0 || image_size(path).0 <= 0 { delete_file(path); return "" }
-        return path
+        if Sys.paste_picture(at.view_of(), if kind == "image/gif" { 1 } else { 0 }) == 0 || image_size(path).0 <= 0 { delete_file(path); return false }
+        return true
     }
-    let script = if (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() {
-        "xclip -selection clipboard -t TARGETS -o | grep -qx image/png && xclip -selection clipboard -t image/png -o > \"$$1\""
-    } else {
-        "wl-paste --list-types | grep -qx image/png && wl-paste --type image/png > \"$$1\""
-    }
-    let (code, _) = finish(["timeout", "5", "sh", "-c", script, "sh", path.clone()], 6000)
-    let (w, _) = image_size(path)
-    if code != 0 || w <= 0 { delete_file(path); return "" }
-    let name = cstr(path)
-    Sys.chmod(name.view_of(), 0o600)
-    path
+    let script = if on_wayland() { "umask 077; wl-paste --type \"$$2\" > \"$$1\"" } else { "umask 077; xclip -selection clipboard -t \"$$2\" -o > \"$$1\"" }
+    let (code, _) = finish(["timeout", "5", "sh", "-c", script, "sh", path.clone(), kind.clone()], 6000)
+    if code != 0 || image_size(path).0 <= 0 { delete_file(path); return false }
+    true
 }
+/// Copies a moving picture as a file: as a picture, only its first frame would go along.
+priv fn Eng.copy_moving(mut e: Eng, from: str) needs { All } {
+    let folder = "${e.media_folder()}/copied"
+    let path = "$folder/image.${ending_for(mime_of(from))}"
+    let ok = private_folder(folder) && copy_private(from, path)
+    if !ok { e.error("Couldn’t copy this image."); return }
+    if std.os.target() is .Windows {
+        let at = cstr(path)
+        e.resume(job("media.copied"), nil(), if Sys.copy_file(at.view_of()) != 0 { "" } else { "failed" })
+        return
+    }
+    let _ = e.run(["timeout", "5", "sh", "-c", PUT_FILE, "sh", file_url(path)], job("media.copied"))
+}
+priv const PUT_FILE: str = "if [ -n \"$$WAYLAND_DISPLAY\" ]; then printf '%s\\r\\n' \"$$1\" | wl-copy --type text/uri-list; else printf '%s\\r\\n' \"$$1\" | xclip -selection clipboard -t text/uri-list -i; fi >/dev/null 2>&1"
 priv const PUT_IMAGE: str = "if [ -n \"$$WAYLAND_DISPLAY\" ]; then wl-copy --type image/png < \"$$1\"; else xclip -selection clipboard -t image/png -i \"$$1\"; fi >/dev/null 2>&1"
 
 /// Sends a file. The job gets the transaction, or why it failed; without one
@@ -598,7 +676,14 @@ pub fn Eng.media_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
         "save" => e.work(obj().ks("task", "save").ks("from", v.str()).ks("to", j.s("target")), job("media.saved"))
         "saved" => if v.str().is_empty() { e.error("Couldn’t save the file.") } else { e.notice("Saved ${file_name(v.str())}") }
         "open" => if safe_to_open(mime_of(v.str())) { e.open_outside(v.str()) } else { e.notice("Save this file first, then open it in a trusted app.") }
+        "pasted" => {
+            let (still, path) = (j.s("still"), j.s("path"))
+            let ok = why.is_empty() && v.i("status") == 200 && moves(path)
+            delete_file(if ok { still } else { path })
+            e.chat("mediaPasted", [j.get("room"), j.get("root"), txt(if ok { path } else { still })])
+        }
         "copy" => {
+            if moves(v.str()) { e.copy_moving(v.str()); return }
             let to = "${runtime_folder()}/bleeper-copy-${uuid()}.png"
             e.work(obj().ks("task", "png").ks("from", v.str()).ks("to", to), job("media.copying").ks("path", to))
         }
@@ -612,7 +697,7 @@ pub fn Eng.media_job(mut e: Eng, j: V, v: V, why: str) needs { All } {
             }
             let _ = e.run(["timeout", "5", "sh", "-c", PUT_IMAGE, "sh", path.clone()], job("media.copied").ks("path", path))
         }
-        "copied" => { delete_file(j.s("path")); if why.is_empty() { e.notice("Image copied") } else { e.error("Couldn’t copy this image.") } }
+        "copied" => { if j.has("path") { delete_file(j.s("path")) }; if why.is_empty() { e.notice("Image copied") } else { e.error("Couldn’t copy this image.") } }
         "begun" => {
             let src = v.str()
             if !why.is_empty() || src.is_empty() { e.answer(j.get("done"), nil(), or(why, "Couldn’t start the upload.")); return }
@@ -689,6 +774,9 @@ test "file addresses" {
         && !public_link("https://a@b.org/") && !public_link("https://b.org:8080/")
     assert media_address("mxc://beeper.com/abc") && !media_address("mxc://beeper.com/../a") && !media_address("mxc:///a")
     assert unpercent("a%2") == "a%2"
+    assert files_listed("# two\r\nfile:///a%20b.gif\r\nfile:///c.png\r\n") == ["/a b.gif", "/c.png"] && files_listed("https://b.org/c.gif\r\n").is_empty()
+    assert moving_link("<meta><IMG alt=\"a\" src=\"https://b.org/c.gif?d=1&amp;e=2\">") == "https://b.org/c.gif?d=1&e=2"
+    assert moving_link("<img src=\"https://b.org/c.png?d=.gif\">").is_empty() && moving_link("<img src=\"https://10.0.0.1/c.gif\">").is_empty()
 }
 test "a visible or manually opened photo keeps priority over speculative downloads" {
     let queue: Vec<V> = []

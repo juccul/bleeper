@@ -50,7 +50,9 @@ extern service Sys {
     fn zone(mut out: [u8]) -> i32 = "bl_zone"
     fn copy_text(@ptr text: [u8], secret: i32) -> i32 = "bl_copy_text"
     fn drop_text(@ptr text: [u8]) -> i32 = "bl_drop_text"
-    fn paste_picture(@ptr path: [u8]) -> i32 = "bl_paste_picture"
+    fn paste_text(html: i32, mut out: [u8]) -> i32 = "bl_paste_text"
+    fn paste_picture(@ptr path: [u8], gif: i32) -> i32 = "bl_paste_picture"
+    fn copy_file(@ptr path: [u8]) -> i32 = "bl_copy_file"
     fn copy_picture(@ptr path: [u8]) -> i32 = "bl_copy_picture"
 }
 /// Text a call wrote with a NUL at its end.

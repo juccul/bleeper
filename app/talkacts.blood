@@ -733,6 +733,13 @@ priv fn talk_heard(mut s: State, name: str, args: Vec<J>) -> bool needs { Wire }
             }
         }
         "linkReady" => for k in keys { let c = talk_of(s, k); if a == c.url && a != c.ignored { with_talk(mut s, k) { mut c => c.card = args[1].clone() } } }
+        "mediaPasted" => {
+            for k in keys {
+                let c = talk_of(s, k)
+                if c.room == a && c.root == b { s.toast = ""; attach(mut s, k, [args[2].text()]); return true }
+            }
+            s.link.tell("chat", "discardRecording", args[2].raw)
+        }
         "messageRemoved" => for k in keys {
             let c = talk_of(s, k)
             if a != c.to { continue }

@@ -502,13 +502,13 @@ async function languageService(options) {
     return text.slice(0, 60000)
 }
 
-// Public picture catalogues only. A result is JSON, or a file the engine named.
+// Public picture catalogues only, except for a picture the user pasted. A result is JSON, or a file the engine named.
 const catalogHost = h => ['upload.wikimedia.org','api.openverse.org'].includes(h) || /\.klipy\.(com|co)$/.test(h)
-async function catalog({ url, max, file }) {
+async function catalog({ url, max, file, any }) {
     let at = new URL(url), response
     for (let step = 0; ; step++) {
-        if (at.protocol !== 'https:' || at.port || at.username || !catalogHost(at.hostname) || step > 5) throw new Error()
-        response = await fetch(at, { redirect: 'manual', signal: AbortSignal.timeout(20000),
+        if (at.protocol !== 'https:' || at.port || at.username || !any && !catalogHost(at.hostname) || step > 5) throw new Error()
+        response = await fetch(at, { redirect: 'manual', signal: AbortSignal.timeout(any ? 8000 : 20000),
             headers: { 'User-Agent': 'Bleeper/0.2 (desktop GIF picker)' } })
         if (response.status < 300 || response.status > 399) break
         const next = new URL(response.headers.get('location'), at)
